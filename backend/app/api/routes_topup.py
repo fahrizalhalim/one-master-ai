@@ -1,3 +1,4 @@
+from fastapi import Request
 """Endpoint Top Up token melalui QRIS dengan verifikasi manual admin."""
 
 import uuid
@@ -841,6 +842,20 @@ def review_topup_request(
         db.commit()
         db.refresh(item)
 
+        receipt_ready = False
+        if body.decision == "approved":
+            try:
+                from app.services.billing_automation_service import generate_and_dispatch_topup_receipt
+                pdf_p = generate_and_dispatch_topup_receipt(
+                    db=db,
+                    item=item,
+                    plan_name=plan.name if plan else item.package_code.upper(),
+                    balance_after=int(wallet.topup_balance),
+                )
+                receipt_ready = bool(pdf_p)
+            except Exception:
+                receipt_ready = False
+
         return {
             "message": (
                 "Top Up disetujui dan saldo berhasil ditambahkan. "
@@ -849,9 +864,79 @@ def review_topup_request(
                 else "Pengajuan Top Up ditolak."
             ),
             "subscription_changed": subscription_changed,
+            "receipt_generated": receipt_ready,
+            "receipt_url": f"/api/v1/topup/requests/{item.id}/receipt" if receipt_ready else None,
             "request": request_data(item),
         }
 
     except Exception:
         db.rollback()
         raise
+
+
+@router.get("/requests/{request_id}/receipt")
+def download_topup_receipt(
+    request_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Unduh Kwitansi Pembayaran PDF untuk transaksi Top Up yang telah disetujui."""
+    from app.services.billing_automation_service import (
+        RECEIPTS_DIR,
+        generate_topup_receipt_pdf,
+    )
+
+    item = db.query(TopUpRequest).filter(TopUpRequest.id == request_id).first()
+    if item is None:
+        raise HTTPException(status_code=404, detail="Transaksi Top Up tidak ditemukan.")
+    if str(item.user_id) != str(current_user.id) and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Akses ditolak.")
+    if item.status != "approved":
+        raise HTTPException(status_code=400, detail="Kwitansi hanya tersedia untuk transaksi yang disetujui.")
+
+    pdf_path = RECEIPTS_DIR / f"{item.id}.pdf"
+    if not pdf_path.is_file():
+        owner = db.get(User, item.user_id)
+        if owner is not None:
+            pdf_path = generate_topup_receipt_pdf(db=db, item=item, user=owner) or pdf_path
+
+    if not pdf_path or not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="File kwitansi belum tersedia.")
+
+    inv_no = f"INV-OMAI-{item.id[:8].upper()}"
+    return FileResponse(
+        path=pdf_path,
+        media_type="application/pdf",
+        filename=f"{inv_no}.pdf",
+    )
+
+
+@router.post("/webhook/payment")
+async def payment_gateway_webhook(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Webhook otomatis Payment Gateway (Midtrans / Xendit / Tripay / HMAC-SHA256)."""
+    from app.services.billing_automation_service import (
+        process_payment_webhook_settlement,
+        verify_payment_webhook_signature,
+    )
+
+    raw_body = await request.body()
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON webhook tidak valid.") from None
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload webhook harus berupa objek JSON.")
+
+    valid, provider_or_err = verify_payment_webhook_signature(
+        raw_body=raw_body,
+        payload=payload,
+        headers=dict(request.headers),
+    )
+    if not valid:
+        raise HTTPException(status_code=403, detail=provider_or_err)
+
+    return process_payment_webhook_settlement(db, payload, provider_or_err)

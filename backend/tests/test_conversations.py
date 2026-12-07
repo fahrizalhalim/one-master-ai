@@ -41,10 +41,14 @@ def _register(email):
             .first()
         )
         if wallet is None:
-            db.add(TokenWallet(
+            wallet = TokenWallet(
                 user_id=user.id,
-                topup_balance=100000,
-            ))
+                topup_balance=0,
+            )
+            db.add(wallet)
+
+        # Simulasi pengguna yang telah berhasil melakukan Top Up.
+        wallet.topup_balance = 100000
 
         db.commit()
     finally:

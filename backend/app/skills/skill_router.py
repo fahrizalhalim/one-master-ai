@@ -7,6 +7,13 @@ Di iterasi berikutnya, ganti dengan klasifikasi berbasis model AI
 import re
 
 SKILLS = {
+    "document_template": [
+        "template", "variasi template", "tema dokumen", "desain dokumen",
+        "gaya dokumen", "layout dokumen", "tata letak dokumen", "tampilan file",
+        "ekspor rapi", "format dokumen", "pilih template", "ganti template",
+        "executive navy", "academic classic", "emerald modern",
+        "crimson editorial", "tech cyan", "royal plum",
+    ],
     "academic": [
         "rps", "obe", "skripsi", "makalah", "jurnal", "perkuliahan",
         "penelitian", "kuliah", "mahasiswa", "kurikulum", "cpl", "cpmk",
@@ -85,7 +92,24 @@ SKILLS = {
 GENERAL = "general"
 
 
-def route_skill(message: str) -> str:
+PROFESSION_HOME_SKILL = {
+    "academic": ("guru", "dosen", "mahasiswa", "pelajar", "instruktur", "kepala sekolah", "tenaga kependidikan"),
+    "research": ("peneliti", "data analyst", "data scientist"),
+    "technology": ("developer", "engineer", "ai specialist", "cybersecurity", "it support", "system administrator", "ui/ux", "digital transformation", "cloud", "teknisi"),
+    "business": ("pengusaha", "umkm", "manajer", "direktur", "konsultan bisnis", "business analyst", "project manager", "akuntan", "auditor", "keuangan", "hrd", "marketing", "marketer", "sales"),
+    "government": ("asn", "tni", "polri", "staf administrasi", "sekretaris", "pekerja sosial"),
+}
+
+
+def _home_skill(profession: str) -> str | None:
+    prof = (profession or "").strip().lower()
+    for skill_name, keywords in PROFESSION_HOME_SKILL.items():
+        if any(k in prof for k in keywords):
+            return skill_name
+    return None
+
+
+def route_skill(message: str, profession: str = "umum") -> str:
     text = message.lower()
 
     def _count(words) -> int:
@@ -110,5 +134,9 @@ def route_skill(message: str) -> str:
 
     if scores[best] == 0:
         return GENERAL
+
+    home = _home_skill(profession)
+    if home and home in scores and scores[home] > 0 and (scores[best] - scores[home]) <= 1:
+        return home
 
     return best

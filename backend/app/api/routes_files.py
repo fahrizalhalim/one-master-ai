@@ -17,6 +17,7 @@ from app.models.database import get_db
 from app.models.user import User
 from app.services.document_service import STORAGE_DIR
 from app.services.storage_service import (
+    calculate_combined_user_storage,
     calculate_storage_usage,
     get_storage_policy,
     user_storage_lock,
@@ -40,12 +41,18 @@ UPLOAD_DIR = STORAGE_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Batas ukuran 5 MB, ekstensi diizinkan
+from app.services.audio_transcription_service import (
+    AUDIO_EXTENSIONS,
+    AUDIO_MAX_BYTES,
+    transcribe_audio_bytes,
+)
+
 MAX_SIZE = 5 * 1024 * 1024
 ALLOWED_EXT = {
     ".pdf", ".docx", ".doc", ".txt", ".md",
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".jpg", ".jpeg", ".png",
-}
+} | AUDIO_EXTENSIONS
 
 
 class FileInfo(BaseModel):
@@ -87,6 +94,9 @@ def extract_text(
         handle = os.fdopen(fd, "rb")
 
     with handle:
+        if ext in AUDIO_EXTENSIONS:
+            return transcribe_audio_bytes(handle.read(), path.name)
+
         if ext in {".txt", ".md"}:
             return handle.read().decode("utf-8", errors="ignore")
 
@@ -157,7 +167,7 @@ def get_storage_status(
     """Informasi kuota dan pemakaian storage personal."""
     user_dir = _user_dir(current_user.id)
     policy = get_storage_policy(db, current_user)
-    used = calculate_storage_usage(user_dir)
+    used = calculate_combined_user_storage(STORAGE_DIR, current_user.id)
     quota = policy.get("quota_bytes")
 
     return {
@@ -208,8 +218,10 @@ async def upload_file(
         )
 
     content = await file.read()
-    if len(content) > MAX_SIZE:
-        raise HTTPException(status_code=413, detail="Ukuran file maksimal 5 MB.")
+    max_bytes = AUDIO_MAX_BYTES if ext in AUDIO_EXTENSIONS else MAX_SIZE
+    max_mb = 25 if ext in AUDIO_EXTENSIONS else 5
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"Ukuran file maksimal {max_mb} MB.")
 
     if not content:
         raise HTTPException(status_code=400, detail="File kosong tidak dapat diunggah.")
@@ -250,7 +262,7 @@ async def upload_file(
         except WorkspaceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        used = calculate_storage_usage(user_dir)
+        used = calculate_combined_user_storage(STORAGE_DIR, current_user.id)
         quota = policy.get("quota_bytes")
 
         if quota is not None and used + len(content) > quota:
@@ -359,7 +371,8 @@ def download_user_file(
         mimetypes.guess_type(filename)[0]
         or "application/octet-stream"
     )
-    disposition = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
+    ascii_name = filename.encode("ascii", "ignore").decode("ascii").replace('"', "_") or "dokumen"
+    disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
     return StreamingResponse(
         stream_file(),
@@ -442,4 +455,42 @@ def delete_user_file(
         "id": file_id,
         "deleted_files": deleted,
         "message": "File dan data ekstraksinya berhasil dihapus.",
+    }
+
+
+@router.post("/transcribe")
+async def transcribe_web_audio(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    """Transkripsi cepat rekaman suara / Voice Note dari Web App menggunakan Groq Whisper."""
+    if not current_user.is_active or current_user.status != "active":
+        raise HTTPException(status_code=403, detail="Akun belum aktif.")
+
+    fname = Path(file.filename or "voice_note.webm").name
+    ext = Path(fname).suffix.lower() or ".webm"
+    if ext not in AUDIO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Format audio tidak didukung. Gunakan MP3, WAV, M4A, OGG, WEBM, atau FLAC.",
+        )
+
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="File audio kosong.")
+    if len(audio_bytes) > AUDIO_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Ukuran audio maksimal 25 MB.")
+
+    try:
+        raw_transcript = transcribe_audio_bytes(audio_bytes, fname)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Transkripsi audio gagal: {exc}") from None
+
+    import re as _re
+    clean_text = _re.sub(r"^\[Transkrip Audio:[^\]]*\]\s*", "", str(raw_transcript or ""), flags=_re.IGNORECASE).strip()
+    return {
+        "ok": True,
+        "filename": fname,
+        "transcript": clean_text,
+        "chars": len(clean_text),
     }

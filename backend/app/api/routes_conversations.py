@@ -109,3 +109,51 @@ def delete_conversation(
     db.delete(conv)
     db.commit()
     return {"detail": "Percakapan dihapus."}
+
+
+class SyncSettingsRequest(BaseModel):
+    auto_sync_enabled: bool
+
+
+@router.get("/sync/status")
+def get_conversation_sync_status(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Status sinkronisasi sesi percakapan aktif antara Web App dan Bot Telegram."""
+    from app.services.multimodal_sync_service import get_telegram_sync_status
+    return get_telegram_sync_status(db, str(current_user.id))
+
+
+@router.put("/sync/settings")
+def update_conversation_sync_settings(
+    payload: SyncSettingsRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.multimodal_sync_service import (
+        get_telegram_sync_status,
+        set_auto_sync_enabled,
+    )
+    set_auto_sync_enabled(str(current_user.id), payload.auto_sync_enabled)
+    return get_telegram_sync_status(db, str(current_user.id))
+
+
+@router.post("/{conversation_id}/sync-telegram")
+def sync_conversation_to_telegram(
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Jadikan percakapan Web ini sebagai sesi aktif yang dilanjutkan di Bot Telegram."""
+    from app.services.multimodal_sync_service import (
+        get_telegram_sync_status,
+        sync_telegram_link_conversation,
+    )
+    conv = db.get(Conversation, conversation_id)
+    if conv is None or conv.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
+    ok = sync_telegram_link_conversation(db, str(current_user.id), conv.id, force=True)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Akun Telegram belum tertaut atau belum aktif.")
+    return {"ok": True, "synced_conversation_id": conv.id, **get_telegram_sync_status(db, str(current_user.id))}

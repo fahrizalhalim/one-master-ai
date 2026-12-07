@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "@/app/auth-context";
+import { AutomationLimitsBanner } from "@/app/phase-workspace-panels";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
@@ -203,7 +204,7 @@ export default function TopUpPage() {
   }
 
   return (
-    <main className="min-h-screen bg-gray-950 px-4 py-8 text-gray-100">
+    <main className="min-h-screen overflow-x-hidden bg-gray-950 px-4 py-8 text-gray-100">
       <div className="mx-auto max-w-4xl">
         <div className="mb-8 flex items-center justify-between gap-3">
           <div>
@@ -219,6 +220,8 @@ export default function TopUpPage() {
             ← Kembali ke Chat
           </Link>
         </div>
+
+        {token && <AutomationLimitsBanner token={token} />}
 
         {error && (
           <div className="mb-4 rounded-lg border border-red-800 bg-red-950/40 p-3 text-sm text-red-300">

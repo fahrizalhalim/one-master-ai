@@ -67,7 +67,11 @@ export default function LoginPage() {
 
       router.replace("/");
     } catch {
-      setError("Tidak dapat terhubung ke server.");
+      setError(
+        mode === "login"
+          ? "Invalid User or Password"
+          : "Tidak dapat terhubung ke server."
+      );
     } finally {
       setBusy(false);
     }

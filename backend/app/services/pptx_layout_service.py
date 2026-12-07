@@ -28,9 +28,21 @@ def _rgb(t):
 
 
 def _clean(s: str) -> str:
-    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", str(s or ""))
-    s = re.sub(r"\*([^*\n]+)\*", r"\1", s)
-    return re.sub(r"`([^`]+)`", r"\1", s).strip()
+    raw = str(s or "").strip()
+    if not raw or re.fullmatch(r"[:\-_*─═=|\s]{3,}", raw):
+        return ""
+    if "|" in raw and re.fullmatch(r"[|\-: ]{3,}", raw):
+        return ""
+    if "|" in raw:
+        parts = [
+            ("—" if re.fullmatch(r"[:\-\s]+", c.strip()) else c.strip())
+            for c in raw.strip("|").split("|")
+        ]
+        raw = " | ".join(p for p in parts if p != "")
+    out = re.sub(r"\*\*([^*]+)\*\*", r"\1", raw)
+    out = re.sub(r"\*([^ *\n][^*\n]*)\*", r"\1", out)
+    out = re.sub(r"`([^`]+)`", r"\1", out)
+    return out.strip()
 
 
 def _is_kv(s: str) -> bool:
@@ -442,7 +454,9 @@ def _render_content(slide, data: dict, slide_title: str, visual_data: tuple | No
             p = _tb(slide, 0.75, ny + 0.07, 0.44, 0.32).paragraphs[0]
             p.alignment = PP_ALIGN.CENTER
             _runs(p, f"{idx + 1:02d}", 11.5, _WHITE, bold=True)
-            _runs(_tb(slide, 1.32, ny + 0.05, main_w - 0.62, sh - 0.05).paragraphs[0], txt, fs, _TEXT)
+            np_p = _tb(slide, 1.32, ny + 0.05, main_w - 0.62, sh - 0.05).paragraphs[0]; np_p.line_spacing = 1.18
+            if len(txt) > 95: np_p.alignment = PP_ALIGN.JUSTIFY
+            _runs(np_p, txt, fs, _TEXT)
     else:
         items = list(data["bullets"])
         for gt, gi in data["groups"]:
@@ -468,7 +482,13 @@ def _render_content(slide, data: dict, slide_title: str, visual_data: tuple | No
 def build_pptx_print_ready(title: str, body_text: str, path: Path) -> None:
     from pptx import Presentation
     from pptx.util import Inches
-    cover, raw_slides = _parse_deck(title, body_text)
+    from .template_registry import hex_to_rgb, resolve_template
+    global _NAVY, _BLUE, _TINT, _BORDER, _TEXT, _MUTED
+    tpl, clean_body = resolve_template(title, body_text)
+    _NAVY, _BLUE = hex_to_rgb(tpl["primary"]), hex_to_rgb(tpl["accent"])
+    _TINT, _BORDER = hex_to_rgb(tpl["tint"]), hex_to_rgb(tpl["border"])
+    _TEXT, _MUTED = hex_to_rgb(tpl["text"]), hex_to_rgb(tpl["muted"])
+    cover, raw_slides = _parse_deck(title, clean_body)
     expanded = []
     for sl in raw_slides:
         data = _parse_items(sl["lines"])

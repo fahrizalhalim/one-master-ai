@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/app/auth-context";
 import TelegramIcon from "@/app/telegram-icon";
 import AutomationPanel from "./automation-panel";
+import { AdminMonitoringOverviewCard } from "@/app/phase-workspace-panels";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
@@ -18,6 +19,9 @@ type AdminUser = {
   status: string;
   is_active: boolean;
   created_at: string;
+  package_name?: string;
+  topup_balance?: number;
+  last_login_at?: string | null;
 };
 
 type Stats = {
@@ -29,6 +33,11 @@ type Stats = {
 };
 
 type Skill = { name: string; instruction_file: string; chars: number };
+
+type FreeProv = { configured: boolean; model: string; daily_limit: number; used: number; blocked_until_utc: string | null; cooldown: boolean };
+type FreeStatus = { openrouter: FreeProv; groq: FreeProv };
+
+type SumopodModelItem = { model_name: string; display_name: string; is_default: boolean; initial_tokens: number; used_tokens_since_calibration: number; remaining_tokens: number; calibrated_credit_usd: number; latest_key_spend_usd: number; spent_since_calibration_usd: number; remaining_credit_usd: number; calibrated_at: string; updated_at: string; };
 
 type TokenRow = {
   user_id: string;
@@ -89,6 +98,7 @@ type ReservationReview = {
   expires_at: string | null;
   completed_at: string | null;
   result_created_at: string | null;
+  is_expired?: boolean;
 };
 
 type TopUpAdminRequest = {
@@ -191,6 +201,8 @@ export default function AdminPage() {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [tokenRows, setTokenRows] = useState<TokenRow[]>([]);
+  const [sumopodModels, setSumopodModels] = useState<SumopodModelItem[]>([]);
+  const [freeModels, setFreeModels] = useState<FreeStatus | null>(null);
   const [transactionHistory, setTransactionHistory] =
     useState<TokenTransactionHistoryResponse>({
       items: [],
@@ -220,6 +232,7 @@ const [telegramCentralSection, setTelegramCentralSection] =
   const [packageBusy, setPackageBusy] = useState(false);
   const [qrisFiles, setQrisFiles] = useState<Record<string, File | null>>({});
   const [reservationReviews, setReservationReviews] = useState<ReservationReview[]>([]);
+  const [reviewFilter, setReviewFilter] = useState<"all" | "needs_review" | "expired" | "pending">("all");
   const [topupBusy, setTopupBusy] = useState<string | null>(null);
   const [proofUrl, setProofUrl] = useState<string | null>(null);
   const [proofType, setProofType] = useState("");
@@ -236,7 +249,7 @@ const [telegramCentralSection, setTelegramCentralSection] =
   const load = useCallback(async () => {
     if (!token) return;
     try {
-        const [s, u, k, tk, pd, rv, tp, pk, tc, tu] = await Promise.all([
+        const [s, u, k, tk, pd, rv, tp, pk, tc, tu, sm] = await Promise.all([
 fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/users`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/skills`, { headers: headers() }),
@@ -256,6 +269,9 @@ fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/telegram-central/users`, {
           headers: headers(),
         }),
+        fetch(`${API_URL}/api/v1/admin/sumopod-models`, {
+          headers: headers(),
+        }),
       ]);
       if (s.status === 403) {
         router.replace("/");
@@ -265,6 +281,11 @@ fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
       if (u.ok) setUsers(await u.json());
       if (k.ok) setSkills(await k.json());
       if (tk.ok) setTokenRows(await tk.json());
+      if (sm.ok) {
+        const smData = await sm.json();
+        setSumopodModels(smData.models || []);
+        fetch(`${API_URL}/api/v1/admin/free-models`, { headers: headers() }).then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) setFreeModels(d); }).catch(() => {});
+      }
       if (pd.ok) setPending(await pd.json());
 
 
@@ -410,6 +431,9 @@ if (tu.ok) {
       setPendingAdminAction(null);
       setAdminPassword("");
       await load();
+      if (tab === "tokens") {
+        await loadTokenHistory();
+      }
       flash(successMessage);
     } catch {
       setError("Tidak dapat menghubungi server.");
@@ -465,6 +489,70 @@ if (tu.ok) {
     });
   }
 
+  function settleReservationManual(r: ReservationReview) {
+    const rawIn = window.prompt(`Masukkan jumlah Input Token (prompt) terverifikasi untuk ${r.email}:`, String(r.prompt_tokens ?? 0));
+    if (rawIn === null) return;
+    const rawOut = window.prompt(`Masukkan jumlah Output Token (completion) terverifikasi untuk ${r.email}:`, String(r.completion_tokens ?? 0));
+    if (rawOut === null) return;
+    const promptVal = Number(rawIn.trim());
+    const completionVal = Number(rawOut.trim());
+    if (!Number.isSafeInteger(promptVal) || promptVal < 0 || !Number.isSafeInteger(completionVal) || completionVal < 0 || promptVal + completionVal <= 0) {
+      setError("Jumlah token input dan output harus bilangan bulat non-negatif dengan total > 0.");
+      return;
+    }
+    const totalVal = promptVal + completionVal;
+    requestAdminPassword({
+      title: `Konfirmasi settlement manual ${totalVal.toLocaleString("id-ID")} token (${promptVal.toLocaleString("id-ID")} in + ${completionVal.toLocaleString("id-ID")} out) untuk ${r.email}`,
+      url: `${API_URL}/api/v1/admin/reservations/${r.reservation_id}/settle`,
+      method: "POST",
+      body: { prompt_tokens: promptVal, completion_tokens: completionVal, skill: r.skill || "general" },
+      successMessage: `Settlement manual ${totalVal.toLocaleString("id-ID")} token berhasil.`,
+    });
+  }
+
+  function cancelReservationReview(r: ReservationReview) {
+    const confirmed = window.confirm(
+      `Kembalikan saldo cadangan ${r.reserved_topup.toLocaleString("id-ID")} token ke ${r.email}?\n\n` +
+      `ID reservasi: ${r.reservation_id}\n` +
+      "Saldo yang tertahan akan dikembalikan penuh ke wallet pengguna."
+    );
+    if (!confirmed) return;
+    requestAdminPassword({
+      title: `Konfirmasi refund ${r.reserved_topup.toLocaleString("id-ID")} token ke ${r.email}`,
+      url: `${API_URL}/api/v1/admin/reservations/${r.reservation_id}/cancel`,
+      method: "POST",
+      body: {},
+      successMessage: `Saldo ${r.reserved_topup.toLocaleString("id-ID")} token berhasil dikembalikan ke ${r.email}.`,
+    });
+  }
+
+  function releaseExpiredReservations() {
+    const expiredCount = reservationReviews.filter((item) => item.is_expired && !item.result_status).length;
+    if (expiredCount === 0) {
+      setError("Tidak ada reservasi pending kedaluwarsa tanpa hasil AI.");
+      return;
+    }
+    requestAdminPassword({
+      title: `Lepas ${expiredCount} reservasi pending kedaluwarsa dan kembalikan saldonya ke pengguna?`,
+      url: `${API_URL}/api/v1/admin/reservations/release-expired`,
+      method: "POST",
+      body: {},
+      successMessage: "Reservasi kedaluwarsa berhasil dilepas.",
+    });
+  }
+
+  async function syncSumopodMeter() {
+    try {
+      const r = await fetch(`${API_URL}/api/v1/admin/sumopod-models/sync`, { method: "POST", headers: headers() });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { setError(d.detail || "Gagal sinkronisasi meteran Sumopod."); return; }
+      await load();
+      flash(d.detail || "Meteran Sumopod tersinkron.");
+    } catch { setError("Gagal menghubungi server untuk sinkronisasi Sumopod."); }
+  }
+
+  function calibrateSumopodModel(m="",_l="",t=1000000,u=0){const id=(m||prompt("Model:","deepseek-v4-pro")||"").trim();if(!id)return;const rt=prompt(`Sisa TOKEN ${id} (1000000=1M):`,String(t>0?t:1000000));if(rt===null)return;const tok=Number(rt.replace(/[.,\s]/g,""));if(!Number.isInteger(tok)||tok<0)return setError("Token invalid");const ru=prompt("Kredit ($) opsional:",u>0?u.toFixed(4):"");if(ru===null)return;const body:any={model_name:id,current_tokens:tok};if(ru.trim())body.current_credit_usd=Number(ru.replace(",","."));requestAdminPassword({title:`Kalibrasi ${id}`,url:`${API_URL}/api/v1/admin/sumopod-models`,method:"POST",body,successMessage:"Kalibrasi OK"});}
+
   async function resetTokenBalance(r: TokenRow) {
     if (r.topup_balance < 0) {
       window.alert(
@@ -474,9 +562,12 @@ if (tu.ok) {
     }
 
     const confirmed = window.confirm(
-      `Reset saldo token ${r.email}?\n\n` +
-      `Saldo saat ini: ${r.topup_balance.toLocaleString("id-ID")} token.\n` +
-      `Saldo akan menjadi 0. Riwayat pemakaian tidak berubah.`
+      `Reset seluruh data token KHUSUS untuk ${r.email}?\n\n` +
+      `• Permintaan, Input, Output & Total Token (${r.total_tokens.toLocaleString("id-ID")}) → 0\n` +
+      `• Pemakaian Hari Ini (${r.daily_used.toLocaleString("id-ID")}) → 0\n` +
+      `• Batas Harian & Sisa → 0\n` +
+      `• Saldo Token (${r.topup_balance.toLocaleString("id-ID")}) → 0\n\n` +
+      `Data pengguna lain tidak akan berubah.`
     );
     if (!confirmed) return;
 
@@ -526,6 +617,29 @@ if (tu.ok) {
       successMessage: `${selectedHistoryIds.length} riwayat transaksi token berhasil dihapus.`,
     });
     setSelectedHistoryIds([]);
+  }
+
+  async function deleteAllTokenHistory() {
+    if (transactionHistory.total === 0) {
+      setError("Tidak ada riwayat transaksi token untuk dihapus.");
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `HAPUS SELURUH (${transactionHistory.total.toLocaleString("id-ID")}) riwayat transaksi token?\n\n` +
+      "Semua catatan riwayat transaksi akan dihapus permanen. Saldo token pengguna tidak berubah."
+    );
+    if (!confirmed) return;
+
+    requestAdminPassword({
+      title: `Konfirmasi penghapusan SELURUH (${transactionHistory.total.toLocaleString("id-ID")}) riwayat transaksi token`,
+      url: `${API_URL}/api/v1/admin/tokens/history/delete-all`,
+      method: "POST",
+      body: {},
+      successMessage: "Seluruh riwayat transaksi token berhasil dihapus.",
+    });
+    setSelectedHistoryIds([]);
+    setHistoryOffset(0);
   }
 
   async function addDailyTokenLimit(r: TokenRow) {
@@ -991,7 +1105,7 @@ if (tu.ok) {
   const isAdmin = user.role === "admin";
 
   return (
-    <main className="min-h-screen bg-black text-gray-100">
+    <main className="min-h-screen overflow-x-hidden bg-black text-gray-100">
       {/* Header */}
       <header className="flex items-center justify-between gap-2 border-b border-gray-800 px-3 py-3 sm:px-6 sm:py-4">
         <h1 className="text-base font-bold sm:text-xl">👑 Panel SuperAdmin</h1>
@@ -1023,18 +1137,90 @@ if (tu.ok) {
           </p>
         </div>
       ) : (
-        <div className="mx-auto max-w-6xl px-3 py-4 sm:px-6 sm:py-8">
-          {/* Statistik */}
-          <div className="grid grid-cols-2 gap-2 sm:gap-4 md:grid-cols-5">
-            {stats && (
-              <>
-                <StatCard icon="👥" label="Total User" value={stats.total_users} />
-                <StatCard icon="✅" label="User Aktif" value={stats.active_users} />
-                <StatCard icon="💬" label="Percakapan" value={stats.total_conversations} />
-                <StatCard icon="✉️" label="Total Pesan" value={stats.total_messages} />
-                <StatCard icon="🎯" label="Total Token" value={stats.total_tokens} />
-              </>
-            )}
+        <div className="mx-auto max-w-6xl space-y-3 px-3 py-4 sm:px-6 sm:py-6">
+          {stats && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+              <StatCard icon="👥" label="Total User" value={stats.total_users} />
+              <StatCard icon="✅" label="User Aktif" value={stats.active_users} />
+              <StatCard icon="💬" label="Percakapan" value={stats.total_conversations} />
+              <StatCard icon="✉️" label="Total Pesan" value={stats.total_messages} />
+              <StatCard icon="🎯" label="Total Token" value={stats.total_tokens} className="col-span-2 sm:col-span-1" />
+            </div>
+          )}
+
+          <div className="rounded-xl border border-gray-800 bg-gray-900 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-gray-200">🔋 Saldo & Meteran Sumopod</span>
+              <div className="flex gap-1.5">
+                <button type="button" onClick={syncSumopodMeter} className="rounded-md border border-emerald-700/60 bg-emerald-950/40 px-2 py-1 text-[11px] text-emerald-300">🔄 Sync</button>
+                <button type="button" onClick={() => calibrateSumopodModel()} className="rounded-md border border-blue-600/60 bg-blue-950/40 px-2 py-1 text-[11px] text-blue-300">+ Model</button>
+              </div>
+            </div>
+            <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {(sumopodModels.filter((m) => m.is_default).length > 0 ? sumopodModels.filter((m) => m.is_default) : sumopodModels.slice(0, 1)).map((m) => (
+                <div key={m.model_name} className="rounded-lg border border-gray-800 bg-black/50 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-xs font-bold text-white">{m.model_name} {m.is_default && <span className="ml-1 rounded bg-emerald-900/50 px-1.5 py-0.5 text-[10px] text-emerald-300">Aktif</span>}</span>
+                    <button type="button" onClick={() => calibrateSumopodModel(m.model_name, m.display_name, m.remaining_tokens, m.remaining_credit_usd)} className="rounded border border-amber-700/60 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-300">⚖️ Kalibrasi</button>
+                  </div>
+                  <div className="mt-1.5 flex items-end justify-between">
+                    <p className={`text-lg font-bold ${m.remaining_tokens <= 0 ? "text-red-400" : "text-emerald-300"}`}>{m.remaining_tokens.toLocaleString("id-ID")} <span className="text-xs font-normal text-gray-400">tok</span></p>
+                    <div className="text-right text-[11px] text-gray-400">
+                      <p>Key: ${m.latest_key_spend_usd.toFixed(4)}</p>
+                      <p>Kredit: ${m.remaining_credit_usd.toFixed(4)}</p>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 flex justify-between border-t border-gray-800 pt-1 text-[10px] text-gray-400">
+                    <span>Awal: {m.initial_tokens.toLocaleString("id-ID")}</span>
+                    <span>Pakai: {m.used_tokens_since_calibration.toLocaleString("id-ID")}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-gray-800 bg-gray-900 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-gray-200">🆓 Meteran 2 Model Gratis (Chat Harian)</span>
+                <span className="hidden rounded bg-gray-800 px-2 py-0.5 text-[10px] text-gray-400 sm:inline">Reset 09:00 WIT</span>
+              </div>
+              <button type="button" onClick={() => load()} className="rounded-md border border-sky-700/60 bg-sky-950/40 px-2.5 py-1 text-[11px] text-sky-300 hover:bg-sky-900/40">🔄 Refresh</button>
+            </div>
+            <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {(["groq", "openrouter"] as const).map((prov) => {
+                const info = freeModels?.[prov];
+                const isOr = prov === "openrouter";
+                const limit = Math.max(1, info?.daily_limit ?? (isOr ? 48 : 950));
+                const used = info?.used ?? 0;
+                const rem = Math.max(0, limit - used);
+                const pct = Math.min(100, Math.round((used / limit) * 100));
+                const blk = Boolean(info?.blocked_until_utc) || rem === 0;
+                const cd = Boolean(info?.cooldown);
+                const cfg = Boolean(info?.configured);
+                const badge = !cfg ? "Belum Diset" : blk ? "Limit Habis" : cd ? "Cooldown" : isOr ? "Lapis 2 · Gambar & Panjang" : "Lapis 1 · Utama";
+                const bCls = !cfg ? "bg-gray-800 text-gray-400" : blk ? "border border-red-800/60 bg-red-950/80 text-red-300" : cd ? "border border-amber-800/60 bg-amber-950/80 text-amber-300" : isOr ? "bg-emerald-900/50 text-emerald-300" : "bg-sky-900/50 text-sky-300";
+                const barCls = blk ? "bg-red-500" : pct >= 80 ? "bg-amber-400" : isOr ? "bg-emerald-400" : "bg-sky-400";
+                return (
+                  <div key={prov} className="rounded-lg border border-gray-800 bg-black/50 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-gray-200">{isOr ? "2. OpenRouter (:free)" : "1. Groq (Utama Teks)"}</span>
+                      <span className={`rounded px-2 py-0.5 text-[10px] font-medium ${bCls}`}>{badge}</span>
+                    </div>
+                    <p className="mt-1 truncate font-mono text-[11px] text-gray-400">{info?.model || (isOr ? "google/gemma-4-26b-a4b-it:free" : "openai/gpt-oss-120b")}</p>
+                    <div className="mt-2 flex items-baseline justify-between">
+                      <p className={`text-lg font-bold ${blk ? "text-red-400" : isOr ? "text-emerald-300" : "text-sky-300"}`}>{rem.toLocaleString("id-ID")} <span className="text-xs font-normal text-gray-400">/ {limit.toLocaleString("id-ID")} req tersisa</span></p>
+                      <span className="text-[11px] text-gray-400">{pct}%</span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-gray-800"><div className={`h-full transition-all ${barCls}`} style={{ width: `${pct}%` }} /></div>
+                    <div className="mt-2 flex justify-between border-t border-gray-800/80 pt-1.5 text-[10px] text-gray-400">
+                      <span>Terpakai hari ini: {used.toLocaleString("id-ID")} req</span>
+                      <span>{isOr ? "Teks & Gambar" : "Teks <= 6.500 tok"}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {/* Tabs */}
@@ -1139,7 +1325,9 @@ if (tu.ok) {
             </button>
                </div>
 
-          {error && (
+          {token && <AdminMonitoringOverviewCard token={token} />}
+
+        {error && (
             <p className="mt-4 rounded-lg bg-red-900/40 px-3 py-2 text-sm text-red-300">
               {error}
             </p>
@@ -1497,6 +1685,25 @@ if (tu.ok) {
                   </button>
                 </div>
               )}
+
+              <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-gray-800 pt-3">
+                <button
+                  onClick={() =>
+                    requestAdminPassword({
+                      title:
+                        `Tutup kasus Telegram Update ID ${item.update_id} (${item.error_code || item.status}). ` +
+                        "Kasus akan ditandai selesai ditangani admin (closed_by_admin) dan dihapus dari daftar pantauan aktif.",
+                      url: `${API_URL}/api/v1/admin/telegram-central/${item.update_id}/close-case`,
+                      method: "POST",
+                      body: {},
+                      successMessage: `Kasus Update ID ${item.update_id} berhasil ditutup.`,
+                    })
+                  }
+                  className="rounded-lg border border-gray-700 bg-gray-800 px-3.5 py-2 text-xs font-semibold text-gray-200 hover:border-red-700 hover:bg-red-950/60 hover:text-red-200"
+                >
+                  ✕ Tutup Kasus
+                </button>
+              </div>
             </div>
           );
         })}
@@ -2013,61 +2220,94 @@ if (tu.ok) {
                     <th className="px-4 py-3">Email</th>
                     <th className="px-4 py-3">Nama</th>
                     <th className="px-4 py-3">Profesi</th>
+                    <th className="px-4 py-3">Paket / Saldo</th>
+                    <th className="px-4 py-3">Login Terakhir</th>
                     <th className="px-4 py-3">Role</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Aksi</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((u) => (
-                    <tr key={u.id} className="border-t border-gray-800">
-                      <td className="px-4 py-3">{u.email}</td>
-                      <td className="px-4 py-3">{u.full_name || "—"}</td>
-                      <td className="px-4 py-3 text-gray-400">{u.profession}</td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-xs ${
-                            u.role === "admin"
-                              ? "bg-amber-600/30 text-amber-300"
-                              : "bg-gray-700 text-gray-300"
-                          }`}
-                        >
-                          {u.role}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-xs ${
-                            u.status === "active"
-                              ? "bg-emerald-600/30 text-emerald-300"
-                              : u.status === "pending"
+                  {users.map((u) => {
+                    const isSelf = u.id === user.id || u.email === user.email;
+                    return (
+                      <tr key={u.id} className="border-t border-gray-800">
+                        <td className="px-4 py-3">{u.email}</td>
+                        <td className="px-4 py-3">{u.full_name || "—"}</td>
+                        <td className="px-4 py-3 text-gray-400">{u.profession}</td>
+                        <td className="px-4 py-3">
+                          <span className="text-xs font-medium text-amber-300">
+                            {u.package_name || "Starter"}
+                          </span>
+                          <p className="text-xs text-gray-400">
+                            {`${(u.topup_balance ?? 0).toLocaleString("id-ID")} token`}
+                          </p>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-xs text-gray-400">
+                          {u.last_login_at
+                            ? new Date(u.last_login_at).toLocaleString("id-ID", {
+                                dateStyle: "medium",
+                                timeStyle: "short",
+                              })
+                            : "Belum pernah"}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-xs ${
+                              u.role === "admin"
                                 ? "bg-amber-600/30 text-amber-300"
-                                : "bg-red-600/30 text-red-300"
-                          }`}
-                        >
-                          {u.status === "active"
-                            ? "aktif"
-                            : u.status === "pending"
-                              ? "⏳ menunggu"
-                              : "ditolak"}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap gap-1">
-                          <MiniBtn onClick={() => toggleActive(u)}>
-                            {u.is_active ? "Nonaktifkan" : "Aktifkan"}
-                          </MiniBtn>
-                          <MiniBtn onClick={() => toggleRole(u)}>
-                            {u.role === "admin" ? "→ User" : "→ Admin"}
-                          </MiniBtn>
-                          <MiniBtn onClick={() => resetPassword(u)}>Reset PW</MiniBtn>
-                          <MiniBtn danger onClick={() => removeUser(u)}>
-                            Hapus
-                          </MiniBtn>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                                : "bg-gray-700 text-gray-300"
+                            }`}
+                          >
+                            {u.role}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-xs ${
+                              u.status === "active"
+                                ? "bg-emerald-600/30 text-emerald-300"
+                                : u.status === "pending"
+                                  ? "bg-amber-600/30 text-amber-300"
+                                  : "bg-red-600/30 text-red-300"
+                            }`}
+                          >
+                            {u.status === "active"
+                              ? "aktif"
+                              : u.status === "pending"
+                                ? "⏳ menunggu"
+                                : "ditolak"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          {isSelf ? (
+                            <span className="inline-flex items-center rounded-full border border-blue-700/50 bg-blue-950/40 px-2.5 py-0.5 text-xs font-medium text-blue-300">
+                              Akun Anda
+                            </span>
+                          ) : (
+                            <div className="inline-flex flex-nowrap items-center gap-1.5">
+                              <IconBtn onClick={() => toggleActive(u)} title={u.is_active ? "Nonaktifkan akun" : "Aktifkan akun"} variant={u.is_active ? "amber" : "emerald"}>
+                                {u.is_active
+                                  ? <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><circle cx="10" cy="10" r="7" /><path strokeLinecap="round" d="M5.2 5.2l9.6 9.6" /></svg>
+                                  : <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><circle cx="10" cy="10" r="7" /><path strokeLinecap="round" strokeLinejoin="round" d="M7 10.2l2 2 4-4.2" /></svg>}
+                              </IconBtn>
+                              <IconBtn onClick={() => toggleRole(u)} title={u.role === "admin" ? "Ubah ke User" : "Jadikan Admin"} variant={u.role === "admin" ? "neutral" : "blue"}>
+                                {u.role === "admin"
+                                  ? <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><circle cx="10" cy="6.5" r="3" /><path strokeLinecap="round" d="M4.5 16.5c.8-2.8 3-4.2 5.5-4.2s4.7 1.4 5.5 4.2" /></svg>
+                                  : <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><path strokeLinecap="round" strokeLinejoin="round" d="M10 2.5l6 2.5v4.5c0 4.1-2.6 7.4-6 8.5-3.4-1.1-6-4.4-6-8.5V5l6-2.5z" /></svg>}
+                              </IconBtn>
+                              <IconBtn onClick={() => resetPassword(u)} title="Reset Password" variant="neutral">
+                                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><circle cx="7" cy="10" r="3.5" /><path strokeLinecap="round" strokeLinejoin="round" d="M10.5 10H17v2.5M14.5 10v2" /></svg>
+                              </IconBtn>
+                              <IconBtn onClick={() => removeUser(u)} title="Hapus Akun" variant="red">
+                                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><path strokeLinecap="round" strokeLinejoin="round" d="M3.5 5.5h13M8 5.5V4a1 1 0 011-1h2a1 1 0 011 1v1.5m-6.5 0l.7 10a1.5 1.5 0 001.5 1.4h4.6a1.5 1.5 0 001.5-1.4l.7-10" /></svg>
+                              </IconBtn>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -2117,22 +2357,11 @@ if (tu.ok) {
                         {r.daily_used.toLocaleString("id-ID")}
                       </td>
                       <td className="px-4 py-3 text-right text-gray-300">
-                        {r.daily_limit === null
-                          ? "Tanpa batas"
-                          : r.daily_limit.toLocaleString("id-ID")}
-                        <p className="text-xs text-gray-500">
-                          Sisa: {r.daily_remaining === null
-                            ? "—"
-                            : r.daily_remaining.toLocaleString("id-ID")}
-                        </p>
+                        {r.role === "admin" || r.daily_limit === null ? "Tanpa batas" : r.daily_limit.toLocaleString("id-ID")}<p className="text-xs text-gray-500">Sisa: {r.role === "admin" || r.daily_remaining === null ? "∞" : r.daily_remaining.toLocaleString("id-ID")}</p>
                       </td>
-                      <td className={`px-4 py-3 text-right font-semibold ${r.topup_balance < 0 ? "text-red-400" : "text-emerald-300"}`}>
-                        {r.topup_balance < 0
-                          ? `Utang ${Math.abs(r.topup_balance).toLocaleString("id-ID")}`
-                          : r.topup_balance.toLocaleString("id-ID")}
-                      </td>
+                      <td className={`px-4 py-3 text-right font-semibold ${r.role !== "admin" && r.topup_balance < 0 ? "text-red-400" : "text-emerald-300"}`}>{r.role === "admin" ? "Tanpa batas" : r.topup_balance < 0 ? `Utang ${Math.abs(r.topup_balance).toLocaleString("id-ID")}` : r.topup_balance.toLocaleString("id-ID")}</td>
                       <td className="px-4 py-3 text-center">
-                        {r.role !== "admin" && (
+                        {true && (
                           <div className="inline-flex items-center justify-center gap-1.5">
                             <button
                               type="button"
@@ -2160,9 +2389,9 @@ if (tu.ok) {
                             <button
                               type="button"
                               onClick={() => resetTokenBalance(r)}
-                              disabled={r.topup_balance <= 0}
-                              title="Reset Saldo"
-                              aria-label="Reset Saldo"
+                              disabled={r.topup_balance < 0 || (r.topup_balance === 0 && r.total_tokens === 0 && r.requests === 0 && r.daily_used === 0 && (r.daily_limit ?? 0) === 0)}
+                              title="Reset Semua Token User Ini ke 0"
+                              aria-label="Reset Semua Token User Ini ke 0"
                               className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-red-700 text-red-300 hover:bg-red-950 disabled:cursor-not-allowed disabled:opacity-40"
                             >
                               <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4">
@@ -2200,6 +2429,14 @@ if (tu.ok) {
                     className="rounded-lg border border-red-700/70 bg-red-950/40 px-3 py-2 text-xs font-medium text-red-300 hover:bg-red-950 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Hapus Terpilih ({selectedHistoryIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={deleteAllTokenHistory}
+                    disabled={transactionHistory.total === 0 || historyLoading}
+                    className="rounded-lg border border-red-600/80 bg-red-900/50 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-800/70 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    🗑️ Hapus Semua ({transactionHistory.total.toLocaleString("id-ID")})
                   </button>
                   <button
                     type="button"
@@ -2390,30 +2627,88 @@ if (tu.ok) {
             </section>
           )}
 
-          {/* Monitoring Review Token - baca saja */}
-          {tab === "review" && (
+          {/* Monitoring Review Token */}
+          {tab === "review" && (() => {
+            const totalLockedTopup = reservationReviews.reduce((acc, item) => acc + (item.reserved_topup || 0), 0);
+            const expiredPendingCount = reservationReviews.filter((item) => item.is_expired && !item.result_status).length;
+            const needsReviewCount = reservationReviews.filter((item) => item.reservation_status === "needs_review").length;
+            const filteredReviews = reservationReviews.filter((item) => {
+              if (reviewFilter === "needs_review") return item.reservation_status === "needs_review";
+              if (reviewFilter === "expired") return Boolean(item.is_expired);
+              if (reviewFilter === "pending") return item.reservation_status === "pending" && !item.is_expired;
+              return true;
+            });
+            return (
             <div className="mt-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-800 bg-gray-900 p-4">
                 <div>
                   <h2 className="font-semibold">Monitoring Reservasi Token</h2>
                   <p className="mt-1 text-xs text-gray-400">
-                    Periksa bukti hasil AI dan setujui settlement setelah data token diverifikasi.
+                    Periksa bukti hasil AI, setujui settlement, atau kembalikan saldo cadangan untuk transaksi yang gagal.
                   </p>
                 </div>
-                <button
-                  onClick={load}
-                  className="rounded-lg bg-gray-700 px-3 py-2 text-xs hover:bg-gray-600"
-                >
-                  ↻ Muat Ulang
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  {expiredPendingCount > 0 && (
+                    <button
+                      onClick={releaseExpiredReservations}
+                      className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-semibold text-black hover:bg-amber-500"
+                    >
+                      🧹 Lepas {expiredPendingCount} Pending Kedaluwarsa
+                    </button>
+                  )}
+                  <button
+                    onClick={load}
+                    className="rounded-lg bg-gray-700 px-3 py-2 text-xs hover:bg-gray-600"
+                  >
+                    ↻ Muat Ulang
+                  </button>
+                </div>
               </div>
 
-              {reservationReviews.length === 0 ? (
+              <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+                  <p className="text-xs text-gray-400">Total Antrean Review</p>
+                  <p className="mt-1 text-xl font-bold text-white">{reservationReviews.length}</p>
+                </div>
+                <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+                  <p className="text-xs text-gray-400">Cadangan Top Up Tertahan</p>
+                  <p className="mt-1 text-xl font-bold text-amber-300">{totalLockedTopup.toLocaleString("id-ID")} tok</p>
+                </div>
+                <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+                  <p className="text-xs text-gray-400">Needs Review</p>
+                  <p className="mt-1 text-xl font-bold text-red-300">{needsReviewCount}</p>
+                </div>
+                <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+                  <p className="text-xs text-gray-400">Pending Kedaluwarsa</p>
+                  <p className="mt-1 text-xl font-bold text-blue-300">{expiredPendingCount}</p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {([
+                  ["all", `Semua (${reservationReviews.length})`],
+                  ["needs_review", `Needs Review (${needsReviewCount})`],
+                  ["expired", `Kedaluwarsa (${expiredPendingCount})`],
+                  ["pending", `Pending Aktif (${reservationReviews.filter((i) => i.reservation_status === "pending" && !i.is_expired).length})`],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    onClick={() => setReviewFilter(key)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
+                      reviewFilter === key ? "bg-blue-600 text-white" : "bg-gray-900 text-gray-400 hover:bg-gray-800"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {filteredReviews.length === 0 ? (
                 <div className="rounded-xl border border-gray-800 bg-gray-900 p-8 text-center text-gray-400">
-                  ✅ Tidak ada reservasi yang memerlukan review.
+                  ✅ Tidak ada reservasi pada kategori ini.
                 </div>
               ) : (
-                reservationReviews.map((r) => (
+                filteredReviews.map((r) => (
                   <div
                     key={r.reservation_id}
                     className="space-y-3 rounded-xl border border-amber-700/40 bg-gray-900 p-4"
@@ -2429,6 +2724,11 @@ if (tu.ok) {
                         <span className="rounded-lg bg-amber-900/50 px-2 py-1 text-amber-300">
                           Reservasi: {r.reservation_status}
                         </span>
+                        {r.is_expired && (
+                          <span className="rounded-lg bg-red-900/50 px-2 py-1 text-red-300">
+                            Kedaluwarsa (lebih dari 10 mnt)
+                          </span>
+                        )}
                         {r.result_status && (
                           <span className="rounded-lg bg-blue-900/50 px-2 py-1 text-blue-300">
                             Hasil: {r.result_status}
@@ -2498,39 +2798,62 @@ if (tu.ok) {
                       </details>
                     )}
 
-                    {["pending", "needs_review"].includes(r.reservation_status) &&
-                      ["received", "needs_review"].includes(r.result_status || "") &&
-                      r.prompt_tokens !== null &&
-                      r.completion_tokens !== null &&
-                      r.total_tokens !== null &&
-                      Number.isSafeInteger(r.prompt_tokens) &&
-                      Number.isSafeInteger(r.completion_tokens) &&
-                      Number.isSafeInteger(r.total_tokens) &&
-                      r.prompt_tokens >= 0 &&
-                      r.completion_tokens >= 0 &&
-                      r.total_tokens > 0 &&
-                      r.prompt_tokens <= 2147483647 &&
-                      r.completion_tokens <= 2147483647 &&
-                      r.total_tokens <= 2147483647 &&
-                      r.prompt_tokens + r.completion_tokens === r.total_tokens &&
-                      !!r.skill && (
-                        <div className="border-t border-gray-800 pt-3">
-                          <button
-                            onClick={() => settleReservation(r)}
-                            className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-600"
-                          >
-                            ✓ Setujui Settlement
-                          </button>
-                          <p className="mt-2 text-xs text-gray-500">
-                            Memerlukan konfirmasi password Admin. Periksa bukti token sebelum menyetujui.
-                          </p>
+                    {["pending", "needs_review"].includes(r.reservation_status) && (
+                      <div className="border-t border-gray-800 pt-3">
+                        <div className="flex flex-wrap gap-2">
+                          {["received", "needs_review"].includes(r.result_status || "") &&
+                            r.prompt_tokens !== null &&
+                            r.completion_tokens !== null &&
+                            r.total_tokens !== null &&
+                            Number.isSafeInteger(r.prompt_tokens) &&
+                            Number.isSafeInteger(r.completion_tokens) &&
+                            Number.isSafeInteger(r.total_tokens) &&
+                            r.prompt_tokens >= 0 &&
+                            r.completion_tokens >= 0 &&
+                            r.total_tokens > 0 &&
+                            r.prompt_tokens <= 2147483647 &&
+                            r.completion_tokens <= 2147483647 &&
+                            r.total_tokens <= 2147483647 &&
+                            r.prompt_tokens + r.completion_tokens === r.total_tokens &&
+                            !!r.skill && (
+                              <button
+                                onClick={() => settleReservation(r)}
+                                className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-600"
+                              >
+                                ✓ Setujui Settlement
+                              </button>
+                            )}
+
+                          {["received", "needs_review"].includes(r.result_status || "") &&
+                            (r.total_tokens === null || r.prompt_tokens === null || r.completion_tokens === null) && (
+                              <button
+                                onClick={() => settleReservationManual(r)}
+                                className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-600"
+                              >
+                                ✏️ Input Token & Setujui Settlement
+                              </button>
+                            )}
+
+                          {!r.result_status && (
+                            <button
+                              onClick={() => cancelReservationReview(r)}
+                              className="rounded-lg border border-amber-600/60 bg-amber-950/40 px-4 py-2 text-sm font-semibold text-amber-200 hover:bg-amber-900/50"
+                            >
+                              ↩️ Kembalikan Saldo ({r.reserved_topup.toLocaleString("id-ID")} tok)
+                            </button>
+                          )}
                         </div>
-                      )}
+                        <p className="mt-2 text-xs text-gray-500">
+                          Memerlukan konfirmasi password Admin. Kembalikan saldo jika hasil AI belum tersedia.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 ))
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* Daftar skill */}
           {tab === "skills" && (
@@ -2629,43 +2952,18 @@ if (tu.ok) {
   );
 }
 
-function StatCard({
-  icon,
-  label,
-  value,
-}: {
-  icon: string;
-  label: string;
-  value: number;
-}) {
-  return (
-    <div className="rounded-xl border border-gray-800 bg-gray-900 p-5">
-      <p className="text-2xl">{icon}</p>
-      <p className="mt-1 text-2xl font-bold">{value}</p>
-      <p className="text-xs text-gray-400">{label}</p>
-    </div>
-  );
-}
+function StatCard({ icon, label, value, className = "" }: { icon: string; label: string; value: number; className?: string }) { return (<div className={`flex flex-col justify-between rounded-lg border border-gray-800 bg-gray-900 p-2.5 ${className}`}><div className="flex items-center justify-between gap-1.5"><span className="text-sm leading-none">{icon}</span><span className="truncate text-[11px] text-gray-400">{label}</span></div><p className="mt-1.5 text-base font-bold leading-tight text-white sm:text-lg">{value.toLocaleString("id-ID")}</p></div>); }
 
-function MiniBtn({
-  children,
-  onClick,
-  danger = false,
-}: {
-  children: React.ReactNode;
-  onClick: () => void;
-  danger?: boolean;
+function IconBtn({ children, onClick, title, variant = "neutral" }: {
+  children: React.ReactNode; onClick: () => void; title: string;
+  variant?: "neutral" | "amber" | "emerald" | "blue" | "red";
 }) {
-  return (
-    <button
-      onClick={onClick}
-      className={`rounded-md border px-2 py-1 text-xs ${
-        danger
-          ? "border-red-700/50 text-red-300 hover:bg-red-900/40"
-          : "border-gray-700 text-gray-300 hover:bg-gray-800"
-      }`}
-    >
-      {children}
-    </button>
-  );
+  const c = {
+    neutral: "border-gray-700 text-gray-300 hover:bg-gray-800",
+    amber: "border-amber-700/70 text-amber-300 hover:bg-amber-950/50",
+    emerald: "border-emerald-700/70 text-emerald-300 hover:bg-emerald-950/50",
+    blue: "border-blue-700/70 text-blue-300 hover:bg-blue-950/50",
+    red: "border-red-700/70 text-red-300 hover:bg-red-950/50",
+  }[variant];
+  return <button type="button" onClick={onClick} title={title} aria-label={title} className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${c}`}>{children}</button>;
 }

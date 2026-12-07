@@ -17,7 +17,7 @@ fd, db_path = tempfile.mkstemp(
     suffix=".db",
 )
 os.close(fd)
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+# DATABASE_URL dikelola oleh tests/conftest.py
 
 from app.main import app
 from app.models.database import Base, get_db
@@ -241,6 +241,11 @@ class TelegramWebhookTests(unittest.TestCase):
         completion_tokens=5,
         total_tokens=15,
     ):
+        # Simulasikan akun yang sudah aktif agar pengujian
+        # benar-benar mencapai validasi dan settlement balasan.
+        self.account.status = "active"
+        self.db.commit()
+
         conversation = Conversation(
             id=str(uuid.uuid4()),
             user_id=self.user.id,

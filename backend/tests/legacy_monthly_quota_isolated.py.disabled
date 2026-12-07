@@ -1,0 +1,193 @@
+import os
+import tempfile
+import uuid
+import unittest
+from pathlib import Path
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from fastapi import HTTPException
+
+fd, db_path = tempfile.mkstemp(
+    prefix="one_master_quota_", suffix=".db"
+)
+os.close(fd)
+
+os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+
+from app.models.database import Base
+from app.models.conversation import Conversation, Message
+from app.models.user import User
+from app.models.subscription import TokenWallet
+from app.models.token_usage import TokenUsage
+from app.models.token_reservation import TokenReservation
+from app.services.quota_service import (
+    monthly_token_usage,
+    current_month_utc_range,
+)
+from app.services.token_service import reserve_tokens
+
+engine = create_engine(
+    f"sqlite:///{db_path}",
+    connect_args={"check_same_thread": False},
+)
+Session = sessionmaker(bind=engine, autoflush=False)
+
+
+class MonthlyQuotaTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        Base.metadata.create_all(bind=engine)
+
+    @classmethod
+    def tearDownClass(cls):
+        engine.dispose()
+        Path(db_path).unlink(missing_ok=True)
+
+    def setUp(self):
+        self.db = Session()
+
+        self.user = User(
+            id=str(uuid.uuid4()),
+            email=f"quota-{uuid.uuid4()}@example.invalid",
+            password_hash="not-a-real-password",
+            full_name="Pengguna Tes Kuota",
+            role="user",
+            status="active",
+            is_active=True,
+            monthly_token_limit=1000,
+        )
+        self.db.add(self.user)
+        self.db.flush()
+
+        self.wallet = TokenWallet(
+            user_id=self.user.id,
+            topup_balance=10000,
+        )
+        self.db.add(self.wallet)
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+
+    def add_usage(self, amount):
+        self.db.add(TokenUsage(
+            user_id=self.user.id,
+            skill="general",
+            prompt_tokens=amount,
+            completion_tokens=0,
+            total_tokens=amount,
+        ))
+        self.db.commit()
+
+    def add_pending_reservation(self, amount):
+        reservation = TokenReservation(
+            id=str(uuid.uuid4()),
+            user_id=self.user.id,
+            subscription_id=None,
+            reserved_monthly=0,
+            reserved_topup=amount,
+            reserved_daily=0,
+            actual_tokens=0,
+            status="pending",
+            reference="quota-test",
+            description="Tes kuota bulanan",
+        )
+        self.db.add(reservation)
+        self.db.commit()
+        return reservation
+
+    def test_01_actual_and_pending_are_counted(self):
+        self.add_usage(200)
+        self.add_pending_reservation(300)
+
+        limit, used = monthly_token_usage(self.db, self.user)
+
+        self.assertEqual(limit, 1000)
+        self.assertEqual(used, 500)
+        print("LULUS: pemakaian aktual + reservasi pending dihitung")
+
+    def test_02_reservation_rejected_when_quota_insufficient(self):
+        self.add_usage(700)
+
+        with self.assertRaises(HTTPException) as error:
+            reserve_tokens(
+                self.db,
+                self.user,
+                301,
+                "quota-rejected",
+                "Tes penolakan kuota",
+            )
+
+        self.assertEqual(error.exception.status_code, 429)
+
+        wallet = self.db.query(TokenWallet).filter_by(
+            user_id=self.user.id
+        ).one()
+
+        self.assertEqual(wallet.topup_balance, 10000)
+        self.assertEqual(
+            self.db.query(TokenReservation).filter_by(
+                user_id=self.user.id
+            ).count(),
+            0,
+        )
+        print("LULUS: reservasi melebihi kuota ditolak tanpa memotong saldo")
+
+    def test_03_reservation_allowed_at_remaining_limit(self):
+        self.add_usage(700)
+
+        reservation = reserve_tokens(
+            self.db,
+            self.user,
+            300,
+            "quota-accepted",
+            "Tes reservasi sesuai sisa kuota",
+        )
+
+        self.assertIsNotNone(reservation)
+        self.assertEqual(reservation.status, "pending")
+
+        wallet = self.db.query(TokenWallet).filter_by(
+            user_id=self.user.id
+        ).one()
+
+        self.assertEqual(wallet.topup_balance, 9700)
+
+        limit, used = monthly_token_usage(self.db, self.user)
+
+        self.assertEqual(limit, 1000)
+        self.assertEqual(used, 1000)
+        print("LULUS: reservasi sesuai kuota diterima dan saldo dipotong")
+
+    def test_04_admin_is_not_limited(self):
+        admin = User(
+            id=str(uuid.uuid4()),
+            email=f"admin-{uuid.uuid4()}@example.invalid",
+            password_hash="not-a-real-password",
+            role="admin",
+            status="active",
+            is_active=True,
+        )
+        self.db.add(admin)
+        self.db.commit()
+
+        result = reserve_tokens(
+            self.db,
+            admin,
+            999999999,
+            "admin-unlimited",
+            "Tes admin unlimited",
+        )
+
+        self.assertIsNone(result)
+        print("LULUS: admin tidak terkena reservasi kuota")
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        engine.dispose()
+        Path(db_path).unlink(missing_ok=True)

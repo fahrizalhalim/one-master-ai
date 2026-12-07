@@ -8,10 +8,10 @@ fd, db_path = tempfile.mkstemp(
 )
 os.close(fd)
 
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from fastapi import HTTPException
 
 from app.models.database import Base
 from app.models.conversation import Conversation, Message
@@ -95,6 +95,7 @@ def test_daily_limits_and_admin_unlimited():
     db = Session()
     try:
         starter = make_user(db)
+        make_wallet(db, starter, balance=1000)
         admin = make_user(db, "admin")
 
         limit, used = daily_token_usage(db, starter)
@@ -112,6 +113,7 @@ def test_active_business_plan_limit():
     db = Session()
     try:
         user = make_user(db)
+        make_wallet(db, user, balance=1000)
 
         now_wit = datetime.now(WIT).replace(tzinfo=None)
         plan = SubscriptionPlan(
@@ -149,6 +151,7 @@ def test_pending_and_needs_review_count_but_topup_does_not():
     db = Session()
     try:
         user = make_user(db)
+        make_wallet(db, user, balance=1000)
 
         add_usage(db, user, 100)
         add_pending(db, user, daily=200, topup=500, status="pending")
@@ -163,7 +166,7 @@ def test_pending_and_needs_review_count_but_topup_does_not():
         db.close()
 
 
-def test_reservation_uses_daily_quota_before_topup():
+def test_reservation_rejected_when_daily_limit_insufficient():
     db = Session()
     try:
         user = make_user(db)
@@ -172,26 +175,55 @@ def test_reservation_uses_daily_quota_before_topup():
         add_usage(db, user, 49990)
         db.commit()
 
-        reservation = reserve_tokens(
-            db,
-            user,
-            20,
-            "daily-topup-test",
-            "Tes pembagian paket dan Top Up",
-        )
-
-        assert reservation is not None
-        assert reservation.reserved_daily == 10
-        assert reservation.reserved_topup == 10
+        try:
+            reserve_tokens(
+                db,
+                user,
+                20,
+                "daily-limit-test",
+                "Tes penolakan batas harian",
+            )
+            raise AssertionError("Reservasi seharusnya ditolak.")
+        except HTTPException as exc:
+            assert exc.status_code == 429
+            assert "batas pemakaian token harian" in exc.detail.lower()
 
         wallet = db.query(TokenWallet).filter_by(
             user_id=user.id
         ).one()
-        assert wallet.topup_balance == 90
+        assert wallet.topup_balance == 100
 
         limit, used = daily_token_usage(db, user)
         assert limit == 50000
-        assert used == 50000
+        assert used == 49990
+    finally:
+        db.close()
+
+
+def test_negative_wallet_blocks_new_reservation():
+    db = Session()
+    try:
+        user = make_user(db)
+        make_wallet(db, user, balance=-20)
+        db.commit()  # Pastikan wallet tetap ada setelah rollback reservasi.
+
+        try:
+            reserve_tokens(
+                db,
+                user,
+                20,
+                "negative-wallet-test",
+                "Tes penolakan saldo berutang",
+            )
+            raise AssertionError("Reservasi seharusnya ditolak karena utang.")
+        except HTTPException as exc:
+            assert exc.status_code == 429
+            assert "utang 20 token" in exc.detail.lower()
+
+        wallet = db.query(TokenWallet).filter_by(
+            user_id=user.id
+        ).one()
+        assert wallet.topup_balance == -20
     finally:
         db.close()
 

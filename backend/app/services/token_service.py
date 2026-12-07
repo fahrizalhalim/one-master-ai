@@ -86,9 +86,6 @@ def reserve_tokens(
     Pemanggil lama tetap dapat menggunakan signature sebelumnya.
     """
 
-    if user.role == "admin":
-        return None
-
     if user.status != "active" or not user.is_active:
         raise HTTPException(status_code=403, detail="Akun belum aktif.")
 
@@ -407,6 +404,7 @@ def complete_reservation(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     skill: str = "general",
+    model: str | None = None,
     *,
     allow_needs_review: bool = False,
 ) -> None:
@@ -438,8 +436,6 @@ def complete_reservation(
                 detail="Pengguna reservasi tidak ditemukan.",
             )
 
-        is_admin = locked_user.role == "admin"
-
         reservation = (
             db.query(TokenReservation)
             .filter(
@@ -459,15 +455,10 @@ def complete_reservation(
         reserved_daily = int(reservation.reserved_daily or 0)
         reserved_topup = int(reservation.reserved_topup or 0)
 
-        if is_admin:
-            package_tokens = actual_tokens
-            topup_actual = 0
-        else:
-            # Semua token aktual dihitung ke batas harian dan ditagihkan
-            # ke saldo Top Up. Ini juga menangani reservasi lama yang
-            # dahulu hanya mengisi reserved_daily tanpa memotong saldo.
-            package_tokens = actual_tokens
-            topup_actual = actual_tokens
+        # Semua token aktual dihitung ke batas harian dan ditagihkan
+        # ke saldo Top Up untuk semua pengguna termasuk admin.
+        package_tokens = actual_tokens
+        topup_actual = actual_tokens
 
         if reservation.status == "completed":
             usage = (
@@ -544,6 +535,7 @@ def complete_reservation(
                 total_tokens=actual_tokens,
                 package_tokens=package_tokens,
                 reservation_id=reservation.id,
+                model=model,
                 created_at=reservation.created_at,
             )
         )

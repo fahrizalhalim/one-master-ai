@@ -12,7 +12,7 @@ from fastapi import HTTPException
 fd, db_path = tempfile.mkstemp(prefix="one_master_token_", suffix=".db")
 os.close(fd)
 
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+# DATABASE_URL dikelola oleh tests/conftest.py
 
 from app.models.database import Base
 from app.models.conversation import Conversation, Message
@@ -219,10 +219,10 @@ class TokenSettlementTests(unittest.TestCase):
         wallet = self.db.query(TokenWallet).filter_by(
             user_id=self.user.id
         ).one()
-        wallet.topup_balance -= 100
+        wallet.topup_balance = 0
         self.db.commit()
 
-        self.assertEqual(self.wallet_balance(), 900)
+        self.assertEqual(self.wallet_balance(), 0)
 
         complete_reservation(
             self.db, rid,
@@ -231,8 +231,36 @@ class TokenSettlementTests(unittest.TestCase):
             completion_tokens=40,
         )
 
-        self.assertEqual(self.wallet_balance(), 880)
-        print("LULUS: pemakaian melebihi reservasi dicatat")
+        self.assertEqual(self.wallet_balance(), -20)
+
+        usage = self.db.query(TokenUsage).filter_by(
+            reservation_id=rid
+        ).one()
+        transaction = self.db.query(TokenTransaction).filter_by(
+            reservation_id=rid,
+            transaction_type="usage",
+        ).one()
+        reservation = self.db.query(TokenReservation).filter_by(
+            id=rid
+        ).one()
+
+        self.assertEqual(usage.package_tokens, 120)
+        self.assertEqual(transaction.amount, -120)
+        self.assertEqual(transaction.balance_after, -20)
+        self.assertEqual(reservation.status, "completed")
+
+        # Retry identik tidak boleh menagih utang untuk kedua kalinya.
+        complete_reservation(
+            self.db, rid,
+            actual_tokens=120,
+            prompt_tokens=80,
+            completion_tokens=40,
+        )
+
+        self.assertEqual(self.wallet_balance(), -20)
+        self.assertEqual(self.count(TokenUsage, reservation_id=rid), 1)
+        self.assertEqual(self.count(TokenTransaction, reservation_id=rid), 1)
+        print("LULUS: saldo negatif dan settlement idempotent")
 
     def test_07_zero_actual_tokens(self):
         rid = self.create_reservation(100)

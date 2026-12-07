@@ -1,0 +1,474 @@
+"""Knowledge Base RAG berbasis File Saya dan Memori Persona Kustom per pengguna."""
+
+import json
+import math
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.services.document_service import STORAGE_DIR
+
+WIT_TZ = ZoneInfo("Asia/Jayapura")
+KB_STATE_DIR = STORAGE_DIR / "knowledge_state"
+MAX_PINNED_RAG_FILES = 5
+MAX_MEMORY_FACTS = 25
+
+PERSONA_PRESETS: dict[str, dict[str, str]] = {
+    "akademik": {
+        "label": "Akademik & Riset (Formal, Terstruktur, Sistematis)",
+        "instruction": (
+            "Gunakan gaya bahasa akademik formal Indonesia yang baku, objektif, dan sistematis. "
+            "Sertakan landasan konseptual, argumentasi runtut, dan rujukan bagian dokumen secara presisi."
+        ),
+    },
+    "eksekutif": {
+        "label": "Ringkasan Eksekutif (To-the-point, Poin Keputusan)",
+        "instruction": (
+            "Sajikan jawaban secara ringkas, langsung pada inti keputusan, dampak utama, dan rekomendasi tindakan konkret "
+            "dengan poin-poin terstruktur tanpa basa-basi."
+        ),
+    },
+    "teknis": {
+        "label": "Arsitek & Engineer (Detail Teknis, Langkah Implementasi)",
+        "instruction": (
+            "Fokus pada ketepatan arsitektur teknis, spesifikasi data, edge-case, dan langkah implementasi yang siap dieksekusi."
+        ),
+    },
+    "ringkas": {
+        "label": "Singkat & Padat (Maksimal 3–5 Poin Utama)",
+        "instruction": (
+            "Jawab sepadat mungkin maksimal 3–5 poin inti dengan kalimat pendek dan jelas."
+        ),
+    },
+}
+
+_STOPWORDS = {
+    "yang", "dan", "atau", "untuk", "dari", "dengan", "pada", "adalah",
+    "ini", "itu", "saya", "aku", "anda", "kamu", "tolong", "mohon",
+    "bisa", "buat", "bagaimana", "apakah", "jelaskan", "berikan",
+    "sebuah", "dalam", "agar", "juga", "lebih", "sekarang", "maka",
+    "akan", "dapat", "sudah", "belum", "tentang", "file", "dokumen",
+    "berkas", "tersebut", "mereka", "kapan", "dimana", "mengapa", "siapa",
+}
+
+
+def _user_state_file(user_id: str) -> Path:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(user_id or ""))
+    KB_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    return KB_STATE_DIR / f"{safe_id}.json"
+
+
+def _load_user_kb_state(user_id: str) -> dict[str, Any]:
+    fp = _user_state_file(user_id)
+    if not fp.exists():
+        return {"pinned_file_ids": [], "persona": "", "persona_preset": "", "memories": []}
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"pinned_file_ids": [], "persona": "", "persona_preset": "", "memories": []}
+        data.setdefault("pinned_file_ids", [])
+        data.setdefault("persona", "")
+        data.setdefault("persona_preset", "")
+        data.setdefault("memories", [])
+        return data
+    except Exception:
+        return {"pinned_file_ids": [], "persona": "", "persona_preset": "", "memories": []}
+
+
+def _save_user_kb_state(user_id: str, state: dict[str, Any]) -> None:
+    fp = _user_state_file(user_id)
+    tmp = fp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(fp)
+
+
+# ==============================================================================
+# 1. Manajemen Pin Dokumen RAG (File Saya)
+# ==============================================================================
+def get_pinned_rag_file_ids(user_id: str) -> list[str]:
+    state = _load_user_kb_state(user_id)
+    raw = state.get("pinned_file_ids") or []
+    return [str(x).strip() for x in raw if str(x).strip()][:MAX_PINNED_RAG_FILES]
+
+
+def pin_rag_file(user_id: str, file_id: str) -> tuple[bool, str]:
+    from app.services.workspace_service import list_files
+
+    fid = str(file_id or "").strip()
+    files = list_files(user_id, limit=200)
+    target = next((f for f in files if str(f.get("id") or "") == fid), None)
+    if target is None:
+        return False, "File tidak ditemukan di File Saya."
+
+    ext = str(target.get("extension") or Path(str(target.get("filename") or "")).suffix).lower()
+    if ext not in {".pdf", ".docx", ".doc", ".txt", ".md", ".xlsx", ".xls", ".pptx", ".ppt"}:
+        return False, "Format file ini belum dapat diindeks sebagai referensi teks RAG."
+
+    state = _load_user_kb_state(user_id)
+    pinned = [str(x) for x in (state.get("pinned_file_ids") or []) if x]
+    if fid in pinned:
+        return True, f"File '{target.get('filename', fid)}' sudah aktif di Knowledge Base RAG."
+    if len(pinned) >= MAX_PINNED_RAG_FILES:
+        return False, f"Maksimal {MAX_PINNED_RAG_FILES} dokumen dapat di-pin bersamaan. Lepas salah satu terlebih dahulu."
+
+    pinned.append(fid)
+    state["pinned_file_ids"] = pinned
+    _save_user_kb_state(user_id, state)
+    return True, f"📌 '{target.get('filename', fid)}' ditambahkan ke Knowledge Base RAG ({len(pinned)}/{MAX_PINNED_RAG_FILES})."
+
+
+def unpin_rag_file(user_id: str, file_id: str) -> tuple[bool, str]:
+    fid = str(file_id or "").strip()
+    state = _load_user_kb_state(user_id)
+    pinned = [str(x) for x in (state.get("pinned_file_ids") or []) if x and str(x) != fid]
+    state["pinned_file_ids"] = pinned
+    _save_user_kb_state(user_id, state)
+    return True, "Dokumen dilepas dari Knowledge Base RAG."
+
+
+def toggle_rag_file(user_id: str, file_id: str, filename: str = "") -> tuple[bool, str]:
+    fid = str(file_id or "").strip()
+    if fid in get_pinned_rag_file_ids(user_id):
+        return unpin_rag_file(user_id, fid)
+    return pin_rag_file(user_id, fid)
+
+
+def clear_rag_files(user_id: str) -> None:
+    state = _load_user_kb_state(user_id)
+    state["pinned_file_ids"] = []
+    _save_user_kb_state(user_id, state)
+
+
+def list_pinned_rag_files(user_id: str) -> list[dict[str, Any]]:
+    from app.services.workspace_service import list_files
+
+    pinned = get_pinned_rag_file_ids(user_id)
+    if not pinned:
+        return []
+    files_map = {str(f.get("id") or ""): f for f in list_files(user_id, limit=200)}
+    valid_ids: list[str] = []
+    out: list[dict[str, Any]] = []
+    for fid in pinned:
+        item = files_map.get(fid)
+        if item is not None:
+            valid_ids.append(fid)
+            out.append(item)
+    if len(valid_ids) != len(pinned):
+        state = _load_user_kb_state(user_id)
+        state["pinned_file_ids"] = valid_ids
+        _save_user_kb_state(user_id, state)
+    return out
+
+
+# ==============================================================================
+# 2. Chunking & Retrieval Skor Relevansi Dokumen
+# ==============================================================================
+def _tokenize(text: str) -> list[str]:
+    tokens = re.findall(r"[a-zA-Z0-9_]{3,}", str(text or "").lower())
+    return [t for t in tokens if t not in _STOPWORDS]
+
+
+def _chunk_text(text: str, chunk_size: int = 950, overlap: int = 160) -> list[str]:
+    clean = re.sub(r"\n{3,}", "\n\n", str(text or "").strip())
+    if not clean:
+        return []
+    if len(clean) <= chunk_size:
+        return [clean]
+
+    paragraphs = [p.strip() for p in clean.split("\n\n") if p.strip()]
+    chunks: list[str] = []
+    current = ""
+    for para in paragraphs:
+        if len(para) > chunk_size:
+            if current:
+                chunks.append(current.strip())
+                current = ""
+            start = 0
+            while start < len(para):
+                end = min(len(para), start + chunk_size)
+                chunks.append(para[start:end].strip())
+                if end >= len(para):
+                    break
+                start = max(start + 1, end - overlap)
+            continue
+
+        candidate = f"{current}\n\n{para}" if current else para
+        if len(candidate) <= chunk_size:
+            current = candidate
+        else:
+            chunks.append(current.strip())
+            tail = current[-overlap:].strip() if overlap > 0 and len(current) > overlap else ""
+            current = f"{tail}\n\n{para}".strip() if tail else para
+    if current.strip():
+        chunks.append(current.strip())
+    return chunks
+
+
+def retrieve_rag_context(
+    user_id: str,
+    query: str,
+    max_chars: int = 9000,
+) -> str:
+    """Ambil potongan dokumen paling relevan dari file RAG yang di-pin & File Saya."""
+    from app.services.workspace_service import WorkspaceError, read_file, search_files
+
+    pinned_items = list_pinned_rag_files(user_id)
+    candidate_docs: dict[str, dict[str, Any]] = {}
+
+    for item in pinned_items:
+        fid = str(item.get("id") or "")
+        if fid:
+            candidate_docs[fid] = {"item": item, "is_pinned": True}
+
+    q_tokens = _tokenize(query)
+    if not candidate_docs and q_tokens:
+        for kw in list(dict.fromkeys(q_tokens))[:5]:
+            try:
+                for item in search_files(user_id, query=kw, limit=6):
+                    fid = str(item.get("id") or "")
+                    if fid and fid not in candidate_docs:
+                        candidate_docs[fid] = {"item": item, "is_pinned": False}
+            except (WorkspaceError, OSError, ValueError):
+                continue
+
+    if not candidate_docs:
+        return ""
+
+    q_set = set(q_tokens)
+    q_phrase = " ".join(q_tokens[:4])
+    scored_chunks: list[tuple[float, str, str, str]] = []
+
+    for fid, meta in list(candidate_docs.items())[:8]:
+        item = meta["item"]
+        is_pinned = bool(meta["is_pinned"])
+        try:
+            doc = read_file(user_id, fid, max_chars=90000)
+        except (WorkspaceError, OSError, ValueError):
+            continue
+
+        fname = str(doc.get("filename") or item.get("filename") or fid)
+        folder = str(doc.get("folder_path") or item.get("folder_path") or "Root")
+        content = str(doc.get("content") or "").strip()
+        if not content:
+            continue
+
+        chunks = _chunk_text(content, chunk_size=950, overlap=160)
+        for idx, ch in enumerate(chunks[:60]):
+            ch_low = ch.lower()
+            ch_tokens = _tokenize(ch_low)
+            if not ch_tokens:
+                continue
+            overlap_cnt = sum(1 for t in q_set if t in ch_tokens)
+            if not is_pinned and overlap_cnt == 0:
+                continue
+            tf_score = overlap_cnt / math.sqrt(len(ch_tokens) + 4)
+            phrase_bonus = 0.6 if (q_phrase and len(q_phrase) >= 6 and q_phrase in ch_low) else 0.0
+            pin_bonus = 0.35 if is_pinned else 0.0
+            lead_bonus = 0.12 if (is_pinned and idx == 0) else 0.0
+            score = tf_score + phrase_bonus + pin_bonus + lead_bonus
+            scored_chunks.append((score, fname, folder, ch))
+
+    if not scored_chunks:
+        return ""
+
+    scored_chunks.sort(key=lambda x: x[0], reverse=True)
+    selected: list[str] = []
+    used_chars = 0
+    per_doc_count: dict[str, int] = {}
+
+    for score, fname, folder, ch in scored_chunks:
+        if per_doc_count.get(fname, 0) >= 4:
+            continue
+        block = f"[Sumber: {fname} | Folder: {folder}]\n{ch}"
+        if used_chars + len(block) + 12 > max_chars:
+            if not selected:
+                selected.append(block[:max_chars])
+            break
+        selected.append(block)
+        used_chars += len(block) + 12
+        per_doc_count[fname] = per_doc_count.get(fname, 0) + 1
+        if len(selected) >= 8:
+            break
+
+    if not selected:
+        return ""
+
+    return (
+        "KNOWLEDGE BASE DOKUMEN PENGGUNA (File Saya — Gunakan sebagai rujukan utama dan sebutkan nama file sumber saat menjawab):\n\n"
+        + "\n\n---\n\n".join(selected)
+    )
+
+
+# ==============================================================================
+# 3. Memori Lintas-Sesi & Persona Kustom
+# ==============================================================================
+def get_user_persona_and_memory(user_id: str) -> dict[str, Any]:
+    state = _load_user_kb_state(user_id)
+    return {
+        "persona": str(state.get("persona") or "").strip(),
+        "persona_preset": str(state.get("persona_preset") or "").strip(),
+        "memories": list(state.get("memories") or []),
+        "pinned_files": list_pinned_rag_files(user_id),
+    }
+
+
+def set_user_persona(user_id: str, persona_text: str) -> tuple[str, str]:
+    raw = str(persona_text or "").strip()
+    key = raw.lower()
+    state = _load_user_kb_state(user_id)
+    if key in PERSONA_PRESETS:
+        preset = PERSONA_PRESETS[key]
+        state["persona"] = preset["instruction"]
+        state["persona_preset"] = key
+        _save_user_kb_state(user_id, state)
+        return preset["label"], preset["instruction"]
+
+    cleaned = raw[:1500]
+    state["persona"] = cleaned
+    state["persona_preset"] = "custom"
+    _save_user_kb_state(user_id, state)
+    return "Persona Kustom", cleaned
+
+
+def clear_user_persona(user_id: str) -> None:
+    state = _load_user_kb_state(user_id)
+    state["persona"] = ""
+    state["persona_preset"] = ""
+    _save_user_kb_state(user_id, state)
+
+
+def add_user_memory_fact(user_id: str, fact_text: str) -> list[dict[str, str]]:
+    fact = re.sub(r"\s+", " ", str(fact_text or "")).strip()[:400]
+    if not fact:
+        return list(_load_user_kb_state(user_id).get("memories") or [])
+    state = _load_user_kb_state(user_id)
+    memories = list(state.get("memories") or [])
+    memories = [m for m in memories if str(m.get("text") or "").lower() != fact.lower()]
+    memories.append({
+        "text": fact,
+        "saved_at": datetime.now(WIT_TZ).strftime("%d-%m-%Y %H:%M WIT"),
+    })
+    state["memories"] = memories[-MAX_MEMORY_FACTS:]
+    _save_user_kb_state(user_id, state)
+    return state["memories"]
+
+
+def clear_user_memory_facts(user_id: str) -> None:
+    state = _load_user_kb_state(user_id)
+    state["memories"] = []
+    _save_user_kb_state(user_id, state)
+
+
+def build_user_persona_prompt_block(user_id: str) -> str:
+    info = get_user_persona_and_memory(user_id)
+    parts: list[str] = []
+    if info["persona"]:
+        parts.append(
+            "PERSONA & GAYA JAWAB TETAP PENGGUNA (WAJIB DIIKUTI):\n"
+            + info["persona"]
+        )
+    if info["memories"]:
+        mem_lines = [f"- {m.get('text', '')}" for m in info["memories"] if m.get("text")]
+        if mem_lines:
+            parts.append(
+                "MEMORI KONTEKS LINTAS-SESI PENGGUNA:\n"
+                + "\n".join(mem_lines)
+            )
+    return "\n\n".join(parts).strip()
+
+
+def handle_knowledge_persona_command(user_id: str, message: str) -> dict[str, Any] | None:
+    """Tangani perintah /persona, /ingat, /memori, dan /rag pada Web maupun Telegram."""
+    raw = str(message or "").strip()
+    if not raw.startswith("/"):
+        return None
+
+    parts = raw.split(maxsplit=1)
+    cmd = parts[0].lower().split("@")[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == "/persona":
+        if not arg:
+            info = get_user_persona_and_memory(user_id)
+            cur = info["persona"] or "(Belum diatur — menggunakan mode standar OM.AI)"
+            presets_txt = "\n".join(
+                f"• /persona {k} — {v['label']}" for k, v in PERSONA_PRESETS.items()
+            )
+            ans = (
+                "🎭 PERSONA & GAYA ASISTEN TETAP\n\n"
+                f"Persona Aktif Saat Ini:\n{cur}\n\n"
+                "Preset Cepat:\n"
+                f"{presets_txt}\n\n"
+                "Atau atur instruksi kustom Anda sendiri:\n"
+                "Contoh: /persona Gunakan bahasa Indonesia formal akademik dengan analisis sistematis.\n"
+                "Reset: /persona reset"
+            )
+            return {"skill": "persona_memory", "answer": ans}
+
+        if arg.lower() in {"reset", "hapus", "off", "nonaktif"}:
+            clear_user_persona(user_id)
+            return {"skill": "persona_memory", "answer": "✅ Persona kustom berhasil direset ke pengaturan standar OM.AI."}
+
+        label, saved_inst = set_user_persona(user_id, arg)
+        return {
+            "skill": "persona_memory",
+            "answer": f"✅ Persona aktif diperbarui ({label}):\n\n{saved_inst}",
+        }
+
+    if cmd == "/ingat":
+        if not arg:
+            return {
+                "skill": "persona_memory",
+                "answer": (
+                    "🧠 SIMPAN MEMORI LINTAS-SESI\n\n"
+                    "Gunakan perintah: /ingat [catatan/konteks kerja Anda]\n"
+                    "Contoh: /ingat Saya dosen Teknik Informatika dan menyusun RPS berbasis OBE."
+                ),
+            }
+        mems = add_user_memory_fact(user_id, arg)
+        return {
+            "skill": "persona_memory",
+            "answer": f"🧠 Tersimpan ke memori lintas-sesi ({len(mems)} catatan aktif):\n• {arg}",
+        }
+
+    if cmd in {"/memori", "/memory"}:
+        if arg.lower() in {"hapus", "reset", "clear"}:
+            clear_user_memory_facts(user_id)
+            return {"skill": "persona_memory", "answer": "🗑️ Seluruh memori lintas-sesi Anda telah dihapus."}
+        info = get_user_persona_and_memory(user_id)
+        mems = info["memories"]
+        if not mems:
+            return {
+                "skill": "persona_memory",
+                "answer": "🧠 Belum ada catatan memori lintas-sesi.\nGunakan /ingat <catatan> untuk menyimpan konteks tetap.",
+            }
+        lines = ["🧠 MEMORI LINTAS-SESI TERSIMPAN", ""]
+        for i, m in enumerate(mems, start=1):
+            lines.append(f"{i}. {m.get('text', '')} ({m.get('saved_at', '')})")
+        lines.append("\nKetik /memori hapus untuk membersihkan semua catatan.")
+        return {"skill": "persona_memory", "answer": "\n".join(lines)}
+
+    if cmd == "/rag":
+        if arg.lower() in {"reset", "hapus", "clear"}:
+            clear_rag_files(user_id)
+            return {"skill": "knowledge_rag", "answer": "📌 Semua pin dokumen Knowledge Base RAG telah dilepas."}
+        pinned = list_pinned_rag_files(user_id)
+        if not pinned:
+            return {
+                "skill": "knowledge_rag",
+                "answer": (
+                    "📚 KNOWLEDGE BASE RAG (FILE SAYA)\n\n"
+                    "Belum ada dokumen yang di-pin.\n"
+                    "Buka menu 📁 File Saya lalu klik [ Pin RAG ] pada dokumen PDF/DOCX/XLSX/TXT "
+                    "agar otomatis dijadikan referensi setiap kali Anda bertanya."
+                ),
+            }
+        lines = [f"📚 KNOWLEDGE BASE RAG AKTIF ({len(pinned)}/{MAX_PINNED_RAG_FILES} dokumen)", ""]
+        for i, f in enumerate(pinned, start=1):
+            lines.append(f"{i}. {f.get('filename') or f.get('name')} (ID: {f.get('id')})")
+        lines.append("\nKetik /rag reset untuk melepas semua pin, atau atur melalui menu 📁 File Saya.")
+        return {"skill": "knowledge_rag", "answer": "\n".join(lines)}
+
+    return None

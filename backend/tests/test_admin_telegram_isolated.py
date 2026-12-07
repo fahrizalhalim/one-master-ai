@@ -15,7 +15,7 @@ fd, db_path = tempfile.mkstemp(
     suffix=".db",
 )
 os.close(fd)
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+# DATABASE_URL dikelola oleh tests/conftest.py
 from app.services.auth_service import hash_password
 from app.models.telegram_central_update import TelegramCentralUpdate
 from app.main import app
@@ -48,19 +48,23 @@ TEST_ADMIN_PASSWORD = "OMAI-Test-Admin-2026"
 TEST_ADMIN_PASSWORD_HASH = hash_password(TEST_ADMIN_PASSWORD)
 
 
-app.dependency_overrides[get_current_user] = override_current_user
-app.dependency_overrides[get_db] = override_get_db
-
-
 class TelegramAdminApprovalTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls.previous_dependency_overrides = (
+            app.dependency_overrides.copy()
+        )
+        app.dependency_overrides[get_current_user] = override_current_user
+        app.dependency_overrides[get_db] = override_get_db
         cls.client = TestClient(app)
 
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(
+            cls.previous_dependency_overrides
+        )
         engine.dispose()
         Path(db_path).unlink(missing_ok=True)
 

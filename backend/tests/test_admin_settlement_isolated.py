@@ -16,7 +16,7 @@ fd, db_path = tempfile.mkstemp(
     suffix=".db",
 )
 os.close(fd)
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+# DATABASE_URL dikelola oleh tests/conftest.py
 
 from app.main import app
 from app.api.dependencies import get_current_user
@@ -410,6 +410,54 @@ class AdminSettlementTests(unittest.TestCase):
             0,
         )
         print("LULUS: reservasi completed tidak dapat dibatalkan")
+
+
+    def test_12_admin_credit_pays_negative_wallet_debt(self):
+        wallet = self.db.get(TokenWallet, self.user.id)
+        wallet.topup_balance = -20
+        self.db.commit()
+
+        response = self.client.post(
+            f"/api/v1/admin/tokens/{self.user.id}/add-balance",
+            json={
+                "amount": 100,
+                "description": "Tes pelunasan utang",
+                "admin_password": "correct",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["previous_balance"], -20)
+        self.assertEqual(response.json()["topup_balance"], 80)
+        self.assertEqual(self.wallet_balance(), 80)
+
+        transaction = (
+            self.db.query(TokenTransaction)
+            .filter(
+                TokenTransaction.user_id == self.user.id,
+                TokenTransaction.transaction_type == "admin_topup",
+            )
+            .one()
+        )
+        self.assertEqual(transaction.amount, 100)
+        self.assertEqual(transaction.balance_after, 80)
+
+    def test_13_admin_reset_cannot_erase_negative_wallet_debt(self):
+        wallet = self.db.get(TokenWallet, self.user.id)
+        wallet.topup_balance = -20
+        self.db.commit()
+
+        response = self.client.post(
+            f"/api/v1/admin/tokens/{self.user.id}/reset-balance",
+            json={"admin_password": "correct"},
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.wallet_balance(), -20)
+        self.assertEqual(
+            self.count(TokenTransaction, user_id=self.user.id),
+            0,
+        )
 
 
 if __name__ == "__main__":

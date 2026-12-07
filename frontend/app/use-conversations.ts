@@ -134,6 +134,7 @@ export function useConversations(token: string | null) {
 
   return {
     conversations: loadedForToken === token ? conversations : [],
+    conversationsLoaded: Boolean(token) && loadedForToken === token,
     activeId: loadedForToken === token ? activeId : null,
     setActiveId,
     refresh,

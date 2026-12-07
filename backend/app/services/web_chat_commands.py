@@ -1,20 +1,37 @@
-"""Handler slash command & bahasa alami bergaya Telegram untuk Web Chat OM.AI."""
-import json, re
+"""Handler slash command, variasi template, & bahasa alami bergaya Telegram untuk Web Chat OM.AI."""
+import re
+import secrets
 from typing import Any
 from sqlalchemy.orm import Session
 from app.models.automation import AutomationExecution, AutomationWorkflow, AutomationWorkflowAccess
+from app.models.conversation import Conversation, Message
+from app.models.subscription import TokenWallet
 from app.models.user import User
 from app.services.quota_service import daily_token_usage
-from app.models.subscription import TokenWallet
 from app.services import telegram_workspace_service as ws_tg
+from app.services.template_registry import TEMPLATES, _normalize_key
+
+TEMPLATE_CHOICES = [
+    ("executive_navy", "Executive Navy (Korporat & Laporan)"),
+    ("academic_classic", "Academic Classic (Akademik, RPS & Skripsi)"),
+    ("emerald_modern", "Emerald Modern (Pemerintahan, Desa & SOP)"),
+    ("crimson_editorial", "Crimson Editorial (Kajian Analitis & Audit)"),
+    ("tech_cyan", "Tech Cyan (Teknis, SQL, API & Sistem)"),
+    ("royal_plum", "Royal Plum (Presentasi, Pitch & Kreatif)"),
+]
 
 SLASH_HELP = (
     "📋 Daftar Perintah Chat OM.AI (Web & Telegram):\n\n"
+    "🎨 Variasi Template & Ekspor Dokumen (Semua 12 Ekstensi):\n"
+    "• /template — Lihat & pilih 6 variasi template profesional (rata kiri-kanan/justify)\n"
+    "• /template NAMA — Terapkan template ke jawaban/dokumen terakhir (0 token)\n"
+    "• /ekspor_ulang [FORMAT] — Ekspor ulang jawaban terakhir ke PDF/DOCX/XLSX/PPTX/MD/PNG\n"
+    "• Contoh bahasa alami: \"buat dalam pdf pakai template tech cyan\", \"buat ulang filenya\", \"ganti template emerald modern\"\n\n"
     "⚙️ Otomatisasi:\n"
     "• /automation — Daftar otomatisasi & tombol eksekusi\n"
     "• /automation_run ID [JSON] — Jalankan workflow\n"
     "• /automation_history — Riwayat 10 eksekusi terakhir\n\n"
-    "📁 File & Folder (Tanpa Menu Workspace):\n"
+    "📁 File & Folder:\n"
     "• /daftar_file — Lihat daftar file tersimpan\n"
     "• /cari_file kata_kunci — Cari file\n"
     "• /folder [path] — Lihat daftar folder\n"
@@ -30,6 +47,7 @@ SLASH_HELP = (
     "• /menu atau /help — Tampilkan panduan ini"
 )
 
+
 def _user_workflows(db: Session, user: User) -> list[AutomationWorkflow]:
     rows = db.query(AutomationWorkflow).filter(
         AutomationWorkflow.is_published.is_(True),
@@ -38,7 +56,7 @@ def _user_workflows(db: Session, user: User) -> list[AutomationWorkflow]:
     ).order_by(AutomationWorkflow.name.asc()).all()
     out = []
     for wf in rows:
-        if wf.access_mode == "all":
+        if str(getattr(wf, "created_by", "") or "") == str(user.id):
             out.append(wf)
         elif wf.access_mode == "selected":
             acc = db.query(AutomationWorkflowAccess).filter(
@@ -50,13 +68,209 @@ def _user_workflows(db: Session, user: User) -> list[AutomationWorkflow]:
                 out.append(wf)
     return out
 
-def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str, Any] | None:
+
+def extract_template_from_text(text: str) -> str | None:
+    s = str(text or "")
+    m = re.search(
+        r"\b(?:pakai|dengan|menggunakan|tema|gaya|style|ubah\s+template|ganti\s+template|pilih\s+template)?\s*"
+        r"(?:template|tema)\s*[:=]?\s*([a-z0-9_ -]{3,32})",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        cand = re.split(r"\b(?:dalam|ke|format|ekstensi|untuk|dan|yang)\b", m.group(1), maxsplit=1, flags=re.I)[0].strip()
+        norm = _normalize_key(cand)
+        if norm:
+            return norm
+    for key in TEMPLATES:
+        if key in s.lower() or key.replace("_", " ") in s.lower():
+            return key
+    return None
+
+
+def _is_valid_export_source(text: str) -> bool:
+    t = (text or "").strip()
+    if len(t) < 120:
+        return False
+    tl = t.lower()
+    bad = (
+        "✅ dokumen berhasil dibuat",
+        "tersimpan otomatis di menu",
+        "daftar perintah chat om.ai",
+        "daftar variasi template",
+        "jvberi0",
+        "base64 (plain text)",
+    )
+    return not any(b in tl for b in bad)
+
+
+def _find_last_substantive_assistant_text(db: Session, user: User, conv_id: str | None) -> str | None:
+    if conv_id:
+        msgs = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv_id, Message.role == "assistant")
+            .order_by(Message.created_at.desc())
+            .limit(12)
+            .all()
+        )
+        for m in msgs:
+            if _is_valid_export_source(m.content or ""):
+                return m.content.strip()
+    global_msgs = (
+        db.query(Message)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .filter(Conversation.user_id == user.id, Message.role == "assistant")
+        .order_by(Message.created_at.desc())
+        .limit(15)
+        .all()
+    )
+    for m in global_msgs:
+        if _is_valid_export_source(m.content or ""):
+            return m.content.strip()
+    return None
+
+
+def _infer_last_used_format(db: Session, user: User, conv_id: str | None) -> str:
+    if conv_id:
+        msgs = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv_id, Message.role == "assistant")
+            .order_by(Message.created_at.desc())
+            .limit(8)
+            .all()
+        )
+        for m in msgs:
+            mm = re.search(r"dalam format\s+([A-Z0-9]{2,5})\b", m.content or "")
+            if mm:
+                return mm.group(1).lower()
+    try:
+        from app.services.workspace_service import list_files
+        files = list_files(str(user.id), limit=20)
+        gen = [f for f in files if str(f.get("folder_path") or "").lower().startswith("hasil ai")]
+        gen.sort(key=lambda x: float(x.get("modified_at") or 0.0), reverse=True)
+        if gen:
+            ext = str(gen[0].get("extension") or "").lstrip(".").lower()
+            if ext:
+                return ext
+    except Exception:
+        pass
+    return "pdf"
+
+
+def build_template_switch_actions(current_tpl: str | None = None) -> list[dict]:
+    btns = []
+    for key, label in TEMPLATE_CHOICES:
+        if key == current_tpl:
+            continue
+        short = label.split("(")[0].strip()
+        btns.append({
+            "type": "command",
+            "label": f"🎨 {short}",
+            "value": f"buat ulang pakai template {key}",
+        })
+    return btns[:4]
+
+
+def _toggle_rag_file_safe(user_id: str, file_id: str, filename: str = "") -> tuple[bool, str]:
+    from app.services import knowledge_rag_service as krs
+
+    if hasattr(krs, "toggle_rag_file"):
+        try:
+            res = krs.toggle_rag_file(user_id, file_id)
+        except TypeError:
+            res = krs.toggle_rag_file(user_id, file_id)
+        if isinstance(res, tuple):
+            return bool(res[0]), str(res[1])
+        return True, str(res)
+
+    pinned = krs.list_pinned_rag_files(user_id)
+    pinned_ids = {str(x.get("id") or "") for x in pinned}
+    if file_id in pinned_ids and hasattr(krs, "unpin_rag_file"):
+        res_u = krs.unpin_rag_file(user_id, file_id)
+        if isinstance(res_u, tuple):
+            return bool(res_u[0]), str(res_u[1])
+        return False, f"📌 Pin RAG dilepas untuk file {filename or file_id}."
+
+    if hasattr(krs, "pin_rag_file"):
+        try:
+            res_p = krs.pin_rag_file(user_id, file_id)
+        except TypeError:
+            res_p = krs.pin_rag_file(user_id, file_id, filename)
+        if isinstance(res_p, tuple):
+            return bool(res_p[0]), str(res_p[1])
+        return True, (
+            f"📌 File {filename or file_id} berhasil di-pin ke Knowledge Base RAG."
+            if res_p is not False
+            else "⚠️ Batas maksimal dokumen RAG tercapai. Lepas salah satu pin terlebih dahulu."
+        )
+
+    return False, "Fitur Pin RAG belum tersedia."
+
+
+def _build_interactive_file_list_response(uid: str, rows: list[dict], header_title: str = "📁 File Workspace") -> dict[str, Any]:
+    from app.services.knowledge_rag_service import MAX_PINNED_RAG_FILES, list_pinned_rag_files
+
+    pinned = list_pinned_rag_files(uid)
+    pinned_ids = {str(x.get("id") or "") for x in pinned}
+
+    if not rows:
+        return {
+            "skill": "workspace",
+            "answer": f"{header_title}: Belum ada file yang ditemukan.",
+            "actions": [
+                
+                
+                
+            ],
+        }
+
+    actions: list[dict[str, Any]] = []
+    for item in rows[:30]:
+        fid = str(item.get("id") or "")
+        fname = str(item.get("filename") or fid)
+        sz_label = ws_tg._format_size(int(item.get("size_bytes") or 0))
+        folder = str(item.get("folder_path") or "/")
+        actions.append({
+            "type": "file_item",
+            "file_id": fid,
+            "filename": fname,
+            "size_label": sz_label,
+            "folder": folder,
+            "is_pinned": fid in pinned_ids,
+        })
+
+    actions.extend([
+        
+        
+        
+        
+    ])
+
+    footer = ws_tg._storage_footer(uid).strip()
+    rag_line = f"📚 Knowledge Base RAG: {len(pinned_ids)}/{MAX_PINNED_RAG_FILES} dokumen di-pin"
+    shown_note = f"Menampilkan 30 dari {len(rows)} file.\n" if len(rows) > 30 else ""
+    answer = (
+        f"{header_title} ({len(rows)} file)\n"
+        f"{shown_note}"
+        f"{rag_line}\n"
+        f"{footer}"
+    )
+    return {
+        "skill": "workspace",
+        "answer": answer,
+        "actions": actions,
+    }
+
+
+def handle_web_chat_command(
+    db: Session, user: User, raw_text: str, conv_id: str | None = None, template_id: str | None = None
+) -> dict[str, Any] | None:
     text = (raw_text or "").strip()
     if not text:
         return None
     low = text.lower()
 
-    # Deteksi bahasa alami untuk fitur Telegram di Web Chat
+    # Deteksi bahasa alami perintah manajemen & template
     if not text.startswith("/"):
         if re.fullmatch(r"(?:daftar\s+file|file\s+saya|lihat\s+file|cek\s+file)", low):
             text = "/daftar_file"
@@ -68,6 +282,8 @@ def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str,
             text = "/automation"
         elif re.fullmatch(r"(?:riwayat\s+automation|riwayat\s+otomatisasi|automation\s+history)", low):
             text = "/automation_history"
+        elif re.fullmatch(r"(?:daftar|lihat|tampilkan|pilihan|variasi)?\s*(?:template|tema)(?:\s+dokumen|\s+file)?", low):
+            text = "/template"
         else:
             return None
 
@@ -82,12 +298,39 @@ def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str,
             "skill": "command",
             "answer": SLASH_HELP,
             "actions": [
-                {"type": "command", "label": "⚙️ Automation", "value": "/automation"},
+                
                 {"type": "command", "label": "📁 Daftar File", "value": "/daftar_file"},
-                {"type": "command", "label": "💾 Storage", "value": "/storage"},
+                {"type": "command", "label": "⚙️ Automation", "value": "/automation"},
                 {"type": "command", "label": "📊 Status Kuota", "value": "/status"},
             ],
         }
+
+    if cmd == "/template":
+        if not rest:
+            lines = [
+                "🎨 Daftar Variasi Template Dokumen OM.AI (Berlaku Semua 12 Ekstensi File):\n",
+                "Seluruh template menerapkan perataan teks rata kiri-kanan (justify), tabel proporsional, dan tipografi siap cetak:\n",
+            ]
+            actions = []
+            for idx, (k, desc) in enumerate(TEMPLATE_CHOICES, 1):
+                lines.append(f"{idx}. {desc} — kode: `{k}`")
+                actions.append({"type": "command", "label": f"🎨 Terapkan {desc.split('(')[0].strip()}", "value": f"/template {k}"})
+            lines.append("\nKlik salah satu template di atas untuk menerapkan langsung (0 token) ke jawaban/dokumen terakhir Anda.")
+            return {"skill": "document_template", "answer": "\n".join(lines), "actions": actions}
+        chosen = _normalize_key(rest)
+        if not chosen:
+            return {"skill": "document_template", "answer": "Nama template tidak dikenali. Ketik `/template` untuk melihat 6 pilihan resmi."}
+        fmt = _infer_last_used_format(db, user, conv_id)
+        return try_export_last_assistant_message(db, user, conv_id or "", f"buat ulang dalam {fmt} pakai template {chosen}", template_id=chosen) or {
+            "skill": "document_template",
+            "answer": f"🎨 Template **{TEMPLATES[chosen]['label']}** siap digunakan. Silakan kirim permintaan dokumen Anda (PDF, DOCX, XLSX, PPTX, MD, PNG, dll.).",
+        }
+
+    if cmd in {"/ekspor_ulang", "/reexport"}:
+        fmt = _match_document_format(rest) or _infer_last_used_format(db, user, conv_id)
+        tpl = extract_template_from_text(rest) or _normalize_key(template_id or "")
+        res = try_export_last_assistant_message(db, user, conv_id or "", f"buat ulang dalam {fmt}", template_id=tpl)
+        return res or {"skill": "workspace", "answer": "Belum ada jawaban/dokumen sebelumnya di percakapan ini untuk diekspor ulang."}
 
     if cmd == "/status":
         if user.role == "admin":
@@ -148,18 +391,27 @@ def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str,
 
     uid = str(user.id)
     if cmd == "/daftar_file":
+        from app.services.workspace_service import list_files
+        return _build_interactive_file_list_response(uid, list_files(uid, limit=100), "📁 File Workspace")
+    if cmd == "/cari_file":
+        if not rest:
+            return {"skill": "workspace", "answer": "Gunakan: /cari_file kata_kunci"}
+        from app.services.workspace_service import search_files
+        return _build_interactive_file_list_response(uid, search_files(uid, rest, limit=50), f"🔍 Hasil Pencarian '{rest}'")
+    if cmd == "/rag_toggle":
+        if not arg1:
+            return {"skill": "knowledge_rag", "answer": "Gunakan: /rag_toggle ID_FILE"}
+        from app.services.workspace_service import list_files
+        fname = next((str(x.get("filename") or "") for x in list_files(uid, limit=200) if str(x.get("id") or "") == arg1), arg1)
+        _, msg_rag = _toggle_rag_file_safe(uid, arg1, fname)
         return {
-            "skill": "workspace",
-            "answer": ws_tg.list_user_files(uid),
+            "skill": "knowledge_rag",
+            "answer": msg_rag,
             "actions": [
-                {"type": "command", "label": "📄 Buat dalam DOCX", "value": "buat dalam docx"},
-                {"type": "command", "label": "📕 Buat dalam PDF", "value": "buat dalam pdf"},
-                {"type": "command", "label": "📂 Daftar Folder", "value": "/folder"},
-                {"type": "command", "label": "💾 Cek Storage", "value": "/storage"},
+                {"type": "command", "label": "📁 Daftar File", "value": "/daftar_file"},
+                {"type": "command", "label": "📚 Status RAG", "value": "/rag"},
             ],
         }
-    if cmd == "/cari_file":
-        return {"skill": "workspace", "answer": ws_tg.search_user_files(uid, rest) if rest else "Gunakan: /cari_file kata_kunci"}
     if cmd == "/folder":
         return {"skill": "workspace", "answer": ws_tg.list_user_folders(uid, rest)}
     if cmd == "/buat_folder":
@@ -169,7 +421,17 @@ def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str,
     if cmd == "/storage":
         return {"skill": "workspace", "answer": ws_tg.storage_user_info(db, user)}
     if cmd == "/baca":
-        return {"skill": "workspace", "answer": ws_tg.preview_user_file(uid, arg1) if arg1 else "Gunakan: /baca ID_FILE"}
+        if not arg1:
+            return {"skill": "workspace", "answer": "Gunakan: /baca ID_FILE"}
+        return {
+            "skill": "workspace",
+            "answer": ws_tg.preview_user_file(uid, arg1),
+            "actions": [
+                {"type": "download_file", "label": "⬇️ Unduh File", "file_id": arg1},
+                {"type": "command", "label": "📌 Pin/Lepas RAG", "value": f"/rag_toggle {arg1}"},
+                {"type": "command", "label": "📁 Daftar File", "value": "/daftar_file"},
+            ],
+        }
     if cmd == "/unduh":
         if not arg1:
             return {"skill": "workspace", "answer": "Gunakan: /unduh ID_FILE"}
@@ -185,7 +447,15 @@ def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str,
     if cmd == "/hapus_file":
         if not arg1:
             return {"skill": "workspace", "answer": "Gunakan: /hapus_file ID_FILE"}
-        return {"skill": "workspace", "answer": ws_tg.delete_user_file(uid, arg1)}
+        del_msg = ws_tg.delete_user_file(uid, arg1)
+        return {
+            "skill": "workspace",
+            "answer": f"🗑️ {del_msg}",
+            "actions": [
+                {"type": "command", "label": "📁 Lihat Daftar File", "value": "/daftar_file"},
+                
+            ],
+        }
     if cmd == "/hapus_folder":
         if not rest:
             return {"skill": "workspace", "answer": "Gunakan: /hapus_folder path_folder"}
@@ -194,20 +464,191 @@ def handle_web_chat_command(db: Session, user: User, raw_text: str) -> dict[str,
     return None
 
 
+_REEXPORT_NO_EXT_RE = re.compile(
+    r"^(?:tolong\s+|coba\s+|silakan\s+|bisa\s+)?(?:buat|buatkan|bikin|bikinkan|ekspor|export|cetak|print|kirim|kirimkan|generate|proses|revisi|ulang|ulangi|ubah|ganti)"
+    r"(?:\s+(?:ulang|lagi|kembali))?(?:\s+(?:file|dokumen|template|tema)(?:nya)?)?(?:\s+(?:ulang|lagi|kembali))?"
+    r"(?:\s+(?:yang\s+)?(?:tadi|sebelumnya|barusan))?(?:\s+(?:pakai|dengan|menggunakan|ke|jadi)\s+(?:template|tema)\s+[a-z0-9_ -]+)?(?:\s+(?:dong|ya|aja|saja))?[.!?]*$",
+    re.I,
+)
+
+
+def is_pure_export_command(message_text: str) -> bool:
+    """Deteksi perintah ekspor/re-export murni (dengan atau tanpa ekstensi, sama dengan Bot Telegram)."""
+    t = re.sub(r"\s+", " ", str(message_text or "").strip().lower())
+    if not t or len(t) > 140 or ":" in t:
+        return False
+    if re.search(
+        r"\b(tentang|mengenai|berisi|materi|soal|kode|program|outline|rangkuman|ringkasan|analisis|penjelasan|panduan)\b",
+        t,
+    ):
+        return False
+    if _REEXPORT_NO_EXT_RE.match(t):
+        return True
+    return bool(
+        re.search(
+            r"^(?:tolong\s+|coba\s+|silakan\s+|bisa\s+)?(?:buat(?:kan)?|bikin(?:kan)?|jadikan|jadi(?:kan)?|simpan(?:kan)?|ekspor|export|ubah(?:kan)?|konversi|convert|download|unduh|cetak)\s+"
+            r"(?:(?:ulang|lagi|ini|itu|hasil(?:nya)?|jawaban|balasan|daftar|chat|isi\s+chat|teks|dokumen|file|tabel|slide|presentasi)(?:\s+(?:ini|itu|terakhir|tadi|sebelumnya|tersebut|di\s+atas))?\s+)*"
+            r"(?:(?:dalam|ke|menjadi|sebagai|jadi|format|bentuk|file|dokumen)\s+)*"
+            r"(pdf|docx|word|doc|xlsx|excel|xls|pptx|ppt|powerpoint|power\s*point|markdown|md|txt|text|jpeg|jpg|png)"
+            r"(?:\s+(?:pakai|dengan|menggunakan|tema|gaya|style)?\s*template\s+[a-z0-9_ -]+)?\s*[.!?]*$",
+            t,
+        )
+    )
+
+
+def _match_document_format(text: str) -> str | None:
+    formats = [
+        (r"\bpdf\b", "pdf"),
+        (r"\b(docx|word)\b", "docx"),
+        (r"\bdoc\b", "doc"),
+        (r"\b(xlsx|excel)\b", "xlsx"),
+        (r"\bxls\b", "xls"),
+        (r"\b(pptx|ppt|powerpoint|power\s*point)\b", "pptx"),
+        (r"\bmarkdown\b|\bmd\b", "md"),
+        (r"\btxt\b|\btext\b", "txt"),
+        (r"\bjpeg\b", "jpeg"),
+        (r"\bjpg\b", "jpg"),
+        (r"\bpng\b", "png"),
+        (r"\b(presentasi|slide|salindia)\b", "pptx"),
+        (r"\bspreadsheet\b", "xlsx"),
+    ]
+    for pattern, file_format in formats:
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return file_format
+    return None
+
+
 def _detect_export_request(low_text: str) -> str | None:
     t = re.sub(r"\s+", " ", (low_text or "").strip())
-    if ":" in t:
+    if not is_pure_export_command(t):
         return None
-    if re.search(r"\b(outline|materi|makalah|proposal|skripsi|rangkuman|ringkasan|analisis|penjelasan|panduan|soal|kode|program|tentang|mengenai)\b", t):
+    return _match_document_format(t) or "__LAST__"
+
+
+def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
+    """Pilih unggahan terbaru milik user saat pesan web chat merujuk file/gambar/audio."""
+    reference = re.search(
+        r"\b(draft|draf|dokumen|berkas|file|lampiran|unggahan|upload|"
+        r"diunggah|terunggah|gambar|foto|image|photo|screenshot|tangkapan|ilustrasi|diagram|grafik|bagan|"
+        r"audio|suara|rekaman|voice|mp3|wav|m4a|ogg|webm|transkrip|"
+        r"review|reviu|ulas(?:an)?|koreksi|periksa|cek|analisis|analisa|ringkas(?:an)?|rangkum(?:an)?|"
+        r"baca|bedah|evaluasi|revisi|perbaiki|parafrase|terjemah(?:kan)?|skripsi|proposal|tesis|disertasi|"
+        r"makalah|naskah|jurnal|laporan|excel|spreadsheet|presentasi|slide)\b",
+        str(message or ""),
+        flags=re.IGNORECASE,
+    )
+    if not reference:
         return None
-    patterns = [
-        (r"^(?:tolong\s+|coba\s+|silakan\s+)?(?:buat|jadikan|simpan|ekspor|export|ubah|konversi|download|unduh)\s+(?:ini\s+|itu\s+|jawaban\s+(?:ini|terakhir|di\s+atas)|daftar\s+(?:ini|tersebut))?\s*(?:dalam|ke|menjadi|sebagai|format)?\s*(?:file\s+)?(docx|word)\s*$", "docx"),
-        (r"^(?:tolong\s+|coba\s+|silakan\s+)?(?:buat|jadikan|simpan|ekspor|export|ubah|konversi|download|unduh)\s+(?:ini\s+|itu\s+|jawaban\s+(?:ini|terakhir|di\s+atas)|daftar\s+(?:ini|tersebut))?\s*(?:dalam|ke|menjadi|sebagai|format)?\s*(?:file\s+)?pdf\s*$", "pdf"),
-    ]
-    for pat, fmt in patterns:
-        if re.search(pat, t):
-            return fmt
+    try:
+        from app.services.workspace_service import list_files, read_file, WorkspaceError
+
+        files = list_files(user_id, limit=100)
+        uploads = [
+            item for item in files
+            if not str(item.get("folder_path") or "").strip().lower().startswith("hasil ai")
+        ]
+        uploads.sort(key=lambda item: float(item.get("modified_at") or 0.0), reverse=True)
+
+        image_only_query = bool(
+            re.search(r"\b(gambar|foto|image|photo|screenshot|tangkapan)\b", str(message or ""), flags=re.IGNORECASE)
+            and not re.search(
+                r"\b(skripsi|proposal|tesis|disertasi|makalah|naskah|jurnal|laporan|dokumen|pdf|docx|word|excel|xlsx|ppt|pptx)\b",
+                str(message or ""),
+                flags=re.IGNORECASE,
+            )
+        )
+        for item in uploads:
+            file_id = str(item.get("id") or "")
+            if not file_id:
+                continue
+            try:
+                contents = read_file(user_id, file_id, max_chars=30000)
+                ext = str(contents.get("extension") or "").lower()
+                if ext in {".jpg", ".jpeg", ".png"}:
+                    return file_id
+                if not image_only_query and str(contents.get("content") or "").strip():
+                    return file_id
+            except (WorkspaceError, OSError, ValueError):
+                continue
+    except Exception:
+        return None
     return None
+
+
+def detect_document_request(message: str) -> tuple[str, str] | None:
+    """Deteksi permintaan pembuatan dokumen dan format output (identik dengan bot Telegram)."""
+    value = str(message or "").strip()
+    if not value:
+        return None
+
+    intent = re.search(
+        r"\b(buat(?:kan)?|bikin|susun|siapkan|hasilkan|jadikan(?:kan)?|"
+        r"jadi(?:kan)?|ekspor|export|convert|konversi|ubah(?:kan)?|"
+        r"simpan(?:kan)?|review|reviu|ulas|analisis|analisa|ringkas|rangkum|koreksi|evaluasi|bedah|rekap|tulis(?:kan)?|"
+        r"tambah(?:kan)?|sisip(?:kan)?|lengkapi|perbaiki|revisi|update|perbarui|masukkan|sertakan)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+    document = re.search(
+        r"\b(dokumen|laporan|surat|proposal|makalah|"
+        r"artikel|notulen|resume|cv|daftar|tabel|"
+        r"presentasi|slide|spreadsheet|brosur|file|berkas)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+    format_only = re.search(
+        r"\b(chat di atas|isi chat|jawaban (?:di )?atas|hasil (?:di )?atas|"
+        r"dokumen (?:di )?atas|file (?:di )?atas|makalah (?:di )?atas|laporan (?:di )?atas|proposal (?:di )?atas|"
+        r"percakapan (?:di )?atas|balasan (?:di )?atas)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+    explicit_format = re.search(
+        r"\b(pdf|docx|word|doc|xlsx|excel|xls|pptx|powerpoint|power\s*point|ppt|markdown|md|txt|jpeg|jpg|png)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+
+    pure_export = bool(explicit_format) and is_pure_export_command(value)
+    if not pure_export and (not intent or not (document or format_only or explicit_format)):
+        return None
+
+    if re.match(r"^\s*(cara|bagaimana|tutorial|langkah)", value, flags=re.IGNORECASE):
+        return None
+
+    if not explicit_format and not format_only:
+        explicit_file_verb = re.search(
+            r"\b(buat(?:kan)?|bikin|susun|siapkan|hasilkan|simpan(?:kan)?|ekspor|export)\b",
+            value,
+            flags=re.IGNORECASE,
+        )
+        explicit_file_noun = re.search(
+            r"\b(file|berkas|dokumen|presentasi|slide|salindia|spreadsheet)\b",
+            value,
+            flags=re.IGNORECASE,
+        )
+        if not (explicit_file_verb and explicit_file_noun):
+            return None
+
+    selected_format = _match_document_format(value) or "docx"
+
+    explicit_title = re.search(r"\bjudul\s*:\s*(.+)", value, flags=re.IGNORECASE)
+    from app.services.document_title_helper import extract_title_from_prompt
+
+    prompt_topic = None if pure_export else extract_title_from_prompt(value)
+    if explicit_title:
+        title = explicit_title.group(1).strip().splitlines()[0][:100]
+    elif prompt_topic:
+        title = prompt_topic
+    elif document:
+        title_match = document.group(1)
+        title = title_match.capitalize()
+        if title.lower() in {"dokumen", "file", "berkas"}:
+            title = "Dokumen_AI"
+    else:
+        title = "Jawaban_Chat"
+
+    return selected_format, title
 
 
 def _infer_smart_filename(content: str, fmt: str) -> tuple[str, str]:
@@ -225,7 +666,7 @@ def _infer_smart_filename(content: str, fmt: str) -> tuple[str, str]:
         base = "Informasi_Penyimpanan_OMAI"
         title = "Informasi Penyimpanan OM.AI"
     else:
-        lines = [ln.strip("#*•- \t") for ln in (content or "").splitlines() if ln.strip()]
+        lines = [ln.strip("#*•- \t") for ln in (content or "").splitlines() if ln.strip() and not ln.strip().startswith("<!--")]
         cand = lines[0] if lines else "Dokumen_OM_AI"
         if len(cand) < 8 and len(lines) > 1:
             cand = f"{cand} - {lines[1]}"
@@ -236,30 +677,39 @@ def _infer_smart_filename(content: str, fmt: str) -> tuple[str, str]:
     return title, f"{base}.{fmt}"
 
 
-def try_export_last_assistant_message(db: Session, user: User, conv_id: str, raw_text: str) -> dict[str, Any] | None:
-    fmt = _detect_export_request((raw_text or "").lower())
-    if not fmt:
+def try_export_last_assistant_message(
+    db: Session, user: User, conv_id: str, raw_text: str, template_id: str | None = None
+) -> dict[str, Any] | None:
+    fmt_raw = _detect_export_request((raw_text or "").lower())
+    if not fmt_raw:
         return None
-    import secrets
-    from app.models.conversation import Conversation, Message
-    last_asst = (
-        db.query(Message)
-        .filter(Message.conversation_id == conv_id, Message.role == "assistant")
-        .order_by(Message.created_at.desc())
-        .first()
+    fmt = _infer_last_used_format(db, user, conv_id) if fmt_raw == "__LAST__" else fmt_raw
+    content = _find_last_substantive_assistant_text(db, user, conv_id)
+    if not content:
+        return None
+
+    chosen_tpl = extract_template_from_text(raw_text) or _normalize_key(template_id or "")
+    if chosen_tpl:
+        content = re.sub(r"^\s*<!--\s*template\s*:[^>]+-->\s*\n?", "", content, flags=re.I)
+        content = f"<!-- template: {chosen_tpl} -->\n{content}"
+
+    from app.models.conversation import Conversation
+    from app.services.document_title_helper import resolve_document_title
+
+    fallback_title, _ = _infer_smart_filename(content, fmt)
+    resolved_title = resolve_document_title(
+        fallback_title,
+        content,
+        db=db,
+        conversation_id=conv_id,
+        pure_export_checker=is_pure_export_command,
+        conv_model=Conversation,
+        prefer_content=True,
     )
-    if not last_asst:
-        last_asst = (
-            db.query(Message)
-            .join(Conversation, Conversation.id == Message.conversation_id)
-            .filter(Conversation.user_id == user.id, Message.role == "assistant")
-            .order_by(Message.created_at.desc())
-            .first()
-        )
-    if not last_asst or not (last_asst.content or "").strip():
-        return None
-    content = last_asst.content.strip()
-    title, smart_filename = _infer_smart_filename(content, fmt)
+    title = (resolved_title or fallback_title or "Dokumen OM.AI").strip()
+    safe_base = re.sub(r"[^A-Za-z0-9\s_-]+", "", title).strip()
+    safe_base = re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_OM_AI"
+    smart_filename = f"{safe_base}.{fmt}"
     file_id = secrets.token_hex(6)
     ws_tg.create_user_document(
         db=db,
@@ -269,16 +719,19 @@ def try_export_last_assistant_message(db: Session, user: User, conv_id: str, raw
         file_format=fmt,
         file_id=file_id,
     )
+    tpl_note = f" · Template: {TEMPLATES[chosen_tpl]['label']}" if chosen_tpl in TEMPLATES else ""
+    actions = [
+        {
+            "type": "download_file",
+            "label": f"⬇️ Unduh {smart_filename}",
+            "file_id": file_id,
+            "filename": smart_filename,
+        },
+        *build_template_switch_actions(chosen_tpl),
+        {"type": "command", "label": "📁 Daftar File", "value": "/daftar_file"},
+    ]
     return {
         "skill": "workspace",
-        "answer": f"✅ Dokumen berhasil dibuat dalam format {fmt.upper()}:\n📄 {smart_filename}\nID File: {file_id}",
-        "actions": [
-            {
-                "type": "download_file",
-                "label": f"⬇️ Unduh {smart_filename}",
-                "file_id": file_id,
-                "filename": smart_filename,
-            },
-            {"type": "command", "label": "📁 Lihat Daftar File", "value": "/daftar_file"},
-        ],
+        "answer": f"✅ Dokumen berhasil dibuat dalam format {fmt.upper()}{tpl_note}:\n📄 {smart_filename}\nID File: {file_id}",
+        "actions": actions,
     }

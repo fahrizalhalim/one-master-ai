@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 # Database SQLite sementara harus ditentukan sebelum import aplikasi.
 fd, db_path = tempfile.mkstemp(prefix="one_master_chat_e2e_", suffix=".db")
 os.close(fd)
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+# DATABASE_URL dikelola oleh tests/conftest.py
 
 from app.models.database import Base, get_db
 from app.models.user import User
@@ -156,9 +156,8 @@ class ChatFallbackE2ETests(unittest.TestCase):
         print("transaction_amounts:", [t.amount for t in transactions])
         print("==========================================\\n")
         self.assertEqual(len(transactions), 1)
-        # Seluruh pemakaian berasal dari kuota paket harian.
-        # Tidak ada pemotongan saldo Top Up.
-        self.assertEqual(transactions[0].amount, 0)
+        # Seluruh pemakaian aktual dipotong dari saldo Top Up.
+        self.assertEqual(transactions[0].amount, -180)
 
         stored_result = self.db.get(
             TokenReservationResult,
@@ -168,11 +167,11 @@ class ChatFallbackE2ETests(unittest.TestCase):
         self.assertEqual(stored_result.status, "settled")
         self.assertEqual(stored_result.total_tokens, 180)
 
-        # Kuota harian mencukupi, sehingga saldo Top Up tetap utuh.
+        # Saldo Top Up berkurang sesuai pemakaian aktual.
         wallet = self.db.query(TokenWallet).filter_by(
             user_id=self.user.id
         ).one()
-        self.assertEqual(wallet.topup_balance, 10000)
+        self.assertEqual(wallet.topup_balance, 9820)
 
         self.assertEqual(
             self.db.query(Message).filter_by(

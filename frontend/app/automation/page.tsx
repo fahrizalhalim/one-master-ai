@@ -347,7 +347,7 @@ export default function AutomationPage() {
   }
 
   return (
-    <main className="min-h-screen bg-gray-950 px-4 py-8 text-gray-100">
+    <main className="min-h-screen overflow-x-hidden bg-gray-950 px-4 py-8 text-gray-100">
       <div className="mx-auto max-w-5xl">
         <header className="mb-8 flex flex-wrap items-center justify-between gap-3">
           <div>

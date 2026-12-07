@@ -143,7 +143,47 @@ def wallet_balance(db, user_id):
     return wallet.topup_balance if wallet else 0
 
 
+def add_test_plan(db, code):
+    """Master paket sementara khusus database SQLite pengujian."""
+    definitions = {
+        "starter": ("Starter", 100000, 50000, 1),
+        "regular": ("Regular", 250000, 50000, 2),
+        "professional": ("Professional", 500000, 150000, 3),
+        "business": ("Business", 1000000, 150000, 4),
+    }
+
+    if code not in definitions:
+        raise ValueError(f"Paket fixture tidak dikenal: {code}")
+
+    name, tokens, daily_limit, sort_order = definitions[code]
+    plan = SubscriptionPlan(
+        id=str(uuid.uuid4()),
+        code=code,
+        name=name,
+        description="Paket khusus pengujian",
+        price_idr=10000,
+        token_amount=tokens,
+        daily_token_limit=daily_limit,
+        duration_days=30,
+        max_users=10,
+        sort_order=sort_order,
+        qris_image="test-qris.png",
+        is_active=True,
+    )
+    db.add(plan)
+    db.flush()
+    return plan
+
+
+def add_test_catalog(db):
+    return [
+        add_test_plan(db, code)
+        for code in ("starter", "regular", "professional", "business")
+    ]
+
+
 def test_packages_only_return_canonical_codes(env):
+    add_test_catalog(env["db"])
     response = env["client"].get("/api/v1/topup/packages")
 
     assert response.status_code == 200
@@ -158,6 +198,7 @@ def test_packages_only_return_canonical_codes(env):
 
 
 def test_create_request_normalizes_package_alias(env):
+    add_test_plan(env["db"], "starter")
     response = env["client"].post(
         "/api/v1/topup/requests",
         data={"package_code": "  BASIC  "},
@@ -173,6 +214,7 @@ def test_create_request_normalizes_package_alias(env):
 
 
 def test_create_request_rejects_unknown_package(env):
+    add_test_catalog(env["db"])
     response = env["client"].post(
         "/api/v1/topup/requests",
         data={"package_code": "unknown"},
@@ -184,6 +226,7 @@ def test_create_request_rejects_unknown_package(env):
 
 
 def test_create_request_rejects_invalid_file_signature(env):
+    add_test_plan(env["db"], "starter")
     response = env["client"].post(
         "/api/v1/topup/requests",
         data={"package_code": "starter"},
@@ -195,6 +238,7 @@ def test_create_request_rejects_invalid_file_signature(env):
 
 
 def test_approval_credits_wallet_and_activates_daily_plan(env):
+    add_test_plan(env["db"], "starter")
     db = env["db"]
     client = env["client"]
     user = env["user"]
@@ -239,6 +283,7 @@ def test_approval_credits_wallet_and_activates_daily_plan(env):
 
 
 def test_approval_cannot_credit_twice(env):
+    add_test_plan(env["db"], "starter")
     db = env["db"]
     client = env["client"]
     user = env["user"]
@@ -285,6 +330,7 @@ def test_rejection_does_not_credit_wallet_or_activate_plan(env):
 
 
 def test_legacy_package_alias_is_accepted_during_approval(env):
+    add_test_plan(env["db"], "regular")
     db = env["db"]
     client = env["client"]
     user = env["user"]
@@ -314,6 +360,7 @@ def test_legacy_package_alias_is_accepted_during_approval(env):
 
 
 def test_lower_package_does_not_downgrade_active_business(env):
+    add_test_plan(env["db"], "starter")
     db = env["db"]
     client = env["client"]
     user = env["user"]
@@ -326,6 +373,7 @@ def test_lower_package_does_not_downgrade_active_business(env):
         price_idr=100000,
         daily_token_limit=150000,
         duration_days=30,
+        sort_order=4,
         is_active=True,
     )
     db.add(business)
@@ -401,3 +449,35 @@ def test_non_admin_cannot_review_topup(env):
 
     assert response.status_code == 403
     assert wallet_balance(db, env["user"].id) == 0
+
+
+def test_approval_qris_pays_negative_wallet_debt(env):
+    add_test_plan(env["db"], "starter")
+    db = env["db"]
+    user = env["user"]
+
+    wallet = routes_topup._get_wallet(db, user.id)
+    wallet.topup_balance = -20
+    db.commit()
+
+    item = make_request(db, user, token_amount=100000)
+    env["actor"]["user"] = env["admin"]
+
+    response = env["client"].post(
+        f"/api/v1/topup/admin/requests/{item.id}/review",
+        json={"decision": "approved", "admin_note": "Tes pelunasan utang"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert wallet_balance(db, user.id) == 99980
+
+    transaction = (
+        db.query(TokenTransaction)
+        .filter(
+            TokenTransaction.user_id == user.id,
+            TokenTransaction.transaction_type == "topup",
+        )
+        .one()
+    )
+    assert transaction.amount == 100000
+    assert transaction.balance_after == 99980

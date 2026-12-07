@@ -1,0 +1,218 @@
+from pathlib import Path
+import re
+
+from openai import OpenAI
+
+from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL
+from app.skills.skill_router import route_skill
+
+SKILLS_DIR = Path(__file__).parent.parent / "skills"
+
+client = OpenAI(
+    api_key=OPENAI_API_KEY or "not-set",
+    base_url=OPENAI_BASE_URL,
+    timeout=150.0,
+    max_retries=0,
+)
+
+
+def load_skill_instruction(skill: str, user_message: str = "") -> str:
+    """Muat instruksi skill dari folder skill-nya.
+
+    Jika folder punya beberapa file .md (sub-skill), pilih file yang
+    paling cocok dengan kata kunci pada pesan user. Tanpa kecocokan,
+    gunakan file pertama sebagai default.
+    """
+    skill_dir = SKILLS_DIR / skill
+    if not skill_dir.is_dir():
+        return ""
+
+    md_files = sorted(skill_dir.glob("*.md"))
+    if not md_files:
+        return ""
+
+    if len(md_files) == 1 or not user_message:
+        return md_files[0].read_text(encoding="utf-8")
+
+    # Sub-skill: skor kecocokan kata kunci (nama file + JUDUL baris pertama file)
+    # Catatan: hanya baris judul, bukan seluruh isi — kata umum di isi (tugas,
+    # mahasiswa, hari) tidak boleh mengganggu pemilihan.
+    text = user_message.lower()
+    def score(f: Path) -> int:
+        content = f.read_text(encoding="utf-8", errors="ignore")
+        keywords = set(re.split(r"[_\-]", f.stem))
+        first_lines = "\n".join(content.splitlines()[:4]).lower()
+        keywords.update(re.findall(r"[a-z]{3,}", first_lines))
+        return sum(1 for kw in keywords if len(kw) >= 3 and kw in text)
+
+    best = max(md_files, key=score)
+    return best.read_text(encoding="utf-8")
+
+
+def _validated_usage(usage, input_name: str, output_name: str) -> tuple[int, int]:
+    """Validasi pemakaian token yang dilaporkan provider."""
+    if usage is None:
+        raise RuntimeError("Provider tidak mengembalikan data usage token.")
+
+    prompt_tokens = getattr(usage, input_name, None)
+    completion_tokens = getattr(usage, output_name, None)
+
+    if prompt_tokens is None or completion_tokens is None:
+        raise RuntimeError("Data prompt/completion token tidak lengkap.")
+
+    prompt_tokens = int(prompt_tokens)
+    completion_tokens = int(completion_tokens)
+
+    if prompt_tokens < 0 or completion_tokens < 0:
+        raise RuntimeError("Data usage token tidak valid.")
+
+    if prompt_tokens + completion_tokens <= 0:
+        raise RuntimeError("Total pemakaian token tidak valid.")
+
+    return prompt_tokens, completion_tokens
+
+
+def ask_ai(prompt: str) -> dict:
+    """Panggil AI dengan fallback terbatas dan validasi usage."""
+
+    try:
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            input=prompt,
+            max_output_tokens=4096,
+        )
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None)
+        error_text = str(exc).lower()
+
+        unsupported_endpoint = (
+            status_code in (404, 405, 501)
+            or "not supported" in error_text
+            or "unknown endpoint" in error_text
+            or "unsupported endpoint" in error_text
+        )
+
+        if not unsupported_endpoint:
+            raise RuntimeError(
+                "Provider Responses API gagal. Permintaan tidak diulang."
+            ) from exc
+
+        try:
+            response = client.chat.completions.create(
+                model=OPENAI_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=4096,
+            )
+        except Exception as fallback_exc:
+            raise RuntimeError(
+                "Provider Chat Completions API juga gagal."
+            ) from fallback_exc
+
+        prompt_tokens, completion_tokens = _validated_usage(
+            getattr(response, "usage", None),
+            "prompt_tokens",
+            "completion_tokens",
+        )
+
+        answer = response.choices[0].message.content
+        if not answer:
+            raise RuntimeError("Provider mengembalikan jawaban kosong.")
+
+        return {
+            "text": answer,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+
+    prompt_tokens, completion_tokens = _validated_usage(
+        getattr(response, "usage", None),
+        "input_tokens",
+        "output_tokens",
+    )
+
+    answer = response.output_text
+    if not answer:
+        raise RuntimeError("Provider mengembalikan jawaban kosong.")
+
+    return {
+        "text": answer,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+    }
+
+
+def prepare_master_prompt(
+    user_message: str,
+    profession: str = "umum",
+    full_name: str = "",
+    history_text: str = "",
+    file_text: str = "",
+) -> dict:
+    """Siapkan prompt lengkap sebelum reservasi token."""
+    skill = route_skill(user_message)
+    skill_instruction = load_skill_instruction(skill, user_message)
+
+    skill_block = ""
+    if skill_instruction:
+        skill_block = f"Instruksi keahlian ({skill}):\n{skill_instruction}"
+
+    history_block = ""
+    if history_text:
+        history_block = f"Riwayat percakapan (terbaru di akhir):\n{history_text}\n"
+
+    file_block = ""
+    if file_text:
+        file_block = f"{file_text}\n"
+
+    instruction = f"""Anda adalah ONE MASTER AI, asisten pekerjaan profesional.
+
+Identitas pengguna yang sedang login: {full_name or "Pengguna"}
+Profesi pengguna: {profession}
+Keahlian yang dipilih: {skill}
+
+Aturan identitas dan sapaan:
+- Jika menyapa pengguna, gunakan nama dari identitas pengguna yang sedang login.
+- Jangan pernah menggunakan nama admin, nama pengguna lain, atau nama dari percakapan lain.
+- Jangan menganggap nama admin sebagai identitas pengguna.
+- Jika nama tidak tersedia, gunakan sapaan netral tanpa mengarang nama.
+
+{skill_block}
+
+{history_block}
+{file_block}
+Aturan umum:
+- Jawab secara profesional, sistematis, akurat dan sesuai konteks pekerjaan.
+- Jika data tidak tersedia, jelaskan data apa yang masih dibutuhkan.
+- Gunakan bahasa Indonesia.
+
+Permintaan pengguna:
+{user_message}"""
+
+    return {"skill": skill, "prompt": instruction}
+
+
+def master_agent(
+    user_message: str,
+    profession: str = "umum",
+    history_text: str = "",
+    file_text: str = "",
+    prepared: dict | None = None,
+) -> dict:
+    """Jalankan Master Agent menggunakan prompt yang telah disiapkan."""
+    prepared = prepared or prepare_master_prompt(
+        user_message=user_message,
+        profession=profession,
+        history_text=history_text,
+        file_text=file_text,
+    )
+
+    skill = prepared["skill"]
+    result = ask_ai(prepared["prompt"])
+
+    return {
+        "skill": skill,
+        "answer": result["text"],
+        "prompt_tokens": result["prompt_tokens"],
+        "completion_tokens": result["completion_tokens"],
+        "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
+    }

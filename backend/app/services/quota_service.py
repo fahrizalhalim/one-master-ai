@@ -43,9 +43,6 @@ def current_day_utc_range() -> tuple[datetime, datetime]:
 def effective_daily_token_limit(db: Session, user: User) -> int | None:
     """Batas harian efektif berdasarkan paket aktif pengguna."""
 
-    if user.role == "admin":
-        return None
-
     # Kolom periode langganan disimpan sebagai WIT-naive oleh wit_now().
     # Karena itu, pembandingnya juga harus WIT-naive.
     now_wit = datetime.now(WIT).replace(tzinfo=None)
@@ -75,6 +72,15 @@ def effective_daily_token_limit(db: Session, user: User) -> int | None:
             return limit
 
         return DAILY_PACKAGE_LIMITS.get(plan.code, 50000)
+
+    latest_sub = (
+        db.query(UserSubscription)
+        .filter(UserSubscription.user_id == user.id)
+        .order_by(UserSubscription.created_at.desc())
+        .first()
+    )
+    if latest_sub is not None and latest_sub.status == "reset_zero":
+        return 0
 
     # Pengguna tanpa langganan aktif memakai paket Starter.
     return DAILY_PACKAGE_LIMITS["starter"]

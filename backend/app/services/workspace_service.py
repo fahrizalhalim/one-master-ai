@@ -17,6 +17,7 @@ ALLOWED_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".txt", ".md",
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".jpg", ".jpeg", ".png",
+    ".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac",
 }
 FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
@@ -516,7 +517,20 @@ def _read_file_unlocked(
     try:
         max_chars = max(1, min(int(max_chars), MAX_READ_CHARS))
 
-        if original.suffix.lower() in {".jpg", ".jpeg", ".png"} and not extract_path.is_file():
+        ext_lower = original.suffix.lower()
+        if ext_lower in {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac"} and (
+            not extract_path.is_file() or extract_path.stat().st_size == 0
+        ):
+            from app.services.audio_transcription_service import transcribe_audio_bytes
+            audio_fd = _open_workspace_regular_file(user_dir, original)
+            with os.fdopen(audio_fd, "rb") as audio_fh:
+                audio_raw = audio_fh.read()
+            disp_name = _display_name(user_dir, original.parent, file_id, original.name)
+            transcribed = transcribe_audio_bytes(audio_raw, disp_name)
+            if transcribed:
+                extract_path.write_text(transcribed, encoding="utf-8")
+
+        if ext_lower in {".jpg", ".jpeg", ".png"} and not extract_path.is_file():
             content = ""
         else:
             content = _read_workspace_text(

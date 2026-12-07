@@ -15,8 +15,7 @@ TEST_DIR = Path(tempfile.mkdtemp(prefix="one_master_tg_crud_"))
 db_path = TEST_DIR / "telegram_crud_test.db"
 storage_path = TEST_DIR / "storage"
 
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
-os.environ["DOC_STORAGE"] = str(storage_path)
+# DATABASE_URL dikelola oleh tests/conftest.py
 
 # Import aplikasi hanya setelah environment test ditetapkan.
 from app.main import app
@@ -26,10 +25,18 @@ from app.models.telegram_account import TelegramAccount
 from app.api.routes_telegram import _extract_media, _user_dir
 
 from app.api import routes_files
+from app.services import workspace_service
 
-# Pastikan upload Telegram/file menggunakan storage sementara.
+# Samakan seluruh root workspace dengan storage sementara tes.
+PREVIOUS_UPLOAD_DIR = routes_files.UPLOAD_DIR
+PREVIOUS_WORKSPACE_UPLOAD_ROOT = workspace_service.UPLOAD_ROOT
+PREVIOUS_WORKSPACE_GENERATED_ROOT = workspace_service.GENERATED_ROOT
+
 routes_files.UPLOAD_DIR = storage_path / "uploads"
+workspace_service.UPLOAD_ROOT = storage_path / "uploads"
+workspace_service.GENERATED_ROOT = storage_path / "generated"
 routes_files.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+workspace_service.GENERATED_ROOT.mkdir(parents=True, exist_ok=True)
 
 engine = create_engine(
     f"sqlite:///{db_path}",
@@ -57,6 +64,9 @@ class TelegramFileCrudTests(unittest.TestCase):
     def tearDownClass(cls):
         app.dependency_overrides.clear()
         app.dependency_overrides.update(cls.prev)
+        routes_files.UPLOAD_DIR = PREVIOUS_UPLOAD_DIR
+        workspace_service.UPLOAD_ROOT = PREVIOUS_WORKSPACE_UPLOAD_ROOT
+        workspace_service.GENERATED_ROOT = PREVIOUS_WORKSPACE_GENERATED_ROOT
         engine.dispose()
         shutil.rmtree(TEST_DIR, ignore_errors=True)
 

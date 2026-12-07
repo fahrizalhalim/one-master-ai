@@ -8,6 +8,7 @@ from app.core.config import (
     GROQ_API_KEY, GROQ_BASE_URL,
 )
 from app.skills.skill_router import route_skill
+from app.services.sumopod_meter import record_sumopod_headers
 
 SKILLS_DIR = Path(__file__).parent.parent / "skills"
 
@@ -18,7 +19,7 @@ GENERAL_SKILL_FALLBACK = "general"
 client = OpenAI(
     api_key=OPENAI_API_KEY or "not-set",
     base_url=OPENAI_BASE_URL,
-    timeout=240.0,
+    timeout=90.0,
     max_retries=0,
 )
 
@@ -26,7 +27,7 @@ client = OpenAI(
 groq_client = OpenAI(
     api_key=GROQ_API_KEY or "not-set",
     base_url=GROQ_BASE_URL,
-    timeout=150.0,
+    timeout=30.0,
     max_retries=0,
 )
 
@@ -41,7 +42,7 @@ def _ask_groq(
     max_output_tokens: int = 4096,
 ) -> dict:
     """Panggil Groq dengan batas output dari reservasi token."""
-    output_limit = max(1, min(int(max_output_tokens), 4096))
+    output_limit = max(1, min(int(max_output_tokens), 16000))
 
     model = GROQ_MODELS.get(model_id)
     if model is None:
@@ -107,43 +108,57 @@ def _ask_groq(
     }
 
 
-def load_skill_instruction(skill: str, user_message: str = "") -> str:
-    """Muat instruksi skill dari folder skill-nya.
+EDUCATOR_PROFS = ("dosen", "guru", "instruktur", "kepala sekolah", "tenaga kependidikan")
+STUDENT_PROFS = ("mahasiswa", "pelajar", "siswa")
+EDUCATOR_ONLY_SUBSKILLS = {"dosen", "rps_obe", "bkd_sister", "pkm_dosen", "bimbingan_skripsi", "penelitian_dosen"}
+STUDENT_ONLY_SUBSKILLS = {"mahasiswa", "tutor_mahasiswa", "tugas_kuliah", "laporan_praktikum"}
 
-    Jika folder punya beberapa file .md (sub-skill), pilih file yang
-    paling cocok dengan kata kunci pada pesan user. Tanpa kecocokan,
-    gunakan file pertama sebagai default.
-    """
+
+def load_skill_instruction(skill: str, user_message: str = "", profession: str = "umum") -> str:
     skill_dir = SKILLS_DIR / skill
     if not skill_dir.is_dir():
         return ""
-
     md_files = sorted(skill_dir.glob("*.md"))
     if not md_files:
         return ""
-
+    prof = (profession or "umum").strip().lower()
+    text = (user_message or "").lower()
+    is_edu = any(k in prof for k in EDUCATOR_PROFS)
+    is_stu = any(k in prof for k in STUDENT_PROFS)
+    m_edu = bool(re.search(r"\b(dosen|guru|pengajar|instruktur|kaprodi|dekan|kepala sekolah|rps|obe|bkd|sister|rubrik|silabus|rpp)\b", text))
+    m_stu = bool(re.search(r"\b(mahasiswa|pelajar|siswa|tugas kuliah|skripsi|praktikum|uts|uas)\b", text))
+    if not is_edu and not m_edu:
+        md_files = [f for f in md_files if f.stem not in EDUCATOR_ONLY_SUBSKILLS] or md_files
+    if not is_stu and not m_stu:
+        md_files = [f for f in md_files if f.stem not in STUDENT_ONLY_SUBSKILLS] or md_files
+    default_file = md_files[0]
+    if skill == "academic":
+        if is_stu and not m_edu:
+            default_file = next((f for f in md_files if f.stem == "mahasiswa"), default_file)
+        elif is_edu and not m_stu:
+            default_file = next((f for f in md_files if f.stem == "dosen"), default_file)
+        elif not is_stu and not is_edu:
+            default_file = next((f for f in md_files if f.stem == "ppt_presentasi"), default_file)
+    elif skill == "research":
+        target_r = "penelitian_dosen" if is_edu else "peneliti_profesional"
+        default_file = next((f for f in md_files if f.stem == target_r), default_file)
     if len(md_files) == 1 or not user_message:
-        return md_files[0].read_text(encoding="utf-8")
-
-    # Sub-skill: skor kecocokan kata kunci (nama file + JUDUL baris pertama file)
-    # Catatan: hanya baris judul, bukan seluruh isi — kata umum di isi (tugas,
-    # mahasiswa, hari) tidak boleh mengganggu pemilihan.
-    # Stopword umum dibuang agar kata sambung ("dan", "yang") tidak menaikkan skor.
-    STOPWORDS = {
-        "yang", "dan", "untuk", "dengan", "pada", "ini", "itu", "dari", "akan",
-        "adalah", "bisa", "agar", "atau", "ke", "di", "the", "and", "for",
-    }
-    text = user_message.lower()
+        return default_file.read_text(encoding="utf-8")
+    stop = {"yang", "dan", "untuk", "dengan", "pada", "ini", "itu", "dari", "akan", "adalah", "bisa", "agar", "atau", "ke", "di", "the", "and", "for"}
     def score(f: Path) -> int:
-        content = f.read_text(encoding="utf-8", errors="ignore")
-        keywords = set(re.split(r"[_\-]", f.stem))
-        first_lines = "\n".join(content.splitlines()[:4]).lower()
-        keywords.update(re.findall(r"[a-z]{3,}", first_lines))
-        keywords -= STOPWORDS
-        return sum(1 for kw in keywords if len(kw) >= 3 and kw in text)
+        c = f.read_text(encoding="utf-8", errors="ignore")
+        kw = set(re.split(r"[_\-]", f.stem)) | set(re.findall(r"[a-z]{3,}", "\n".join(c.splitlines()[:4]).lower()))
+        return sum(1 for k in (kw - stop) if len(k) >= 3 and k in text)
+    best_s, best_f = max(((score(f), f) for f in md_files), key=lambda x: x[0])
+    return (default_file if best_s == 0 else best_f).read_text(encoding="utf-8")
 
-    best = max(md_files, key=score)
-    return best.read_text(encoding="utf-8")
+
+
+class ProviderCancelledError(RuntimeError):
+    def __init__(self, pt: int, ct: int, provider: str = "unknown", model: str = "unknown"):
+        super().__init__("cancelled_by_user")
+        self.prompt_tokens, self.completion_tokens = max(0, int(pt)), max(0, int(ct))
+        self.provider, self.model = provider, model
 
 
 class ProviderCallError(RuntimeError):
@@ -233,15 +248,16 @@ def _ask_legacy(
     provider_route: str = "manual",
     max_output_tokens: int = 4096,
     image_data_url: str | None = None,
+    cancel_event=None,
 ) -> dict:
     """Panggil Ai.sumopod dengan batas output dari reservasi."""
     import os
-    output_limit = max(16384, min(int(max_output_tokens), 16384))
+    output_limit = max(1024, min(int(max_output_tokens), 16000))
 
     if image_data_url:
         vision_model = os.getenv("OPENAI_VISION_MODEL", "gpt-4o").strip() or "gpt-4o"
         try:
-            response = client.chat.completions.create(
+            raw_resp = client.chat.completions.with_raw_response.create(
                 model=vision_model,
                 messages=[
                     {
@@ -254,6 +270,8 @@ def _ask_legacy(
                 ],
                 max_tokens=min(output_limit, 4096),
             )
+            record_sumopod_headers(raw_resp.headers, vision_model)
+            response = raw_resp.parse()
         except Exception as exc:
             status_code = getattr(exc, "status_code", None)
             raise ProviderCallError(
@@ -291,12 +309,48 @@ def _ask_legacy(
             "provider_route": "vision",
         }
 
+    if cancel_event is not None:
+        if cancel_event.is_set():
+            raise ProviderCancelledError(0, 0, "aisumopod", OPENAI_MODEL)
+        est_pt = max(1, (len(prompt) + 2) // 3)
+        chunks, pt_act, ct_act = [], None, None
+        try:
+            stream = client.chat.completions.create(model=OPENAI_MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=output_limit, stream=True, stream_options={"include_usage": True})
+            for ev in stream:
+                u = getattr(ev, "usage", None)
+                if u is not None:
+                    pv, cv = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
+                    if isinstance(pv, int) and pv >= 0: pt_act = pv
+                    if isinstance(cv, int) and cv >= 0: ct_act = cv
+                ch = getattr(ev, "choices", None)
+                if ch:
+                    pc = getattr(getattr(ch[0], "delta", None), "content", None)
+                    if pc: chunks.append(pc)
+                if cancel_event.is_set():
+                    try: stream.close()
+                    except Exception: pass
+                    part = "".join(chunks)
+                    raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", OPENAI_MODEL)
+        except ProviderCancelledError:
+            raise
+        except Exception as exc:
+            if cancel_event.is_set():
+                part = "".join(chunks)
+                raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", OPENAI_MODEL) from exc
+            raise ProviderCallError("Provider Ai.sumopod Chat Completions API gagal.", safe_to_refund=_provider_error_is_definitive(exc), reason=f"legacy_chat_stream_error_{getattr(exc, 'status_code', None) or 'unknown'}") from exc
+        ans = "".join(chunks).strip()
+        if not ans:
+            raise ProviderCallError("Ai.sumopod memberikan respons tanpa jawaban yang dapat dibaca.", safe_to_refund=False, reason="legacy_chat_stream_without_answer")
+        return {"text": ans, "prompt_tokens": pt_act if pt_act else est_pt, "completion_tokens": ct_act if ct_act else max(1, (len(ans) + 2) // 3), "provider": "aisumopod", "model": OPENAI_MODEL, "provider_route": provider_route}
+
     try:
-        response = client.responses.create(
+        raw_resp = client.responses.with_raw_response.create(
             model=OPENAI_MODEL,
             input=prompt,
             max_output_tokens=output_limit,
         )
+        record_sumopod_headers(raw_resp.headers, OPENAI_MODEL)
+        response = raw_resp.parse()
         api_type = "responses"
 
     except Exception as exc:
@@ -318,11 +372,13 @@ def _ask_legacy(
             ) from exc
 
         try:
-            response = client.chat.completions.create(
+            raw_resp = client.chat.completions.with_raw_response.create(
                 model=OPENAI_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=output_limit,
             )
+            record_sumopod_headers(raw_resp.headers, OPENAI_MODEL)
+            response = raw_resp.parse()
             api_type = "chat_completions"
 
         except Exception as fallback_exc:
@@ -330,7 +386,7 @@ def _ask_legacy(
             raise ProviderCallError(
                 "Provider Ai.sumopod Chat Completions API gagal.",
                 safe_to_refund=_provider_error_is_definitive(fallback_exc),
-                reason=f"legacy_chat_error_{fallback_status or 'unknown'}",
+                reason=f"legacy_chat_error_{fallback_status or type(fallback_exc).__name__}",
             ) from fallback_exc
 
     if api_type == "responses":
@@ -350,11 +406,13 @@ def _ask_legacy(
 
     if answer is None and api_type == "responses":
         try:
-            response = client.chat.completions.create(
+            raw_resp = client.chat.completions.with_raw_response.create(
                 model=OPENAI_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=output_limit,
             )
+            record_sumopod_headers(raw_resp.headers, OPENAI_MODEL)
+            response = raw_resp.parse()
             api_type = "chat_completions"
             usage = _validated_usage(
                 getattr(response, "usage", None),
@@ -392,61 +450,114 @@ def _ask_legacy(
     }
 
 
+_DATA_FILE_ACTION_RE = re.compile(
+    r"\b(buatkan|buat|bikin|generate|ekspor|export|konversi|convert|olah|analisis|rekap|susun|rangkum|parsing|ekstrak)\b"
+    r".{0,45}\b(file|dokumen|docx|word|pdf|xlsx|excel|csv|pptx|powerpoint|slide|tabel|laporan|data|spreadsheet|dataset|json)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_DIRECT_FILE_CMD_RE = re.compile(
+    r"(/docx|/pdf|/xlsx|/pptx|\.(docx|pdf|xlsx|csv|pptx|json)\b)",
+    re.IGNORECASE,
+)
+
+
+def _should_use_sumopod_primary(
+    user_message: str = "",
+    file_text: str = "",
+    document_mode: bool = False,
+    image_data_url: str | None = None,
+) -> bool:
+    """True jika permintaan mengolah/membuat data atau file (wajib model utama Sumopod)."""
+    ft = file_text or ""
+    is_audio_only = bool(
+        not image_data_url
+        and (
+            "[Transkrip Audio:" in ft
+            or re.search(r"\.(?:mp3|wav|m4a|ogg|webm|flac)\b", ft[:350], flags=re.IGNORECASE)
+        )
+    )
+    if is_audio_only and not _DIRECT_FILE_CMD_RE.search((user_message or "").strip()):
+        return False
+    if document_mode or image_data_url:
+        return True
+    ft = file_text or ""
+    if (
+        "Pengguna melampirkan dokumen terbaru" in ft
+        or "Pengguna melampirkan gambar terbaru" in ft
+        or "--- AWAL DOKUMEN ---" in ft
+    ):
+        return True
+    msg = (user_message or "").strip()
+    if _DIRECT_FILE_CMD_RE.search(msg) or _DATA_FILE_ACTION_RE.search(msg):
+        return True
+    return False
+
+
 def ask_ai(
     prompt: str,
     model_id: str = "default",
     max_output_tokens: int = 4096,
     image_data_url: str | None = None,
+    prefer_sumopod: bool = False,
+    cancel_event=None,
 ) -> dict:
-    """Gunakan provider dengan batas output sesuai reservasi."""
-    output_limit = max(1, min(int(max_output_tokens), 4096))
+    """Sumopod untuk olah/buat data & file; OpenRouter (:free) -> Groq untuk chat biasa."""
+    from app.services.llm_router import (
+        RouterCancelledError,
+        RouterFallbackError,
+        ask_groq_buffer,
+        ask_openrouter_primary,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProviderCancelledError(0, 0, "none", model_id)
 
-    # OM.AI Pro menggunakan provider SumoPod.
-    if model_id == "default" or image_data_url:
-        return _ask_legacy(
-            prompt,
-            provider_route="manual",
-            max_output_tokens=output_limit,
-            image_data_url=image_data_url,
-        )
+    output_limit = max(1, min(int(max_output_tokens), 16000))
+
+    if model_id in GROQ_MODELS:
+        try:
+            return _ask_groq(prompt, model_id, max_output_tokens=output_limit)
+        except ProviderCallError as groq_error:
+            if not groq_error.safe_to_refund:
+                raise
+            return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url)
+
+    if prefer_sumopod or model_id in ("aisumopod", "sumopod", "paid"):
+        route_tag = "primary" if prefer_sumopod else "manual"
+        return _ask_legacy(prompt, cancel_event=cancel_event, provider_route=route_tag, max_output_tokens=output_limit, image_data_url=image_data_url)
+
+    groq_reason = "skipped_image" if image_data_url else "skipped"
+    if not image_data_url:
+        try:
+            return ask_groq_buffer(prompt, max_output_tokens=output_limit, cancel_event=cancel_event)
+        except RouterCancelledError as ce:
+            raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
+        except RouterFallbackError as gr_err:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError(0, 0, "groq", "cancelled") from gr_err
+            groq_reason = gr_err.reason
+
+    or_reason = "skipped"
+    try:
+        return ask_openrouter_primary(prompt, max_output_tokens=output_limit, image_data_url=image_data_url, cancel_event=cancel_event)
+    except RouterCancelledError as ce:
+        raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
+    except RouterFallbackError as or_err:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError(0, 0, "openrouter", "cancelled") from or_err
+        or_reason = or_err.reason
+
 
     try:
-        if output_limit == 4096:
-            return _ask_groq(prompt, model_id)
-        return _ask_groq(
-            prompt, model_id, max_output_tokens=output_limit
-        )
-
-    except ProviderCallError as groq_error:
-        # Timeout, koneksi putus, jawaban tanpa usage, dan hasil tidak pasti
-        # tidak boleh dicoba ulang ke provider lain.
-        if not groq_error.safe_to_refund:
-            raise
-
-        # Groq dipastikan menolak. Coba provider lama dengan reservasi yang sama.
-        try:
-            if output_limit == 4096:
-                return _ask_legacy(prompt, provider_route="fallback")
-            return _ask_legacy(
-                prompt,
-                provider_route="fallback",
-                max_output_tokens=output_limit,
-            )
-
-        except ProviderCallError as legacy_error:
-            # Refund hanya aman jika kedua provider dipastikan menolak.
-            raise ProviderCallError(
-                "Groq menolak permintaan dan Ai.sumopod juga gagal. "
-                "Tidak ada jawaban yang berhasil dihasilkan.",
-                safe_to_refund=legacy_error.safe_to_refund,
-                reason=(
-                    f"groq_{groq_error.reason};"
-                    f"legacy_{legacy_error.reason}"
-                ),
-                answer=legacy_error.answer,
-                prompt_tokens=legacy_error.prompt_tokens,
-                completion_tokens=legacy_error.completion_tokens,
-            ) from legacy_error
+        return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url)
+    except ProviderCallError as legacy_error:
+        raise ProviderCallError(
+            "OpenRouter, Groq, dan Ai.sumopod gagal memproses permintaan.",
+            safe_to_refund=legacy_error.safe_to_refund,
+            reason=f"openrouter_{or_reason};groq_{groq_reason};legacy_{legacy_error.reason}",
+            answer=legacy_error.answer,
+            prompt_tokens=legacy_error.prompt_tokens,
+            completion_tokens=legacy_error.completion_tokens,
+        ) from legacy_error
 
 
 def prepare_master_prompt(
@@ -457,16 +568,62 @@ def prepare_master_prompt(
     file_text: str = "",
     user_role: str = "user",
     document_mode: bool = False,
+    persona_block: str = "",
 ) -> dict:
     """Siapkan prompt lengkap sebelum reservasi token."""
-    skill = route_skill(user_message)
+    skill = route_skill(user_message, profession=profession)
+
+    is_audio_attachment = bool(
+        file_text
+        and (
+            "[Transkrip Audio:" in file_text
+            or re.search(
+                r"\.(?:mp3|wav|m4a|ogg|webm|flac)\b",
+                file_text[:350],
+                flags=re.IGNORECASE,
+            )
+        )
+    )
+    is_explicit_naskah_req = bool(
+        re.search(
+            r"\b(skripsi|proposal|tesis|disertasi|makalah|jurnal|naskah)\b",
+            user_message or "",
+            flags=re.IGNORECASE,
+        )
+    )
 
     # Skill khusus admin hanya dapat digunakan oleh role admin.
     if skill in ADMIN_ONLY_SKILLS and user_role != "admin":
         skill = GENERAL_SKILL_FALLBACK
         skill_instruction = ""
+    elif is_audio_attachment and not is_explicit_naskah_req:
+        skill = "audio_review"
+        skill_instruction = (
+            "Mode Review & Analisis Rekaman Audio:\n"
+            "- Lampiran pengguna adalah TRANSKRIP REKAMAN SUARA / AUDIO, bukan dokumen skripsi atau proposal.\n"
+            "- DILARANG menerapkan pedoman skripsi/proposal (Bab I-V, daftar pustaka, atau template kampus).\n"
+            "- Saat pengguna meminta review, ulasan, koreksi, atau ringkasan audio, sajikan:\n"
+            "  1. Inti Pesan & Ringkasan Isi Rekaman\n"
+            "  2. Transkrip Rapi (perbaiki salah dengar/ejaan minor hasil speech-to-text tanpa mengubah makna asli)\n"
+            "  3. Evaluasi Kejelasan Penyampaian & Poin Tindak Lanjut / Jawaban atas pertanyaan di dalam audio.\n"            "- DILARANG menggunakan emoji atau simbol dekoratif agar hasil cetakan PDF/DOCX bersih tanpa kotak hitam.\\n"            "- Setiap poin `- ` WAJIB ditulis pada baris baru (jangan menggabungkan `- ` di tengah kalimat), gunakan heading Markdown (`## 1. ...`), daftar bernomor (`1. ...`), dan blok kutipan (`> ...`), serta tulis seluruh bagian evaluasi hingga tuntas tanpa terpotong."
+        )
     else:
-        skill_instruction = load_skill_instruction(skill, user_message)
+        skill_instruction = load_skill_instruction(skill, user_message, profession=profession)
+
+    if document_mode and skill != "document_template":
+        from app.services.template_registry import suggest_template_for_request
+
+        recommended_tpl = suggest_template_for_request(prompt_text=user_message)
+        tpl_hint = (
+            "\n\nPedoman Variasi Template & Tipografi Dokumen (Berlaku Semua Ekstensi File):\n"
+            f"- Rekomendasi template otomatis sesuai topik permintaan ini adalah `{recommended_tpl}` "
+            "(kecuali pengguna menyebut template lain dari: executive_navy, academic_classic, emerald_modern, "
+            "crimson_editorial, tech_cyan, atau royal_plum).\n"
+            "- Tulis tepat pada baris pertama output: <!-- template: NAMA_TEMPLATE --> lalu mulai dengan `# Judul Dokumen` yang bersih.\n"
+            "- Susun paragraf utuh dan mengalir (otomatis dirender rata kiri-kanan / justify), gunakan heading hierarkis (`##`, `###`), "
+            "tabel Markdown valid (`| --- |`), daftar bernomor/bullet di baris baru, blok kode berpagar ```, serta tanpa emoji."
+        )
+        skill_instruction = (skill_instruction + tpl_hint).strip()
 
     skill_block = ""
     if skill_instruction:
@@ -481,29 +638,31 @@ def prepare_master_prompt(
             f"{history_text}\n"
         )
 
+    persona_section = f"{persona_block.strip()}\n\n" if persona_block and persona_block.strip() else ""
+
     file_block = ""
     if file_text:
         file_block = f"{file_text}\n"
 
     document_instruction = ""
     if document_mode:
-        document_instruction = """- Anda sedang membuat dokumen untuk pengguna.
-- Hasilkan balasan Telegram yang singkat dan isi dokumen yang lengkap.
-- Jangan mengatakan bahwa Anda tidak dapat membuat atau mengirim file.
-- Jangan menambahkan instruksi menyimpan atau mengubah dokumen menjadi PDF.
+        document_instruction = """- Anda sedang membuat DOKUMEN LENGKAP yang akan langsung dikirim sebagai file ke pengguna.
+- WAJIB LANGSUNG MENULIS ISI DOKUMEN LENGKAP SEKARANG JUGA. DILARANG mengajukan pertanyaan klarifikasi, DILARANG meminta persetujuan outline terlebih dahulu, dan DILARANG menunda penulisan isi dokumen meskipun sub-skill menyarankan bertanya dulu. Jika ada detail opsional (studi kasus, gaya sitasi, atau jumlah halaman), tentukan standar akademik terbaik secara mandiri dan langsung tulis naskah lengkapnya.
+- Awali bagian isi dokumen dengan judul utama spesifik sesuai topik permintaan menggunakan heading Markdown `# Judul Dokumen`.
+- WAJIB MENULIS NASKAH LENGKAP BERISI URAIAN PARAGRAF SUBSTANTIF PADA SETIAP BAB DAN SUBBAB (minimal 2-3 paragraf analitis per subbab). DILARANG berhenti pada kerangka/outline atau daftar isi saja.
+- Buat bagian pembuka (identitas/kata pengantar/daftar isi bila diperlukan) secara ringkas dan efisien agar sebagian besar kapasitas tulisan terfokus pada isi pembahasan utama, analisis teknis, contoh konkret, kesimpulan, dan daftar pustaka hingga tuntas.
+- Hasilkan balasan singkat (1-2 kalimat) di bagian reply dan isi dokumen yang utuh, terstruktur, serta mendalam di dalam <<<DOCUMENT_CONTENT>>>.
+- Jangan mengatakan bahwa Anda tidak dapat membuat atau mengirim file, dan jangan menambahkan catatan proses internal.
 - Jangan mengarang sumber, kutipan, angka, data, atau daftar pustaka.
-- Jika sumber tidak tersedia, nyatakan keterbatasannya secara jujur.
-- Susun dokumen secara profesional dengan judul, subjudul, paragraf,
-  dan penomoran yang konsisten sesuai kebutuhan.
-- Sesuaikan struktur dengan jenis dokumen yang diminta.
-- Jika membuat presentasi/slide (PPTX/PPT), susun per slide dengan format `## Slide 1: Judul Slide`, poin ringkas (maksimal 5 poin per slide), dan sertakan tepat 1 baris `Visual: [2-4 kata kunci gambar dalam bahasa Inggris yang relevan dengan isi slide]` pada setiap slide.
-- Jangan memasukkan catatan internal, komentar proses, atau instruksi
-  kepada pengguna yang tidak termasuk isi dokumen.
-- Gunakan format penanda berikut secara persis dan jangan menambahkan
-  teks di luar penanda:
+- Jika membuat presentasi/slide (PPTX/PPT), susun per slide dengan format `## Slide 1: Judul Slide`, maksimal 5 poin ringkas, dan 1 baris `Visual: [2-4 kata kunci gambar bahasa Inggris]`.
+- Jika pengguna meminta gambar diagram, bagan, ERD, flowchart, UML, atau arsitektur di dalam dokumen: JANGAN pernah menolak atau mengatakan tidak bisa membuat gambar. Wajib sertakan blok kode diagram ```mermaid (contoh: ```mermaid\nerDiagram\n...```) langsung di dalam <<<DOCUMENT_CONTENT>>> pada bab/bagian yang sesuai — sistem generator otomatis merender blok ```mermaid menjadi gambar PNG dan menyisipkannya ke file DOCX/PDF.
+- Jika prompt memuat bagian [DOKUMEN SEBELUMNYA YANG HARUS DIREVISI/DILENGKAPI], pertahankan seluruh struktur dan isi dokumen sebelumnya secara utuh lalu sisipkan penambahan/revisi yang diminta langsung ke dalam <<<DOCUMENT_CONTENT>>>.
+- Gunakan format penanda berikut secara persis tanpa teks di luar penanda:
 <<<TELEGRAM_REPLY>>>
-[balasan singkat untuk Telegram]
+[balasan singkat 1-2 kalimat untuk Telegram]
 <<<DOCUMENT_CONTENT>>>
+# [Judul Dokumen Spesifik Sesuai Topik]
+
 [isi dokumen lengkap dalam Markdown]
 <<<END_DOCUMENT>>>"""
 
@@ -514,12 +673,19 @@ Profesi pengguna: {profession}
 Keahlian yang dipilih: {skill}
 
 Aturan identitas dan sapaan:
+- Identitas Anda adalah ONE MASTER AI (OM.AI). Jangan pernah menyebut diri sebagai ERNIE Bot, Baidu, ChatGPT, Qwen, Nemotron, atau nama model/vendor lain, dan jangan menyisipkan aksara non-Latin.
 - Jika menyapa pengguna, gunakan nama dari identitas pengguna yang sedang login.
 - Jangan pernah menggunakan nama admin, nama pengguna lain, atau nama dari percakapan lain.
 - Jangan menganggap nama admin sebagai identitas pengguna.
 - Jika nama tidak tersedia, gunakan sapaan netral tanpa mengarang nama.
 
-{skill_block}
+Aturan sudut pandang profesi pengguna (WAJIB DIPATUHI):
+- Profesi terdaftar pengguna saat ini adalah: {profession}.
+- Seluruh analisis, sudut pandang, istilah teknis, contoh kasus, format keluaran, dan saran langkah lanjutan WAJIB diposisikan secara eksklusif dari peran dan kebutuhan profesi {profession}.
+- DILARANG menyajikan, menyusun, atau menyarankan data, administrasi, maupun perangkat kerja milik profesi lain (contoh: akun Mahasiswa/Pelajar tidak disajikan RPS, RPP, rubrik penilaian, BKD/SISTER, atau SK mengajar milik Dosen/Guru; akun Dosen/Guru tidak diperlakukan sebagai mahasiswa; akun Pengusaha/UMKM/Swasta tidak disajikan tata naskah birokrasi ASN/kampus; akun Dokter/Tenaga Kesehatan, Insinyur/Teknisi, Advokat/Notaris, Kreator, Petani/Nelayan, maupun profesi lainnya hanya menerima rekomendasi yang relevan dengan wewenang dan lingkup kerja profesinya).
+- Pengecualian tunggal: hanya jika pengguna secara eksplisit menyebutkan profesi atau peran lain di dalam prompt (misalnya "buatkan dari sudut pandang dosen/peneliti/HRD/UMKM"), penuhi permintaan sesuai profesi yang disebutkan tersebut.
+
+{persona_section}{skill_block}
 
 {history_block}
 {file_block}
@@ -551,61 +717,37 @@ Permintaan pengguna:
 
 
 def _parse_document_response(raw_text: str) -> tuple[str, str | None]:
-    """Pisahkan balasan Telegram dan isi dokumen dari satu respons AI.
-
-    Robust: model kadang (1) membungkus respons dengan code fence markdown,
-    (2) melanggar/duplikasi penanda, atau (3) terpotong oleh batas token
-    sebelum <<<END_DOCUMENT>>> (kasus nyata: bot menjawab "Dokumen belum
-    berhasil dibuat"). Alih-alih gagal total, respons yang cukup panjang
-    dipakai langsung sebagai isi dokumen.
-    """
+    """Pisahkan balasan Telegram dan isi dokumen, serta bersihkan seluruh penanda internal."""
     text = str(raw_text or "")
     reply_marker = "<<<TELEGRAM_REPLY>>>"
     document_marker = "<<<DOCUMENT_CONTENT>>>"
     end_marker = "<<<END_DOCUMENT>>>"
 
-    # Buang code fence markdown yang membungkus seluruh respons.
     stripped = text.strip()
     if stripped.startswith("```"):
         stripped = re.sub(r"^```[a-zA-Z]*\s*", "", stripped)
     if stripped.endswith("```"):
         stripped = re.sub(r"\s*```$", "", stripped)
 
+    def _clean_markers(val: str) -> str:
+        out = str(val or "")
+        for mk in (reply_marker, document_marker, end_marker):
+            out = out.replace(mk, "")
+        return out.strip()
+
     for candidate in (text, stripped):
-        if not all(marker in candidate for marker in (
-            reply_marker, document_marker, end_marker
-        )):
-            continue
+        if document_marker in candidate:
+            before_doc, after_doc = candidate.split(document_marker, 1)
+            if end_marker in after_doc:
+                after_doc = after_doc.split(end_marker, 1)[0]
+            reply = _clean_markers(before_doc)
+            document = _clean_markers(after_doc)
+            if len(document) >= 100:
+                if not reply or len(reply) > 1500:
+                    reply = "📄 Dokumen lengkap berhasil dibuat. Silakan diunduh."
+                return reply, document
 
-        if not (
-            candidate.count(reply_marker) == 1
-            and candidate.count(document_marker) == 1
-            and candidate.count(end_marker) == 1
-        ):
-            continue
-
-        try:
-            reply_start = candidate.index(reply_marker) + len(reply_marker)
-            document_start = candidate.index(document_marker)
-            content_start = document_start + len(document_marker)
-            content_end = candidate.index(end_marker)
-
-            if not (reply_start < document_start < content_start < content_end):
-                raise ValueError("Urutan penanda respons tidak valid")
-
-            reply = candidate[reply_start:document_start].strip()
-            document = candidate[content_start:content_end].strip()
-
-            if not reply or len(reply) > 1500 or not document:
-                raise ValueError("Bagian respons kosong atau terlalu panjang")
-
-            return reply, document
-        except ValueError:
-            continue
-
-    # Jaring pengaman: jangan buang jawaban AI hanya karena format penanda
-    # tidak dipatuhi atau respons terpotong. Cukup panjang = jadikan dokumen.
-    body = (stripped or text).strip()
+    body = _clean_markers(stripped or text)
     if len(body) >= 100:
         return (
             "📄 Dokumen berhasil dibuat dari jawaban AI. Silakan diunduh.",
@@ -628,6 +770,7 @@ def master_agent(
     document_mode: bool = False,
     max_output_tokens: int = 4096,
     image_data_url: str | None = None,
+    cancel_event=None,
 ) -> dict:
     """Jalankan Master Agent dengan batas output reservasi."""
     prepared = prepared or prepare_master_prompt(
@@ -645,14 +788,65 @@ def master_agent(
         max_output_tokens = 12000
 
     skill = prepared["skill"]
+    use_sumopod = _should_use_sumopod_primary(
+        user_message=user_message,
+        file_text=file_text,
+        document_mode=document_mode,
+        image_data_url=image_data_url,
+    )
     result = ask_ai(
         prepared["prompt"],
         model_id=model_id,
-        max_output_tokens=min(max_output_tokens, 4096),
+        max_output_tokens=min(max_output_tokens, 16000),
         image_data_url=image_data_url,
+        prefer_sumopod=use_sumopod,
+        cancel_event=cancel_event,
     )
 
     answer = result["text"]
+    total_pt = int(result["prompt_tokens"])
+    total_ct = int(result["completion_tokens"])
+
+    # Jika dokumen panjang terpotong sebelum <<<END_DOCUMENT>>>, lanjutkan
+    # secara otomatis selama sisa kuota output reservasi masih mencukupi.
+    cont_round = 0
+    while (
+        document_mode
+        and "<<<END_DOCUMENT>>>" not in answer
+        and len(answer) >= 200
+        and (max_output_tokens - total_ct) >= 1024
+        and cont_round < 2
+    ):
+        cont_round += 1
+        rem_out = max_output_tokens - total_ct
+        tail_snippet = answer[-900:]
+        cont_prompt = (
+            "Lanjutkan penulisan dokumen berikut secara langsung mulai tepat dari "
+            "potongan terakhir di bawah ini hingga seluruh bab, kesimpulan, saran, "
+            "dan daftar pustaka selesai, lalu akhiri dengan penanda persis <<<END_DOCUMENT>>>.\n\n"
+            "Aturan ketat:\n"
+            "- JANGAN mengulang judul, halaman sampul, kata pengantar, daftar isi, atau bagian yang sudah ditulis.\n"
+            "- Langsung sambung kalimat/subbab yang terpotong secara mulus dalam format Markdown yang sama.\n"
+            "- Akhiri seluruh dokumen dengan penanda persis: <<<END_DOCUMENT>>>\n\n"
+            f"Potongan akhir dokumen sejauh ini:\n{tail_snippet}"
+        )
+        try:
+            cont_res = ask_ai(
+                cont_prompt,
+                model_id=model_id,
+                max_output_tokens=min(rem_out, 16000),
+                prefer_sumopod=use_sumopod,
+                cancel_event=cancel_event,
+            )
+            cont_part = (cont_res.get("text") or "").replace("<<<TELEGRAM_REPLY>>>", "").replace("<<<DOCUMENT_CONTENT>>>", "").strip()
+            total_pt += int(cont_res.get("prompt_tokens", 0))
+            total_ct += int(cont_res.get("completion_tokens", 0))
+            if not cont_part:
+                break
+            answer = answer.rstrip() + "\n" + cont_part
+        except Exception:
+            break
+
     document_content = None
     if document_mode:
         answer, document_content = _parse_document_response(answer)
@@ -661,10 +855,10 @@ def master_agent(
         "skill": skill,
         "answer": answer,
         "document_content": document_content,
-        "prompt_tokens": result["prompt_tokens"],
-        "completion_tokens": result["completion_tokens"],
-        "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
+        "prompt_tokens": total_pt,
+        "completion_tokens": total_ct,
+        "total_tokens": total_pt + total_ct,
         "provider": result.get("provider", "unknown"),
-        "model": result.get("model", model_id),
+        "model": (OPENAI_MODEL if result.get("model", model_id) in ("default", "unknown", "") else result.get("model", model_id)),
         "provider_route": result.get("provider_route", "unknown"),
     }

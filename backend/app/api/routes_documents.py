@@ -41,8 +41,18 @@ def generate_document(
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "pdf": "application/pdf",
     }
+    from app.services.document_title_helper import resolve_document_title
+    import re as _re
+    smart_title = resolve_document_title(data.title, data.content, prefer_content=True)
+    safe_base = _re.sub(r"[^A-Za-z0-9\s_-]+", "", smart_title or "Dokumen_AI").strip()
+    safe_base = _re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_AI"
+    display_name = f"{safe_base}.{data.format}"
+    try:
+        path.with_name(f"{path.stem}.name.txt").write_text(display_name, encoding="utf-8")
+    except Exception:
+        pass
     return {
-        "filename": path.name,
+        "filename": display_name,
         "download_url": f"/api/v1/documents/download/{path.name}",
         "format": data.format,
         "media_type": media_types[data.format],
@@ -63,8 +73,10 @@ def download_document(
         if path.suffix == ".pdf"
         else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
+    name_sidecar = path.with_name(f"{path.stem}.name.txt")
+    dl_name = name_sidecar.read_text(encoding="utf-8").strip() if name_sidecar.is_file() else path.name
     return FileResponse(
         str(path),
         media_type=media_type,
-        filename=path.name,
+        filename=dl_name or path.name,
     )

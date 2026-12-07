@@ -21,6 +21,11 @@ from app.models.subscription import UserSubscription, TokenWallet
 from sqlalchemy import func
 from app.services.master_agent import master_agent, prepare_master_prompt, ProviderCallError
 from app.services.context_retrieval import search_past_conversations, search_past_files
+from app.services.knowledge_rag_service import (
+    build_user_persona_prompt_block,
+    handle_knowledge_persona_command,
+    retrieve_rag_context,
+)
 from app.services.quota_service import daily_token_usage
 from app.services.token_service import (
     WIT,
@@ -38,17 +43,13 @@ HISTORY_LIMIT = 30
 
 @router.get("/models")
 def available_models(current_user: User = Depends(get_current_user)):
-    """Daftar model yang sudah dikonfigurasi di server."""
-    models = [{
-        "id": "default",
-        "label": "OM.AI Pro",
-    }]
-    if GROQ_API_KEY:
-        models.append({
-            "id": "groq-gpt-oss-120b",
-            "label": "Groq · GPT-OSS 120B (Free)",
-        })
-    return {"models": models}
+    """Daftar mode routing otomatis yang aktif untuk Web Chat dan Telegram."""
+    return {
+        "models": [{
+            "id": "default",
+            "label": "OM.AI Auto Routing",
+        }]
+    }
 
 
 
@@ -58,17 +59,6 @@ def my_quota(
     db: Session = Depends(get_db),
 ):
     """Informasi kuota harian WIT dan saldo Top Up."""
-
-    if current_user.role == "admin":
-        return {
-            "unlimited": True,
-            "daily_limit": None,
-            "daily_used": 0,
-            "daily_remaining": None,
-            "topup_balance": None,
-            "total_balance": None,
-            "timezone": "Asia/Jayapura",
-        }
 
     daily_limit, daily_used = daily_token_usage(db, current_user)
     daily_remaining = max(0, daily_limit - daily_used)
@@ -94,12 +84,15 @@ def my_quota(
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=8000)
-    model_id: Literal["default", "groq-gpt-oss-120b"] = "default"
+    model_id: str = Field(default="default", max_length=64)
     conversation_id: str | None = Field(
         default=None, description="ID percakapan (kosong = mulai baru)"
     )
     file_id: str | None = Field(
         default=None, max_length=24, description="ID file terunggah sebagai konteks"
+    )
+    template_id: str | None = Field(
+        default=None, max_length=48, description="Preset variasi template dokumen (opsional)"
     )
 
 
@@ -330,7 +323,11 @@ def _chat_impl(
     *,
     reservation_reference: str | None = None,
     document_mode: bool = False,
+    cancel_event=None,
 ):
+    # Samakan urutan routing model Web Chat & Telegram secara otomatis.
+    data.model_id = "default"
+
     # Pemeriksaan status akun. Kuota ditangani token_service.
     if current_user.status != "active":
         raise HTTPException(
@@ -352,10 +349,30 @@ def _chat_impl(
         db.add(conv)
         db.flush()
 
-    from app.services.web_chat_commands import handle_web_chat_command, try_export_last_assistant_message
-    cmd_res = handle_web_chat_command(db, current_user, data.message)
-    if cmd_res is None and not data.file_id:
-        cmd_res = try_export_last_assistant_message(db, current_user, conv.id, data.message)
+    if reservation_reference is None:
+        try:
+            from app.services.multimodal_sync_service import sync_telegram_link_conversation
+            sync_telegram_link_conversation(db, str(current_user.id), str(conv.id))
+        except Exception:
+            logger.debug("Auto-sync thread Web->Telegram dilewati.")
+
+    from app.services.web_chat_commands import (
+        automatic_upload_context_file_id,
+        detect_document_request,
+        handle_web_chat_command,
+        is_pure_export_command,
+        try_export_last_assistant_message,
+    )
+    from app.services.workspace_service import WorkspaceError
+    is_web_chat = reservation_reference is None
+    try:
+        cmd_res = handle_web_chat_command(db, current_user, data.message, conv_id=conv.id, template_id=data.template_id) if is_web_chat else None
+        if cmd_res is None:
+            cmd_res = handle_knowledge_persona_command(str(current_user.id), data.message)
+        if cmd_res is None and is_web_chat and not data.file_id:
+            cmd_res = try_export_last_assistant_message(db, current_user, conv.id, data.message, template_id=data.template_id)
+    except WorkspaceError as ws_exc:
+        raise HTTPException(status_code=400, detail=str(ws_exc)) from ws_exc
     if cmd_res is not None:
         user_msg = Message(conversation_id=conv.id, role="user", content=data.message, skill=cmd_res["skill"])
         asst_msg = Message(conversation_id=conv.id, role="assistant", content=cmd_res["answer"], skill=cmd_res["skill"])
@@ -443,20 +460,31 @@ def _chat_impl(
         )
         return audit + text.strip()
 
+    # Deteksi otomatis pembuatan dokumen (semua format) & konteks unggahan terakhir untuk web chat.
+    web_doc_request: tuple[str, str] | None = None
+    if is_web_chat and not document_mode:
+        web_doc_request = detect_document_request(data.message)
+        if web_doc_request is not None:
+            document_mode = True
+
+    effective_file_id = data.file_id
+    if not effective_file_id and is_web_chat:
+        effective_file_id = automatic_upload_context_file_id(str(current_user.id), data.message)
+
     file_block = ""
     image_data_url = None
-    if data.file_id:
+    if effective_file_id:
         from app.services.workspace_service import read_file, read_image_data_url, WorkspaceError
 
         try:
             file_result = read_file(
                 str(current_user.id),
-                data.file_id,
+                effective_file_id,
                 max_chars=120000,
             )
             ext = str(file_result.get("extension") or "").lower()
             if ext in {".jpg", ".jpeg", ".png"}:
-                image_data_url = read_image_data_url(str(current_user.id), data.file_id)
+                image_data_url = read_image_data_url(str(current_user.id), effective_file_id)
                 if not image_data_url:
                     raise WorkspaceError("File gambar tidak valid atau rusak.")
                 file_block = (
@@ -483,22 +511,29 @@ def _chat_impl(
 
     # Retrieval otomatis dokumen Workspace milik pengguna.
     # Hanya dijalankan jika tidak ada file_id yang dirujuk secara langsung.
-    if not data.file_id:
+    if not effective_file_id:
         try:
-            past_file_text = search_past_files(
+            rag_text = retrieve_rag_context(
                 user_id=str(current_user.id),
                 query=data.message,
-                limit=3,
-                max_chars=4500,
+                max_chars=9000,
             )
-            if past_file_text:
+            if not rag_text:
+                rag_text = search_past_files(
+                    user_id=str(current_user.id),
+                    query=data.message,
+                    limit=3,
+                    max_chars=4500,
+                )
+            if rag_text:
                 file_block = "\n\n".join(
-                    part for part in (file_block, past_file_text) if part
+                    part for part in (file_block, rag_text) if part
                 )
         except Exception:
-            logger.exception("Retrieval dokumen lama gagal.")
+            logger.exception("Retrieval RAG dokumen gagal.")
 
     # Siapkan prompt lengkap sebelum reservasi.
+    persona_block = build_user_persona_prompt_block(str(current_user.id))
     prepared = prepare_master_prompt(
         user_message=data.message,
         profession=current_user.profession or "umum",
@@ -507,13 +542,14 @@ def _chat_impl(
         file_text=file_block,
         user_role=current_user.role or "user",
         document_mode=document_mode,
+        persona_block=persona_block,
     )
 
     # Estimasi prompt dipisahkan dari kapasitas output provider.
     estimated_prompt_tokens = max(
         1, (len(prepared["prompt"]) + 2) // 3
     )
-    requested_output_tokens = 4096
+    requested_output_tokens = 12000 if document_mode else 8192
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
 
     # Reservasi saldo paket/top-up dan batas harian sebelum memanggil AI.
@@ -546,9 +582,10 @@ def _chat_impl(
             max_output_tokens=(
                 reservation.max_output_tokens
                 if reservation is not None
-                else 4096
+                else (12000 if document_mode else 8192)
             ),
             image_data_url=image_data_url,
+            cancel_event=cancel_event,
         )
     except ProviderCallError as exc:
         db.commit()
@@ -631,6 +668,21 @@ def _chat_impl(
         ) from exc
 
     except Exception as exc:
+        if type(exc).__name__ == "ProviderCancelledError":
+            used_pt = max(0, int(getattr(exc, "prompt_tokens", 0) or 0))
+            used_ct = max(0, int(getattr(exc, "completion_tokens", 0) or 0))
+            used_total = used_pt + used_ct
+            used_model = getattr(exc, "model", None)
+            if reservation is not None:
+                try:
+                    complete_reservation(db=db, reservation_id=reservation.id, actual_tokens=used_total, prompt_tokens=used_pt, completion_tokens=used_ct, skill=prepared["skill"], model=used_model)
+                except Exception:
+                    db.rollback()
+            elif used_total > 0:
+                db.add(TokenUsage(user_id=current_user.id, skill=prepared["skill"], prompt_tokens=used_pt, completion_tokens=used_ct, total_tokens=used_total, model=used_model))
+                db.commit()
+            raise HTTPException(status_code=499, detail=f"cancelled_by_user:{used_total}") from exc
+
         # Exception yang tidak dikenal tidak dianggap aman untuk refund.
         db.commit()
 
@@ -713,6 +765,7 @@ def _chat_impl(
                 prompt_tokens=result["prompt_tokens"],
                 completion_tokens=result["completion_tokens"],
                 skill=result["skill"],
+                model=result.get("model"),
             )
         except Exception as exc:
             raise HTTPException(
@@ -745,51 +798,73 @@ def _chat_impl(
                 prompt_tokens=result["prompt_tokens"],
                 completion_tokens=result["completion_tokens"],
                 total_tokens=result["total_tokens"],
+                model=result.get("model"),
             )
         )
         db.commit()
 
-# --- AUTO DOC ACTIONS ---
+    # --- AUTO DOC ACTIONS (PARITAS BOT TELEGRAM UNTUK SEMUA FORMAT FILE) ---
     doc_actions: list[dict] | None = None
-    msg_low = (data.message or "").strip().lower()
-    m_fmt = re.match(
-        r"^(?:tolong\s+|coba\s+|silakan\s+)?(?:buat(?:kan)?|jadikan|simpan|ekspor)\s+(?:file\s+|dokumen\s+)?(pdf|docx|word)(?:\s*:|\s+tentang\b|\s+mengenai\b|\s+untuk\b|\s+berisi\b)",
-        msg_low,
-    )
-    if m_fmt and (result.get("answer") or "").strip():
-        try:
-            import secrets
-            from app.services import telegram_workspace_service as ws_tg
-            from app.services.web_chat_commands import _infer_smart_filename
+    final_answer = result["answer"]
+    if is_web_chat and web_doc_request is not None:
+        doc_fmt, raw_doc_title = web_doc_request
+        body_text = (result.get("document_content") or result.get("answer") or "").strip()
+        if body_text:
+            try:
+                import secrets
+                from app.services import telegram_workspace_service as ws_tg
+                from app.services.document_title_helper import resolve_document_title
+                from app.services.template_registry import _normalize_key
+                from app.services.web_chat_commands import build_template_switch_actions, extract_template_from_text
+                from app.services.workspace_service import WorkspaceError
 
-            fmt_raw = m_fmt.group(1)
-            fmt = "docx" if fmt_raw in ("docx", "word") else "pdf"
-            title, smart_filename = _infer_smart_filename(result["answer"], fmt)
-            file_id = secrets.token_hex(6)
-            ws_tg.create_user_document(
-                db=db,
-                user=current_user,
-                title=title,
-                body_text=result["answer"].strip(),
-                file_format=fmt,
-                file_id=file_id,
-            )
-            doc_actions = [
-                {
-                    "type": "download_file",
-                    "label": f"⬇️ Unduh {smart_filename}",
-                    "file_id": file_id,
-                    "filename": smart_filename,
-                },
-                {"type": "command", "label": "📁 Lihat Daftar File", "value": "/daftar_file"},
-            ]
-        except Exception:
-            logger.exception("Auto-export file dari prompt chat gagal.")
+                chosen_tpl = _normalize_key(data.template_id or "") or extract_template_from_text(data.message or "")
+                if chosen_tpl:
+                    body_text = re.sub(r"^\s*<!--\s*template\s*:[^>]+-->\s*\n?", "", body_text, flags=re.I)
+                    body_text = f"<!-- template: {chosen_tpl} -->\n{body_text}"
+
+                has_explicit_title = bool(re.search(r"\bjudul\s*:", data.message or "", flags=re.IGNORECASE))
+                resolved_title = resolve_document_title(
+                    raw_doc_title,
+                    body_text,
+                    conversation_id=conv.id,
+                    db=db,
+                    pure_export_checker=is_pure_export_command,
+                    conv_model=Conversation,
+                    prefer_content=not has_explicit_title,
+                )
+                safe_base = re.sub(r"[^A-Za-z0-9\s_-]+", "", resolved_title or "Dokumen_AI").strip()
+                safe_base = re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_AI"
+                smart_filename = f"{safe_base}.{doc_fmt}"
+                file_id = secrets.token_hex(6)
+
+                ws_tg.create_user_document(
+                    db=db,
+                    user=current_user,
+                    title=resolved_title or "Dokumen AI",
+                    body_text=body_text,
+                    file_format=doc_fmt,
+                    file_id=file_id,
+                )
+                doc_actions = [
+                    {
+                        "type": "download_file",
+                        "label": f"📄 Unduh {smart_filename}",
+                        "file_id": file_id,
+                        "filename": smart_filename,
+                    },
+                    *build_template_switch_actions(chosen_tpl),
+                    {"type": "command", "label": "📁 Daftar File", "value": "/daftar_file"},
+                ]
+            except WorkspaceError as ws_err:
+                final_answer = f"{final_answer}\n\n⚠️ File tidak dapat disimpan: {ws_err}"
+            except Exception:
+                logger.exception("Auto-create dokumen dari prompt web chat gagal.")
 
     return ChatResponse(
         conversation_id=conv.id,
         skill=result["skill"],
-        answer=result["answer"],
+        answer=final_answer,
         assistant_message_id=assistant_message.id,
         reservation_id=reservation.id if reservation is not None else None,
         document_content=result.get("document_content"),

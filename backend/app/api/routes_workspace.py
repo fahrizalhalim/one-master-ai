@@ -141,3 +141,65 @@ def get_workspace_file_content(
             status = 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
 
+
+
+class PersonaUpdateRequest(BaseModel):
+    persona: str | None = Field(default=None, max_length=1500)
+    memory_fact: str | None = Field(default=None, max_length=400)
+
+
+@router.get("/rag")
+def get_pinned_rag(current_user: User = Depends(get_current_user)):
+    from app.services.knowledge_rag_service import MAX_PINNED_RAG_FILES, list_pinned_rag_files
+    return {
+        "max_pinned": MAX_PINNED_RAG_FILES,
+        "pinned_files": list_pinned_rag_files(str(current_user.id)),
+    }
+
+
+@router.post("/rag/{file_id}")
+def post_pin_rag(file_id: str, current_user: User = Depends(get_current_user)):
+    from app.services.knowledge_rag_service import list_pinned_rag_files, pin_rag_file
+    ok, msg = pin_rag_file(str(current_user.id), file_id)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg, "pinned_files": list_pinned_rag_files(str(current_user.id))}
+
+
+@router.delete("/rag/{file_id}")
+def delete_pin_rag(file_id: str, current_user: User = Depends(get_current_user)):
+    from app.services.knowledge_rag_service import list_pinned_rag_files, unpin_rag_file
+    _, msg = unpin_rag_file(str(current_user.id), file_id)
+    return {"ok": True, "message": msg, "pinned_files": list_pinned_rag_files(str(current_user.id))}
+
+
+@router.get("/persona")
+def get_persona_memory(current_user: User = Depends(get_current_user)):
+    from app.services.knowledge_rag_service import PERSONA_PRESETS, get_user_persona_and_memory
+    data = get_user_persona_and_memory(str(current_user.id))
+    data["presets"] = PERSONA_PRESETS
+    return data
+
+
+@router.put("/persona")
+def put_persona_memory(payload: PersonaUpdateRequest, current_user: User = Depends(get_current_user)):
+    from app.services.knowledge_rag_service import (
+        add_user_memory_fact,
+        get_user_persona_and_memory,
+        set_user_persona,
+    )
+    uid = str(current_user.id)
+    if payload.persona is not None:
+        set_user_persona(uid, payload.persona)
+    if payload.memory_fact is not None and payload.memory_fact.strip():
+        add_user_memory_fact(uid, payload.memory_fact)
+    return {"ok": True, **get_user_persona_and_memory(uid)}
+
+
+@router.delete("/persona")
+def delete_persona_memory(current_user: User = Depends(get_current_user)):
+    from app.services.knowledge_rag_service import clear_user_memory_facts, clear_user_persona
+    uid = str(current_user.id)
+    clear_user_persona(uid)
+    clear_user_memory_facts(uid)
+    return {"ok": True, "message": "Persona dan memori lintas-sesi telah direset."}

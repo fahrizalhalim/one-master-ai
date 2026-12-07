@@ -195,9 +195,15 @@ def _build_pdf(title: str, body_text: str, path: Path) -> None:
 
 
 def _build_txt(title: str, body_text: str, path: Path, markdown: bool = False) -> None:
-    content = str(body_text or "")
-    if markdown and not content.lstrip().startswith("#"):
-        content = f"# {title}\n\n{content}"
+    from .print_layout_service import _format_plain_markdown
+    from .template_registry import resolve_template
+    tpl, raw = resolve_template(title, body_text)
+    if markdown:
+        header = f"# {title}\n\n> **Template:** {tpl['label']}  |  **Dihasilkan:** ONE MASTER AI\n\n---\n\n"
+        content = f"{header}{raw}" if not raw.lstrip().startswith("#") else raw
+    else:
+        rule = tpl["txt_rule"] * max(24, min(68, len(title) + 4))
+        content = f"{rule}\n{title.upper()}\nTemplate: {tpl['label']} | ONE MASTER AI\n{rule}\n\n{_format_plain_markdown(raw)}"
     path.write_text(content.rstrip() + "\n", encoding="utf-8")
 
 
@@ -211,8 +217,26 @@ def _build_pptx(title: str, body_text: str, path: Path) -> None:
     from .pptx_layout_service import build_pptx_print_ready
     build_pptx_print_ready(title, body_text, path)
 
+def _draw_justified_line(draw, x: int, y: int, text: str, font, fill, max_w: int, is_last: bool) -> None:
+    words = text.split()
+    if is_last or len(words) <= 1 or len(text) < 35:
+        draw.text((x, y), text, font=font, fill=fill)
+        return
+    words_w = sum(draw.textbbox((0, 0), w, font=font)[2] for w in words)
+    gap = (max_w - words_w) / (len(words) - 1)
+    if gap > 28:
+        draw.text((x, y), text, font=font, fill=fill)
+        return
+    cx = float(x)
+    for w in words:
+        draw.text((int(round(cx)), y), w, font=font, fill=fill)
+        cx += draw.textbbox((0, 0), w, font=font)[2] + gap
+
+
 def _build_image(title: str, body_text: str, path: Path, image_format: str) -> None:
-    """Render jawaban sebagai gambar teks; bukan ilustrasi generatif."""
+    """Render jawaban sebagai gambar teks bertema template; bukan ilustrasi generatif."""
+    from .template_registry import resolve_template
+    tpl, clean_body = resolve_template(title, body_text)
     width = 1600
     margin = 90
     font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -227,23 +251,15 @@ def _build_image(title: str, body_text: str, path: Path, image_format: str) -> N
 
     image = Image.new("RGB", (width, 400), "white")
     draw = ImageDraw.Draw(image)
-    y = margin
-    draw.text((margin, y), title[:100], font=title_font, fill="#172554")
-    y += 85
-    draw.text(
-        (margin, y),
-        f"ONE MASTER AI  |  {datetime.now():%d/%m/%Y %H:%M}",
-        font=body_font,
-        fill="#64748b",
-    )
-    y += 65
+    y = margin + 170
 
     max_width = width - 2 * margin
     lines = []
-    for raw in str(body_text or "").splitlines():
+    from .print_layout_service import _format_plain_markdown
+    for raw in _format_plain_markdown(clean_body).splitlines():
         words = raw.split()
         if not words:
-            lines.append("")
+            lines.append(("", True))
             continue
         current = ""
         for word in words:
@@ -252,27 +268,25 @@ def _build_image(title: str, body_text: str, path: Path, image_format: str) -> N
                 current = candidate
             else:
                 if current:
-                    lines.append(current)
+                    lines.append((current, False))
                 current = word
         if current:
-            lines.append(current)
+            lines.append((current, True))
 
     line_height = 42
     height = max(500, y + len(lines) * line_height + margin)
     image = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(image)
-    draw.text((margin, margin), title[:100], font=title_font, fill="#172554")
-    y = margin + 85
-    draw.text(
-        (margin, y),
-        f"ONE MASTER AI  |  {datetime.now():%d/%m/%Y %H:%M}",
-        font=body_font,
-        fill="#64748b",
-    )
-    y += 65
+    draw.rectangle([(0, 0), (width, 18)], fill=tpl["accent"])
+    draw.rectangle([(margin - 20, margin - 15), (width - margin + 20, margin + 145)], fill=tpl["tint"], outline=tpl["border"], width=2)
+    draw.text((margin, margin), title[:100], font=title_font, fill=tpl["primary"])
+    y = margin + 82
+    draw.text((margin, y), f"ONE MASTER AI  |  Template: {tpl['label']}  |  {datetime.now():%d/%m/%Y %H:%M}", font=body_font, fill=tpl["muted"])
+    y = margin + 170
 
-    for line in lines:
-        draw.text((margin, y), line, font=body_font, fill="#111827")
+    for line_txt, is_last in lines:
+        if line_txt:
+            _draw_justified_line(draw, margin, y, line_txt, body_font, tpl["text"], max_width, is_last)
         y += line_height
 
     if image_format in {"jpg", "jpeg"}:

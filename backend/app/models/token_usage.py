@@ -28,6 +28,9 @@ class TokenUsage(Base):
     reservation_id: Mapped[str | None] = mapped_column(
         String(36), nullable=True
     )
+    model: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), index=True
     )

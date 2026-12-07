@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.models.database import Base, engine, SessionLocal
 from app.models.token_usage import TokenUsage
+from app.models.subscription import TokenTransaction
 from app.models.user import User
 from app.services.auth_service import hash_password
 
@@ -159,3 +160,100 @@ def test_tokens_require_admin():
     )
 
     assert response.status_code == 403
+
+
+
+def test_admin_token_transaction_history_filters_and_paginates():
+    admin_email, _ = _create_user(role="admin")
+    admin_headers = _login(admin_email)
+
+    email, user_id = _create_user()
+    _, other_user_id = _create_user()
+
+    db = SessionLocal()
+    try:
+        db.add_all([
+            TokenTransaction(
+                user_id=user_id,
+                transaction_type="topup",
+                amount=1000,
+                balance_after=1000,
+                reference="history-test-topup",
+                description="Top Up pertama",
+            ),
+            TokenTransaction(
+                user_id=user_id,
+                transaction_type="usage",
+                amount=-150,
+                balance_after=850,
+                reference="history-test-usage",
+                description="Pemakaian aktual",
+            ),
+            TokenTransaction(
+                user_id=other_user_id,
+                transaction_type="topup",
+                amount=500,
+                balance_after=500,
+                reference="history-test-other",
+                description="Top Up pengguna lain",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.get(
+        "/api/v1/admin/tokens/history",
+        headers=admin_headers,
+        params={"user_id": user_id, "limit": 1, "offset": 0},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["total"] == 2
+    assert len(data["items"]) == 1
+    assert data["limit"] == 1
+    assert data["items"][0]["email"] == email
+
+    usage_response = client.get(
+        "/api/v1/admin/tokens/history",
+        headers=admin_headers,
+        params={"user_id": user_id, "transaction_type": "usage"},
+    )
+    assert usage_response.status_code == 200, usage_response.text
+    usage_data = usage_response.json()
+    assert usage_data["total"] == 1
+
+    usage = usage_data["items"][0]
+    assert usage["transaction_type"] == "usage"
+    assert usage["amount"] == -150
+    assert usage["amount_semantics"] == "actual_usage"
+    assert usage["balance_after"] == 850
+    assert usage["reservation_id"] is None
+
+
+def test_token_transaction_history_requires_admin():
+    user_email, _ = _create_user(role="user")
+    response = client.get(
+        "/api/v1/admin/tokens/history",
+        headers=_login(user_email),
+    )
+    assert response.status_code == 403
+
+
+def test_token_transaction_history_validates_pagination():
+    admin_email, _ = _create_user(role="admin")
+    headers = _login(admin_email)
+
+    too_many = client.get(
+        "/api/v1/admin/tokens/history",
+        headers=headers,
+        params={"limit": 201},
+    )
+    assert too_many.status_code == 422
+
+    negative_offset = client.get(
+        "/api/v1/admin/tokens/history",
+        headers=headers,
+        params={"offset": -1},
+    )
+    assert negative_offset.status_code == 422

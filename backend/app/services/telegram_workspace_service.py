@@ -13,7 +13,11 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.api.routes_files import ALLOWED_EXT, MAX_SIZE, extract_text
+from app.services.audio_transcription_service import AUDIO_EXTENSIONS
+
+MAX_TELEGRAM_AUDIO_DOWNLOAD = 20 * 1024 * 1024
 from app.core.config import OMAI_TELEGRAM_BOT_TOKEN
+from app.models.database import SessionLocal
 from app.models.user import User
 from app.services.document_service import STORAGE_DIR, create_document
 from app.services.storage_service import (
@@ -88,9 +92,29 @@ def _clean_filename(filename: str) -> str:
     if Path(name).suffix.lower() not in ALLOWED_EXT:
         raise WorkspaceError(
             "Format belum didukung. Format diizinkan: "
-            "PDF, DOCX, DOC, TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG."
+            "PDF, DOCX, DOC, TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG, MP3, WAV, M4A, OGG, WEBM, FLAC."
         )
     return name
+
+
+def _storage_footer(user_id: str) -> str:
+    used = _combined_storage_usage(user_id)
+    used_text = _format_size(used)
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if user is None:
+            return f"\n💾 Storage terpakai: {used_text}"
+        policy = get_storage_policy(db, user)
+    finally:
+        db.close()
+
+    quota = policy.get("quota_bytes")
+    if quota is None:
+        return f"\n💾 Storage: {used_text} / Tanpa batas"
+    quota_text = f"{quota // 1_000_000} MB" if quota % 1_000_000 == 0 else _format_size(quota)
+    remaining = max(0, quota - used)
+    return f"\n💾 Storage: {used_text} / {quota_text} (Sisa: {_format_size(remaining)})"
 
 
 def _file_rows(user_id: str, rows: list[dict]) -> str:
@@ -107,7 +131,7 @@ def _file_rows(user_id: str, rows: list[dict]) -> str:
         )
     if len(rows) > 30:
         lines.append(f"\nMenampilkan 30 dari {len(rows)} file.")
-    lines.append("\nGunakan /baca ID atau /unduh ID untuk membuka file.")
+    lines.append(_storage_footer(user_id))
     return "\n".join(lines)
 
 
@@ -265,6 +289,8 @@ async def upload_telegram_document(
 
     filename = _clean_filename(telegram_document.get("file_name") or "")
     ext = Path(filename).suffix.lower()
+    max_tg_bytes = MAX_TELEGRAM_AUDIO_DOWNLOAD if ext in AUDIO_EXTENSIONS else MAX_TELEGRAM_DOWNLOAD
+    max_tg_mb = 20 if ext in AUDIO_EXTENSIONS else 5
 
     declared_size = telegram_document.get("file_size")
     if declared_size is not None:
@@ -272,8 +298,8 @@ async def upload_telegram_document(
             declared_size = int(declared_size)
         except (TypeError, ValueError, OverflowError) as exc:
             raise WorkspaceError("Informasi ukuran file Telegram tidak valid.") from exc
-        if declared_size < 0 or declared_size > MAX_TELEGRAM_DOWNLOAD:
-            raise WorkspaceError("Ukuran file maksimal 5 MB.")
+        if declared_size < 0 or declared_size > max_tg_bytes:
+            raise WorkspaceError(f"Ukuran file maksimal {max_tg_mb} MB.")
 
     file_id_telegram = str(telegram_document.get("file_id") or "")
     if (
@@ -321,8 +347,8 @@ async def upload_telegram_document(
                 if not chunk:
                     continue
                 total_size += len(chunk)
-                if total_size > MAX_TELEGRAM_DOWNLOAD:
-                    raise WorkspaceError("Ukuran file maksimal 5 MB.")
+                if total_size > max_tg_bytes:
+                    raise WorkspaceError(f"Ukuran file maksimal {max_tg_mb} MB.")
                 chunks.append(chunk)
 
     if total_size == 0:
@@ -405,6 +431,9 @@ def create_user_document(
     file_format: str,
     file_id: str,
 ) -> Path:
+    from app.services.document_title_helper import is_generic_title, is_revision_command, resolve_document_title
+    if is_generic_title(title) or is_revision_command(title):
+        title = resolve_document_title(title, body_text)
     """Buat dokumen dalam workspace pemilik dengan pemeriksaan kuota."""
     if not FILE_ID_RE.fullmatch(str(file_id or "").lower()):
         raise WorkspaceError("ID dokumen tidak valid.")
@@ -490,6 +519,138 @@ def create_user_document(
             ) from exc
 
 
+def _compress_pdf_bytes_for_telegram(raw_bytes: bytes) -> bytes:
+    """Kompresi stream PDF dan gambar tersemat tanpa menurunkan ketajaman teks."""
+    if not raw_bytes or len(raw_bytes) < 60_000:
+        return raw_bytes
+    try:
+        import io
+        from pypdf import PdfReader, PdfWriter
+
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        writer = PdfWriter()
+        for page in reader.pages:
+            writer.add_page(page)
+
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None  # type: ignore[assignment]
+
+        for page in writer.pages:
+            try:
+                page.compress_content_streams(level=9)
+            except Exception:
+                pass
+            if Image is not None:
+                try:
+                    for img_obj in getattr(page, "images", []):
+                        img_data = getattr(img_obj, "data", b"")
+                        if not img_data or len(img_data) < 65_000:
+                            continue
+                        with Image.open(io.BytesIO(img_data)) as im:
+                            if im.mode not in ("RGB", "L"):
+                                im = im.convert("RGB")
+                            w, h = im.size
+                            max_side = max(w, h)
+                            if max_side > 1400:
+                                scale = 1400.0 / float(max_side)
+                                im = im.resize(
+                                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                                    Image.Resampling.LANCZOS,
+                                )
+                            buf = io.BytesIO()
+                            im.save(buf, format="JPEG", quality=76, optimize=True)
+                            new_img_bytes = buf.getvalue()
+                            if 0 < len(new_img_bytes) < len(img_data):
+                                img_obj.replace(im, quality=76)
+                except Exception:
+                    pass
+
+        try:
+            writer.compress_identical_objects(remove_identicals=True, remove_orphans=True)
+        except Exception:
+            pass
+
+        out_buf = io.BytesIO()
+        writer.write(out_buf)
+        compressed = out_buf.getvalue()
+        if 0 < len(compressed) < len(raw_bytes):
+            return compressed
+    except Exception:
+        pass
+    return raw_bytes
+
+
+def _compress_image_bytes_for_telegram(
+    raw_bytes: bytes,
+    filename: str,
+    mime: str,
+) -> tuple[bytes, str, str]:
+    """Optimasi dimensi & kompresi gambar PNG/JPEG sebelum dikirim ke Telegram."""
+    if not raw_bytes or len(raw_bytes) < 120_000:
+        return raw_bytes, filename, mime
+    try:
+        import io
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw_bytes)) as im_raw:
+            im = ImageOps.exif_transpose(im_raw)
+            w, h = im.size
+            max_side = max(w, h)
+            if max_side > 1800:
+                scale = 1800.0 / float(max_side)
+                im = im.resize(
+                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+
+            has_alpha = im.mode in ("RGBA", "LA") or (
+                im.mode == "P" and "transparency" in im.info
+            )
+            buf = io.BytesIO()
+            if has_alpha:
+                im.save(buf, format="PNG", optimize=True, compress_level=9)
+                out_bytes = buf.getvalue()
+                if 0 < len(out_bytes) < len(raw_bytes):
+                    return out_bytes, filename, "image/png"
+            else:
+                rgb_im = im.convert("RGB") if im.mode != "RGB" else im
+                rgb_im.save(buf, format="JPEG", quality=82, optimize=True, progressive=True)
+                out_bytes = buf.getvalue()
+                if 0 < len(out_bytes) < len(raw_bytes):
+                    stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+                    return out_bytes, f"{stem}.jpg", "image/jpeg"
+    except Exception:
+        pass
+    return raw_bytes, filename, mime
+
+
+def _optimize_media_for_telegram(
+    raw_bytes: bytes,
+    filename: str,
+    mime: str,
+) -> tuple[bytes, str, str]:
+    """Kompresi otomatis lampiran PDF dan gambar sebelum dikirim ke bot Telegram."""
+    orig_size = len(raw_bytes)
+    opt_bytes, opt_name, opt_mime = raw_bytes, filename, mime
+    low_name = filename.lower()
+    if mime == "application/pdf" or low_name.endswith(".pdf"):
+        opt_bytes = _compress_pdf_bytes_for_telegram(raw_bytes)
+    elif mime in ("image/jpeg", "image/png") or low_name.endswith((".jpg", ".jpeg", ".png")):
+        opt_bytes, opt_name, opt_mime = _compress_image_bytes_for_telegram(raw_bytes, filename, mime)
+
+    new_size = len(opt_bytes)
+    if 0 < new_size < orig_size:
+        saved_pct = round((1.0 - (new_size / orig_size)) * 100, 1)
+        print(
+            f"[telegram_media_opt] {filename} -> {opt_name}: "
+            f"{orig_size // 1024}KB -> {new_size // 1024}KB (-{saved_pct}%)",
+            flush=True,
+        )
+    return opt_bytes, opt_name, opt_mime
+
+
 async def send_generated_document(
     chat_id: int,
     user_id: str,
@@ -555,12 +716,17 @@ async def send_generated_document(
 
         with os.fdopen(file_fd, "rb") as handle:
             file_fd = None
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    api_url,
-                    data={"chat_id": str(chat_id)},
-                    files={"document": (display_filename, handle, mime)},
-                )
+            raw_payload = handle.read()
+
+        opt_payload, opt_display_name, opt_mime = _optimize_media_for_telegram(
+            raw_payload, display_filename, mime
+        )
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(
+                api_url,
+                data={"chat_id": str(chat_id)},
+                files={"document": (opt_display_name, opt_payload, opt_mime)},
+            )
 
         if 400 <= response.status_code < 500:
             return False
@@ -619,12 +785,17 @@ async def send_user_file(
 
     try:
         with os.fdopen(fd, "rb") as handle:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    api_url,
-                    data={"chat_id": str(chat_id)},
-                    files={"document": (filename, handle, mime)},
-                )
+            raw_payload = handle.read()
+
+        opt_payload, opt_filename, opt_mime = _optimize_media_for_telegram(
+            raw_payload, filename, mime
+        )
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(
+                api_url,
+                data={"chat_id": str(chat_id)},
+                files={"document": (opt_filename, opt_payload, opt_mime)},
+            )
 
         if 400 <= response.status_code < 500:
             return False
@@ -669,12 +840,17 @@ async def send_user_image_preview(
 
     try:
         with os.fdopen(fd, "rb") as handle:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    api_url,
-                    data={"chat_id": str(chat_id)},
-                    files={"photo": (filename, handle, mime)},
-                )
+            raw_payload = handle.read()
+
+        opt_payload, opt_filename, opt_mime = _optimize_media_for_telegram(
+            raw_payload, filename, mime
+        )
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(
+                api_url,
+                data={"chat_id": str(chat_id)},
+                files={"photo": (opt_filename, opt_payload, opt_mime)},
+            )
 
         if 400 <= response.status_code < 500:
             return False

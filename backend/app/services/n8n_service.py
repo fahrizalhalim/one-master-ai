@@ -1,6 +1,7 @@
 """Komunikasi internal ONE MASTER AI dengan n8n."""
 
 from typing import Any
+import asyncio
 import re
 
 import httpx
@@ -97,13 +98,19 @@ async def execute_webhook(
             timeout=float(timeout),
             follow_redirects=False,
         ) as client:
-            response = await client.post(
-                f"{base_url}/webhook/{path}",
-                json=payload,
-                headers={
-                    "X-OMAI-Automation-Key": webhook_secret,
-                },
-            )
+            response = None
+            for _ in range(6):
+                response = await client.post(
+                    f"{base_url}/webhook/{path}",
+                    json=payload,
+                    headers={
+                        "X-OMAI-Automation-Key": webhook_secret,
+                    },
+                )
+                if response.status_code != 404:
+                    break
+                await asyncio.sleep(0.6)
+            assert response is not None
             response.raise_for_status()
 
             if not response.content:

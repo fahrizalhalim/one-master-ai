@@ -8,6 +8,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException
 from app.core.config import (
+    OPENAI_MODEL,
     TELEGRAM_WEBHOOK_BASE_URL,
     OMAI_TELEGRAM_BOT_TOKEN,
     OMAI_TELEGRAM_BOT_USERNAME,
@@ -22,9 +23,13 @@ from app.api.dependencies import get_current_user
 from app.models.conversation import Conversation, Message
 from app.models.database import get_db
 from app.models.token_usage import TokenUsage
+from app.models.sumopod_model_quota import SumopodModelQuota
+from app.services.token_service import utc_now
+from app.services.sumopod_meter import sync_sumopod_meter_now
+from app.services.llm_router import get_llm_router_status
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
-from app.models.subscription import TokenWallet, TokenTransaction
+from app.models.subscription import SubscriptionPlan, TokenWallet, TokenTransaction, UserSubscription
 from app.models.user import User
 from app.models.telegram_central_update import TelegramCentralUpdate
 from app.models.telegram_central_link import TelegramCentralLink
@@ -33,7 +38,7 @@ from app.services.master_agent import SKILLS_DIR
 from app.api.routes_telegram import activate_telegram_account
 from app.services.auth_service import hash_password, verify_password
 from app.services.quota_service import WIT, daily_token_usage, effective_daily_token_limit
-from app.services.token_service import _lock_user, cancel_reservation, complete_reservation
+from app.services.token_service import _lock_user, cancel_reservation, complete_reservation, wit_now
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -67,6 +72,9 @@ class AdminUserItem(BaseModel):
     status: str
     is_active: bool
     created_at: str
+    package_name: str = "Starter"
+    topup_balance: int = 0
+    last_login_at: str | None = None
 
     class Config:
         from_attributes = True
@@ -86,6 +94,9 @@ class AdminPasswordRequest(BaseModel):
 
 class ReservationSettlementRequest(BaseModel):
     admin_password: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    skill: str | None = None
 
 
 class SetRoleRequest(BaseModel):
@@ -145,10 +156,17 @@ def reservation_review(
         .all()
     )
 
+    now_utc = datetime.utcnow()
     items = []
 
     for reservation, email, full_name, result in rows:
+        is_expired = bool(
+            reservation.status == "pending"
+            and reservation.expires_at is not None
+            and reservation.expires_at < now_utc
+        )
         items.append({
+            "is_expired": is_expired,
             "reservation_id": reservation.id,
             "user_id": reservation.user_id,
             "email": email,
@@ -243,6 +261,17 @@ def settle_reservation_as_admin(
             detail="Status bukti hasil AI tidak dapat diselesaikan.",
         )
 
+    if payload.prompt_tokens is not None and payload.completion_tokens is not None:
+        p_in = int(payload.prompt_tokens)
+        c_out = int(payload.completion_tokens)
+        result.prompt_tokens = p_in
+        result.completion_tokens = c_out
+        result.total_tokens = p_in + c_out
+        if payload.skill and payload.skill.strip():
+            result.skill = payload.skill.strip()[:50]
+        elif not result.skill:
+            result.skill = "general"
+
     values = (
         result.prompt_tokens,
         result.completion_tokens,
@@ -307,6 +336,44 @@ def settle_reservation_as_admin(
     }
 
 
+@router.post("/reservations/release-expired")
+def release_expired_reservations_as_admin(
+    payload: AdminPasswordRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Lepas seluruh reservasi pending kedaluwarsa yang belum memiliki hasil AI."""
+    verify_admin_password(admin, payload.admin_password)
+    now_utc = datetime.utcnow()
+    expired_rows = (
+        db.query(TokenReservation)
+        .outerjoin(
+            TokenReservationResult,
+            TokenReservationResult.reservation_id == TokenReservation.id,
+        )
+        .filter(
+            TokenReservation.status == "pending",
+            TokenReservation.expires_at.isnot(None),
+            TokenReservation.expires_at < now_utc,
+            TokenReservationResult.reservation_id.is_(None),
+        )
+        .all()
+    )
+    released_count = 0
+    released_tokens = 0
+    for item in expired_rows:
+        amt = int(item.reserved_topup or 0)
+        cancel_reservation(db=db, reservation_id=item.id, allow_needs_review=False)
+        released_count += 1
+        released_tokens += amt
+    return {
+        "ok": True,
+        "released_count": released_count,
+        "released_tokens": released_tokens,
+        "detail": f"{released_count} reservasi kedaluwarsa dilepas ({released_tokens:,} token dikembalikan).".replace(",", "."),
+    }
+
+
 @router.post("/reservations/{reservation_id}/cancel")
 def cancel_reservation_as_admin(
     reservation_id: str,
@@ -349,6 +416,108 @@ def stats(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
 
 
 # ---------- Token usage per user ----------
+
+
+class SumopodCalibrationRequest(BaseModel):
+    model_name: str
+    display_name: str = ""
+    current_tokens: int | None = None
+    current_credit_usd: float | None = None
+    admin_password: str
+
+
+@router.get("/free-models")
+def get_free_models_status(admin: User = Depends(require_admin)):
+    return get_llm_router_status()
+
+
+@router.get("/sumopod-models")
+def list_sumopod_models(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    default_model = (OPENAI_MODEL or "deepseek-v4-pro").strip()
+    now = utc_now()
+    if default_model and not db.get(SumopodModelQuota, default_model):
+        db.add(SumopodModelQuota(model_name=default_model, display_name="Model Utama Sumopod", calibrated_at=now, updated_at=now))
+        db.commit()
+    items = []
+    for q in db.query(SumopodModelQuota).order_by(SumopodModelQuota.model_name.asc()).all():
+        used_tok = db.query(func.coalesce(func.sum(TokenUsage.total_tokens), 0)).filter(
+            TokenUsage.model == q.model_name, TokenUsage.created_at >= q.calibrated_at
+        ).scalar() or 0
+        total_tok = db.query(func.coalesce(func.sum(TokenUsage.total_tokens), 0)).filter(
+            TokenUsage.model == q.model_name
+        ).scalar() or 0
+        init_tok = int(q.initial_balance or 0)
+        cal_usd = float(q.calibrated_credit_usd or 0.0)
+        base_usd = float(q.spend_at_calibration_usd or 0.0)
+        latest_usd = float(q.latest_key_spend_usd or 0.0)
+        spent_usd = max(0.0, latest_usd - base_usd)
+        items.append({
+            "model_name": q.model_name,
+            "display_name": q.display_name or q.model_name,
+            "is_default": q.model_name == default_model,
+            "initial_tokens": init_tok,
+            "used_tokens_since_calibration": int(used_tok),
+            "remaining_tokens": init_tok - int(used_tok),
+            "total_used_tokens": int(total_tok),
+            "calibrated_credit_usd": round(cal_usd, 6),
+            "latest_key_spend_usd": round(latest_usd, 6),
+            "spent_since_calibration_usd": round(spent_usd, 6),
+            "remaining_credit_usd": round(cal_usd - spent_usd, 6) if (cal_usd > 0 or base_usd > 0) else 0.0,
+            "last_response_cost_usd": round(float(q.last_response_cost_usd or 0.0), 6),
+            "calibrated_at": q.calibrated_at.isoformat() + "Z",
+            "updated_at": q.updated_at.isoformat() + "Z",
+        })
+    return {"default_model": default_model, "models": items}
+
+
+@router.post("/sumopod-models/sync")
+def sync_sumopod_models(admin: User = Depends(require_admin)):
+    res = sync_sumopod_meter_now()
+    return {"detail": "Meteran kredit Sumopod berhasil disinkronkan.", **res}
+
+
+@router.post("/sumopod-models")
+def calibrate_sumopod_model(data: SumopodCalibrationRequest, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    verify_admin_password(admin, data.admin_password)
+    mname = (data.model_name or "").strip()
+    if not mname or len(mname) > 100:
+        raise HTTPException(status_code=422, detail="Nama model tidak valid.")
+    if data.current_tokens is not None and data.current_tokens < 0:
+        raise HTTPException(status_code=422, detail="Saldo token tidak boleh negatif.")
+    if data.current_credit_usd is not None and data.current_credit_usd < 0:
+        raise HTTPException(status_code=422, detail="Saldo kredit tidak boleh negatif.")
+    try:
+        sync_sumopod_meter_now()
+    except Exception:
+        pass
+    db.expire_all()
+    now = utc_now()
+    row = db.get(SumopodModelQuota, mname)
+    latest = float(row.latest_key_spend_usd or 0.0) if row else 0.0
+    if row is None:
+        row = SumopodModelQuota(
+            model_name=mname,
+            display_name=data.display_name.strip() or mname,
+            initial_balance=int(data.current_tokens or 0),
+            calibrated_credit_usd=float(data.current_credit_usd or 0.0),
+            spend_at_calibration_usd=latest,
+            latest_key_spend_usd=latest,
+            calibrated_at=now,
+            updated_at=now,
+        )
+        db.add(row)
+    else:
+        if data.display_name.strip():
+            row.display_name = data.display_name.strip()
+        if data.current_tokens is not None:
+            row.initial_balance = int(data.current_tokens)
+        if data.current_credit_usd is not None:
+            row.calibrated_credit_usd = float(data.current_credit_usd)
+            row.spend_at_calibration_usd = latest
+        row.calibrated_at = now
+        row.updated_at = now
+    db.commit()
+    return {"detail": f"Saldo model {mname} berhasil dikalibrasi."}
 
 
 @router.get("/tokens")
@@ -449,15 +618,46 @@ def reset_token_balance(
                 ),
             )
 
-        if old_balance == 0:
-            return {
-                "detail": "Saldo pengguna sudah 0.",
-                "user_id": user_id,
-                "previous_balance": 0,
-                "topup_balance": 0,
-            }
-
+        now_wit = datetime.now(WIT).replace(tzinfo=None)
         wallet.topup_balance = 0
+
+        # Hapus hanya riwayat pemakaian (TokenUsage) milik user_id yang dipilih
+        deleted_usage = (
+            db.query(TokenUsage)
+            .filter(TokenUsage.user_id == user_id)
+            .delete(synchronize_session=False)
+        )
+
+        # Nonaktifkan langganan aktif milik user_id tersebut & set batas harian ke 0
+        active_subs = (
+            db.query(UserSubscription)
+            .filter(
+                UserSubscription.user_id == user_id,
+                UserSubscription.status == "active",
+            )
+            .all()
+        )
+        ref_plan_id = active_subs[0].plan_id if active_subs else None
+        for sub_item in active_subs:
+            sub_item.status = "cancelled"
+            sub_item.current_period_end = now_wit
+
+        if ref_plan_id is None:
+            fallback_plan = db.query(SubscriptionPlan).first()
+            ref_plan_id = fallback_plan.id if fallback_plan else None
+
+        if ref_plan_id is not None:
+            db.add(
+                UserSubscription(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    plan_id=ref_plan_id,
+                    status="reset_zero",
+                    daily_token_limit=0,
+                    current_period_start=now_wit,
+                    current_period_end=now_wit,
+                )
+            )
 
         db.add(
             TokenTransaction(
@@ -468,15 +668,15 @@ def reset_token_balance(
                 balance_after=0,
                 reference=f"admin-reset:{uuid.uuid4()}",
                 description=(
-                    f"Saldo token direset oleh admin {admin.email}. "
-                    f"Saldo sebelumnya: {old_balance} token."
+                    f"Reset penuh token {target.email} oleh admin {admin.email} "
+                    f"(saldo sebelumnya: {old_balance} token, {deleted_usage} pemakaian dihapus, batas harian 0)."
                 ),
             )
         )
 
         db.commit()
         return {
-            "detail": f"Saldo token {target.email} berhasil direset.",
+            "detail": f"Seluruh token, pemakaian, dan batas harian {target.email} berhasil direset ke 0.",
             "user_id": user_id,
             "previous_balance": old_balance,
             "topup_balance": 0,
@@ -729,6 +929,35 @@ def delete_token_transaction_history(
         raise
 
 
+@router.post("/tokens/history/delete-all")
+def delete_all_token_transaction_history(
+    data: AdminPasswordRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Hapus seluruh riwayat transaksi token dengan persetujuan password admin."""
+    verify_admin_password(admin, data.admin_password)
+
+    try:
+        deleted_count = db.query(TokenTransaction).delete(synchronize_session=False)
+        if deleted_count == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=404,
+                detail="Tidak ada riwayat transaksi token untuk dihapus.",
+            )
+        db.commit()
+        return {
+            "detail": f"Seluruh riwayat transaksi token ({deleted_count:,} catatan) berhasil dihapus.",
+            "deleted_count": deleted_count,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
 @router.get("/tokens/history")
 def token_transaction_history(
     user_id: str | None = None,
@@ -841,24 +1070,16 @@ def token_summary(
 
 
 @router.get("/users", response_model=list[AdminUserItem])
-def list_users(
-    admin: User = Depends(require_admin), db: Session = Depends(get_db)
-):
+def list_users(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     users = db.query(User).order_by(User.created_at.desc()).limit(500).all()
-    return [
-        AdminUserItem(
-            id=u.id,
-            email=u.email,
-            full_name=u.full_name,
-            profession=u.profession,
-            organization=u.organization,
-            role=u.role,
-            status=u.status,
-            is_active=u.is_active,
-            created_at=u.created_at.isoformat(),
-        )
-        for u in users
-    ]
+    uids = [u.id for u in users]
+    wallets = {w.user_id: w.topup_balance for w in db.query(TokenWallet).filter(TokenWallet.user_id.in_(uids)).all()} if uids else {}
+    now = wit_now()
+    plans = {}
+    if uids:
+        for uid, pname in db.query(UserSubscription.user_id, SubscriptionPlan.name).join(SubscriptionPlan, SubscriptionPlan.id == UserSubscription.plan_id).filter(UserSubscription.user_id.in_(uids), UserSubscription.status == "active", UserSubscription.current_period_start <= now, UserSubscription.current_period_end > now, SubscriptionPlan.is_active.is_(True)).order_by(UserSubscription.current_period_start.desc()).all():
+            plans.setdefault(uid, pname)
+    return [AdminUserItem(id=u.id, email=u.email, full_name=u.full_name, profession=u.profession, organization=u.organization, role=u.role, status=u.status, is_active=u.is_active, created_at=u.created_at.isoformat(), package_name=plans.get(u.id, "Starter"), topup_balance=wallets.get(u.id, 0), last_login_at=(u.last_login_at.isoformat() + "Z") if u.last_login_at else None) for u in users]
 
 
 # ---------- Persetujuan pendaftaran (approval) ----------
@@ -1662,6 +1883,100 @@ async def recover_telegram_central_saved_reply(
         _release_delivery_lock(connection)
 
 
+@router.post("/telegram-central/{update_id}/close-case")
+def close_telegram_central_case(
+    update_id: int,
+    data: AdminPasswordRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Tutup kasus anomali Telegram Pusat secara manual oleh Administrator."""
+    verify_admin_password(admin, data.admin_password)
+
+    from app.api.routes_telegram_central import (
+        _acquire_delivery_lock,
+        _delivery_lock_key,
+        _release_delivery_lock,
+    )
+
+    connection = _acquire_delivery_lock(update_id)
+    if connection is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Kasus sedang diproses oleh pekerja lain. Coba beberapa saat lagi.",
+        )
+
+    connection.info["telegram_central_delivery_lock_key"] = _delivery_lock_key(update_id)
+
+    try:
+        update = (
+            db.query(TelegramCentralUpdate)
+            .filter(TelegramCentralUpdate.update_id == update_id)
+            .with_for_update()
+            .first()
+        )
+        if update is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Update Telegram Central tidak ditemukan.",
+            )
+
+        if update.status in ("completed", "failed"):
+            return {
+                "ok": True,
+                "update_id": update.update_id,
+                "status": update.status,
+                "error_code": update.error_code,
+                "detail": "Kasus ini sudah berstatus selesai/ditutup.",
+            }
+
+        # Lepaskan reservasi pending/needs_review jika belum ada bukti hasil AI tersimpan
+        reference = f"telegram-central:{update_id}"
+        open_reservations = (
+            db.query(TokenReservation)
+            .filter(
+                TokenReservation.reference == reference,
+                TokenReservation.status.in_(["pending", "needs_review"]),
+            )
+            .all()
+        )
+        refunded_count = 0
+        for resv in open_reservations:
+            has_result = (
+                db.query(TokenReservationResult.reservation_id)
+                .filter(TokenReservationResult.reservation_id == resv.id)
+                .first()
+            )
+            if has_result is None:
+                cancel_reservation(db=db, reservation_id=resv.id, allow_needs_review=True)
+                refunded_count += 1
+
+        update.status = "failed"
+        update.error_code = "closed_by_admin"
+        update.completed_at = datetime.utcnow()
+        db.commit()
+
+        detail_msg = f"Kasus Update ID {update_id} berhasil ditutup oleh Admin."
+        if refunded_count > 0:
+            detail_msg += f" ({refunded_count} reservasi tertunda otomatis di-refund)."
+
+        return {
+            "ok": True,
+            "update_id": update.update_id,
+            "status": update.status,
+            "error_code": update.error_code,
+            "detail": detail_msg,
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        _release_delivery_lock(connection)
+
+
 @router.get("/telegram-central/webhook-info")
 def get_telegram_central_webhook_info(
     admin: User = Depends(require_admin),
@@ -1818,3 +2133,15 @@ def set_telegram_central_webhook(
         "allowed_updates": verified.get("allowed_updates", []),
         "message": "Webhook Telegram Pusat berhasil dipasang dan diverifikasi.",
     }
+
+
+@router.get("/monitoring/overview")
+def get_admin_monitoring_overview(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Dashboard Monitoring terpadu: Provider LLM, kesehatan n8n, dan metrik billing."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Akses khusus administrator.")
+    from app.services.billing_automation_service import build_admin_monitoring_overview
+    return build_admin_monitoring_overview(db)

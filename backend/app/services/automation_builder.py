@@ -29,7 +29,7 @@ class AutomationBuildRequest(BaseModel):
     ack_message: str = Field(default="Permintaan diterima. Hasil dikirim ke Telegram.", max_length=1000)
     input_fields: list[BuilderInputField] = Field(default_factory=list)
     steps: list[BuilderStep] = Field(default_factory=list)
-    access_mode: Literal["all", "selected"] = "all"
+    access_mode: Literal["all", "selected"] = "selected"
     allowed_user_ids: list[str] = Field(default_factory=list)
     timeout_seconds: int = Field(default=120, ge=5, le=300)
     auto_publish: bool = True
@@ -64,7 +64,9 @@ async def generate_plan_with_ai(prompt_text: str, pref: str) -> dict[str, Any]:
         '"steps":[{"type":"wait|rss|http|ai|code|telegram","name":"...","config":{}}]}. '
         'Config: wait={amount:5,unit:"minutes"}, rss={url:"https://news.google.com/rss?hl=id&gl=ID&ceid=ID:id",max_items:10}, '
         'http={method:"GET|POST",url:"https://...",body_json:""}, ai={system_prompt:"...",user_prompt:"{{prev_data}} {{topik}}"}, '
-        'code={js_code:"return [{json:{message:...}}];"}, telegram={template:"{{message}}"}. '
+        'code={js_code:"return [{json:{message: String($json.message || \'\')}}];"}, telegram={template:"{{message}}"}. '
+        'Output step ai SELALU berada di $json.message (jangan gunakan nama field lain seperti $json.rangkuman). '
+        'Jangan gunakan heading # atau garis pemisah --- pada output teks; gunakan penomoran rapi (1. Judul) dengan poin menjorok. '
         'Gunakan delivery_mode="async_telegram" jika ada jeda wait atau kirim Telegram.'
     )
     try:
@@ -107,7 +109,7 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
     def link(src: str, dst: str) -> None:
         conns.setdefault(src, {"main": [[]]})["main"][0].append({"node": dst, "type": "main", "index": 0})
 
-    prev = add_node("Webhook", "n8n-nodes-base.webhook", 2, {"httpMethod": "POST", "path": webhook_path, "responseMode": "responseNode", "options": {}}, {"webhookId": str(uuid.uuid4())})
+    prev = add_node("Webhook", "n8n-nodes-base.webhook", 2, {"httpMethod": "POST", "path": webhook_path, "responseMode": "responseNode", "options": {}}, {"webhookId": webhook_path})
     if delivery_mode == "async_telegram":
         ack_json = json.dumps({"success": True, "message": ack_message or "Permintaan diterima."}, ensure_ascii=False)
         ack = add_node("Respond Konfirmasi", "n8n-nodes-base.respondToWebhook", 1.1, {"respondWith": "json", "responseBody": ack_json, "options": {}})
@@ -139,6 +141,8 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
             m = str(cfg.get("method") or "GET").upper()
             m = m if m in ("GET", "POST", "PUT", "PATCH", "DELETE") else "GET"
             url = str(cfg.get("url") or "").strip()
+            if "api.openalex.org" in url and "mailto=" not in url:
+                url += ("&" if "?" in url else "?") + "mailto=admin@gamalama-mht.my.id"
             if not url:
                 raise HTTPException(status_code=422, detail=f"URL pada '{label}' wajib diisi.")
             p: dict[str, Any] = {"method": m, "url": url, "options": {}}
@@ -149,7 +153,17 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
             link(prev, n); prev = n
         elif step.type == "ai":
             ai_base, ai_key, ai_model = get_llm_credentials()
-            sys_p = str(cfg.get("system_prompt") or "Anda asisten AI. Jawab ringkas dan rapi dalam bahasa Indonesia.")
+            base_sys_p = str(cfg.get("system_prompt") or "Anda asisten AI. Jawab ringkas dan rapi dalam bahasa Indonesia.").strip()
+            format_guard = (
+                "\n\nAturan format wajib: jangan gunakan heading Markdown (#, ##, ###), "
+                "jangan gunakan garis pemisah (--- atau ===), jangan mengulang judul utama. "
+                "Jika berupa daftar poin/berita, pisahkan tiap poin dengan baris kosong: "
+                "1. Judul Singkat, baris kedua metadata ringkas (contoh: 📅 Tanggal • Sumber), "
+                "baris ketiga isi ringkasan satu paragraf mengalir tanpa tanda strip (-) "
+                "atau pemotongan baris manual di tengah kalimat. "
+                "Jika ada penutup, pisahkan dengan baris kosong dan awali dengan Kesimpulan Umum:"
+            )
+            sys_p = base_sys_p if "Aturan format wajib:" in base_sys_p else (base_sys_p + format_guard)
             usr_p = str(cfg.get("user_prompt") or "Rangkum data berikut:\n{{prev_data}}")
             prep_js = "\n".join([
                 "const wb = $('Webhook').item.json.body || {};",
@@ -170,7 +184,7 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
                 "headerParameters": {"parameters": [{"name": "Authorization", "value": f"Bearer {ai_key}"}]},
                 "sendBody": True, "specifyBody": "json", "jsonBody": "={{ JSON.stringify($json.ai_body) }}", "options": {},
             })
-            n3 = add_node("Hasil AI", "n8n-nodes-base.code", 2, {"jsCode": "const r = $input.first().json || {}; return [{ json: { message: r?.choices?.[0]?.message?.content || 'AI tidak membalas.' } }];"})
+            n3 = add_node("Hasil AI", "n8n-nodes-base.code", 2, {"jsCode": "const r = $input.first().json || {}; const out = String(r?.choices?.[0]?.message?.content || r?.message || r?.text || 'AI tidak membalas.').trim(); const u = r?.usage || {}; return [{ json: { message: out, text: out, rangkuman: out, summary: out, result: out, output: out, _omai_usage: { prompt_tokens: Number(u.prompt_tokens || 0), completion_tokens: Number(u.completion_tokens || 0), total_tokens: Number(u.total_tokens || 0), model: String(r?.model || '') } } }];"})
             link(prev, n1); link(n1, n2); link(n2, n3); prev = n3
         elif step.type == "code":
             js = str(cfg.get("js_code") or "return [{ json: { message: 'Selesai', data: $input.first().json } }];")
@@ -181,32 +195,133 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
                 raise HTTPException(status_code=500, detail="OMAI_TELEGRAM_BOT_TOKEN belum dikonfigurasi.")
             tpl = str(cfg.get("template") or cfg.get("text_expr") or "{{message}}").strip()
             tg_js = "\n".join([
+                'function formatTelegramHtml(raw) {',
+                "  let s = String(raw || '').replace(/\\r\\n/g, '\\n').trim();",
+                "  s = s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');",
+                "  s = s.replace(/^[ \\t]*([-*_=─━]){3,}[ \\t]*$/gm, '');",
+                "  s = s.replace(/^[ \\t]*#{1,6}[ \\t]+(.+)$/gm, (_, t) => t.replace(/\\*\\*/g, '').trim());",
+                "  s = s.replace(/\\*\\*(.+?)\\*\\*/g, '$1');",
+                "  s = s.replace(/(^|[^*\\w])\\*([^*\\n]+?)\\*(?!\\*)/g, '$1$2');",
+                "  const rawLines = s.split('\\n').map(l => l.replace(/^[ \\t]+/, '').replace(/^[-•*][ \\t]+/, '').trim());",
+                '  const cleanLines = [];',
+                '  const seenHead = new Set();',
+                '  for (let i = 0; i < rawLines.length; i++) {',
+                '    const ln = rawLines[i];',
+                "    if (!ln) { cleanLines.push(''); continue; }",
+                '    if (i < 4 && !/^\\d+\\./.test(ln)) {',
+                "      const plain = ln.replace(/^[^\\w\\d]+/, '').toLowerCase();",
+                "      const norm = plain.replace(/[^a-z0-9]+/g, '');",
+                "      const topic = plain.includes(':') ? plain.split(':').slice(1).join(':').replace(/[^a-z0-9]+/g, '') : '';",
+                '      if ((norm && seenHead.has(norm)) || (topic && seenHead.has(topic))) continue;',
+                '      if (norm) seenHead.add(norm);',
+                '      if (topic) seenHead.add(topic);',
+                '    }',
+                '    cleanLines.push(ln);',
+                '  }',
+                '  const text = cleanLines',
+                "    .join('\\n')",
+                "    .replace(/([^\\n])\\n(?=\\d+\\.\\s+)/g, '$1\\n\\n')",
+                "    .replace(/([^\\n])\\n(?=(?:Kesimpulan(?:\\s+Umum)?|Ringkasan|Catatan|Rekomendasi)\\s*:)/gi, '$1\\n\\n')",
+                "    .replace(/\\n{3,}/g, '\\n\\n')",
+                '    .trim();',
+                '  const blocks = text.split(/\\n{2,}/).map(b => b.trim()).filter(Boolean);',
+                '  const out = [];',
+                '  let prevWasItem = false;',
+                '  for (let i = 0; i < blocks.length; i++) {',
+                "    const bLines = blocks[i].split('\\n').map(x => x.trim()).filter(Boolean);",
+                '    if (!bLines.length) continue;',
+                '    const first = bLines[0];',
+                '    if (/^\\d+\\.\\s+/.test(first)) {',
+                '      const titleHtml = `<b>${first}</b>`;',
+                '      const meta = [];',
+                '      const body = [];',
+                '      for (const dl of bLines.slice(1)) {',
+                '        if (/^(?:📅|🕒|📍|💰|🔗|Sumber:|Tanggal:|Waktu:|Lokasi:|Harga:)/i.test(dl)) {',
+                "          meta.push(dl.replace(/\\s*\\|\\s*Sumber:\\s*/i, ' • ').replace(/^Sumber:\\s*/i, '📰 '));",
+                '        } else {',
+                '          body.push(dl);',
+                '        }',
+                '      }',
+                "      const flowedBody = body.join(' ').replace(/\\s{2,}/g, ' ').trim();",
+                "      const inner = [...meta, ...(flowedBody ? [flowedBody] : [])].join('\\n');",
+                '      const itemBlock = inner ? `${titleHtml}\\n<blockquote>${inner}</blockquote>` : titleHtml;',
+                '      out.push(prevWasItem ? `──────────────\\n\\n${itemBlock}` : itemBlock);',
+                '      prevWasItem = true;',
+                '    } else if (prevWasItem && /^(?:Kesimpulan(?:\\s+Umum)?|Ringkasan|Catatan|Rekomendasi)\\s*:/i.test(first)) {',
+                '      const m = first.match(/^([^:]+):\\s*(.*)$/i);',
+                "      const label = m ? m[1].trim() : 'Kesimpulan';",
+                "      const restFirst = m && m[2] ? m[2].trim() : '';",
+                "      const bodyAll = [restFirst, ...bLines.slice(1)].filter(Boolean).join(' ').replace(/\\s{2,}/g, ' ').trim();",
+                "      out.push(`──────────────\\n\\n📌 <b>${label}</b>${bodyAll ? '\\n' + bodyAll : ''}`);",
+                '      prevWasItem = false;',
+                '    } else if (i === 0) {',
+                '      const head = `<b>${first}</b>`;',
+                "      const sub = bLines.slice(1).join(' ').replace(/\\s{2,}/g, ' ').trim();",
+                '      out.push(sub ? `${head}\\n\\n${sub}` : head);',
+                '      prevWasItem = false;',
+                '    } else {',
+                "      const para = bLines.join(' ').replace(/\\s{2,}/g, ' ').trim();",
+                '      out.push(prevWasItem ? `──────────────\\n\\n${para}` : para);',
+                '      prevWasItem = false;',
+                '    }',
+                '  }',
+                "  return out.join('\\n\\n').replace(/\\n{3,}/g, '\\n\\n').trim();",
+                '}',
                 "const wb = $('Webhook').item.json.body || {};",
-                "const cur = $input.first().json || {};",
-                f"let t = {json.dumps(tpl)};",
-                r"t = t.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k) => {",
+                'const cur = $input.first().json || {};',
+                'let t = __TPL__;',
+                't = t.replace(/\\{\\{\\s*([a-zA-Z0-9_]+)\\s*\\}\\}/g, (_, k) => {',
                 "  if (k === 'message') return String(cur.message ?? cur.text ?? '');",
                 "  if (k === 'prev_data') return JSON.stringify(cur);",
-                "  const v = wb[k] !== undefined ? wb[k] : cur[k];",
+                '  const v = wb[k] !== undefined ? wb[k] : cur[k];',
                 "  return v == null ? '' : String(v);",
-                "});",
+                '});',
                 "if (!t.trim()) t = String(cur.message || cur.text || 'Otomatisasi selesai.');",
-                "return [{ json: { chat_id: wb.telegram_chat_id, text: t.slice(0, 4000), message: t } }];",
-            ])
+                'function safeCutTelegramHtml(h, maxLen) {',
+'  if (h.length <= maxLen) return h;',
+'  const sep = \"\n\n──────────────\n\n\";',
+'  const parts = h.split(sep);',
+'  let acc = \"\";',
+'  for (const part of parts) {',
+'    const cand = acc ? (acc + sep + part) : part;',
+'    if (cand.length > maxLen) break;',
+'    acc = cand;',
+'  }',
+'  let out = acc || h.slice(0, maxLen).replace(/<[^>]*$/, \"\");',
+'  const openBq = (out.match(/<blockquote>/g) || []).length;',
+'  const closeBq = (out.match(/<\/blockquote>/g) || []).length;',
+'  if (openBq > closeBq) out += \"</blockquote>\";',
+'  const openB = (out.match(/<b>/g) || []).length;',
+'  const closeB = (out.match(/<\/b>/g) || []).length;',
+'  if (openB > closeB) out += \"</b>\";',
+'  return out;',
+'}',
+'const formatted = formatTelegramHtml(t);',
+'const safeText = safeCutTelegramHtml(formatted, 3900);',
+'const targetChat = wb.telegram_chat_id || wb.chat_id;',
+'return [{ json: { chat_id: targetChat, text: safeText, message: formatted } }];',
+            ]).replace("__TPL__", json.dumps(tpl))
             n1 = add_node("Format Telegram", "n8n-nodes-base.code", 2, {"jsCode": tg_js})
             n2 = add_node(label, "n8n-nodes-base.httpRequest", 4.2, {
-                "method": "POST", "url": f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}/sendMessage",
-                "sendBody": True, "specifyBody": "json", "jsonBody": "={{ JSON.stringify({ chat_id: $json.chat_id, text:$json.text }) }}", "options": {},
+                "method": "POST",
+                "url": f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}/sendMessage",
+                "sendBody": True,
+                "specifyBody": "json",
+                "jsonBody": "={{ JSON.stringify({ chat_id: $json.chat_id, text: $json.text, parse_mode: 'HTML', disable_web_page_preview: true }) }}",
+                "options": {},
             })
             link(prev, n1); link(n1, n2); prev = n2
 
     if delivery_mode == "sync":
+        clean_sync_js = "const cur = $input.first().json || {};\nlet m = String(cur.message || cur.text || cur.summary || cur.result || 'Workflow selesai.');\nm = m.replace(/\\r\\n/g, '\\n').trim();\nm = m.replace(/^[ \\t]*([-*_=]){3,}[ \\t]*$/gm, '');\nm = m.replace(/^[ \\t]*#{1,6}[ \\t]+/gm, '');\nm = m.replace(/\\n{3,}/g, '\\n\\n').trim();\nreturn [{ json: { ...cur, message: m, text: m } }];"
+        clean_node = add_node("Rapikan Hasil", "n8n-nodes-base.code", 2, {"jsCode": clean_sync_js})
         resp = add_node("Respond Hasil", "n8n-nodes-base.respondToWebhook", 1.1, {
             "respondWith": "json",
-            "responseBody": "={{ JSON.stringify({ success: true, message: $json.message || $json.text || 'Workflow selesai.', data:$json }) }}",
+            "responseBody": "={{ JSON.stringify({ success: true, message: $json.message || $json.text || 'Workflow selesai.', data: $json }) }}",
             "options": {},
         })
-        link(prev, resp)
+        link(prev, clean_node)
+        link(clean_node, resp)
     return {"name": wf_name, "nodes": nodes, "connections": conns, "settings": {"executionOrder": "v1"}}
 
 async def create_workflow_service(payload: AutomationBuildRequest, admin_id: str, db):

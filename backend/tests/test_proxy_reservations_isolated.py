@@ -10,7 +10,7 @@ import httpx
 
 fd, db_path = tempfile.mkstemp(prefix="one_master_proxy_", suffix=".db")
 os.close(fd)
-os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+# DATABASE_URL dikelola oleh tests/conftest.py
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -95,6 +95,7 @@ class FakeAsyncClient:
         return False
 
     async def post(self, *args, **kwargs):
+        self.post_kwargs = kwargs
         if self.error:
             raise self.error
         return self.response
@@ -172,6 +173,9 @@ class ProxyReservationTests(unittest.TestCase):
             patch.object(proxy.httpx, "AsyncClient", return_value=fake_client),
         ):
             reserve_mock.return_value = self.db.get(TokenReservation, self.rid)
+            reserve_mock.return_value.max_output_tokens = 80
+            self.reserve_mock = reserve_mock
+            self.fake_client = fake_client
 
             if settlement_error is not None:
                 with patch.object(
@@ -195,6 +199,19 @@ class ProxyReservationTests(unittest.TestCase):
         result = self.invoke()
 
         self.assertEqual(result["id"], "chatcmpl-proxy-test")
+        self.assertEqual(
+            self.fake_client.post_kwargs["json"]["max_tokens"],
+            80,
+        )
+        reserve_args = self.reserve_mock.call_args.kwargs
+        self.assertEqual(
+            reserve_args["requested_output_tokens"],
+            100,
+        )
+        self.assertGreater(
+            reserve_args["estimated_prompt_tokens"],
+            0,
+        )
         self.assertEqual(self.reservation_status(), "completed")
         self.assertEqual(self.balance(), 985)
         self.assertEqual(

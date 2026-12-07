@@ -1,0 +1,491 @@
+"""Layanan terpusat untuk reservasi dan pemakaian token ONE MASTER AI."""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.models.subscription import (
+    UserSubscription,
+    TokenWallet,
+    TokenTransaction,
+)
+from app.models.token_reservation import TokenReservation
+from app.models.token_usage import TokenUsage
+from app.models.user import User
+
+WIT = ZoneInfo("Asia/Jayapura")
+RESERVATION_TIMEOUT_MINUTES = 10
+
+
+def wit_now() -> datetime:
+    """Waktu WIT tanpa informasi timezone untuk kolom periode langganan."""
+    return datetime.now(WIT).replace(tzinfo=None)
+
+
+def utc_now() -> datetime:
+    """Waktu UTC-naive untuk kolom timestamp database."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def wit_day_utc_range():
+    """Rentang satu hari WIT yang dikonversi menjadi UTC-naive."""
+    now = datetime.now(WIT)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+
+    start_utc = start.astimezone(timezone.utc).replace(tzinfo=None)
+    end_utc = end.astimezone(timezone.utc).replace(tzinfo=None)
+
+    return start_utc, end_utc
+
+
+def _lock_user(db: Session, user_id: str) -> User | None:
+    """Kunci baris pengguna untuk menyerialisasi transaksi token per user."""
+    return (
+        db.query(User)
+        .filter(User.id == user_id)
+        .with_for_update()
+        .first()
+    )
+
+
+def _get_wallet(db: Session, user_id: str) -> TokenWallet:
+    wallet = (
+        db.query(TokenWallet)
+        .filter(TokenWallet.user_id == user_id)
+        .with_for_update()
+        .first()
+    )
+
+    if wallet is None:
+        db.execute(
+            pg_insert(TokenWallet)
+            .values(user_id=user_id, topup_balance=0)
+            .on_conflict_do_nothing(index_elements=[TokenWallet.user_id])
+        )
+        wallet = (
+            db.query(TokenWallet)
+            .filter(TokenWallet.user_id == user_id)
+            .with_for_update()
+            .first()
+        )
+
+    if wallet is None:
+        raise RuntimeError("Wallet pengguna gagal dibuat atau ditemukan.")
+
+    return wallet
+
+
+def _get_subscription_by_id(
+    db: Session,
+    subscription_id: str | None,
+) -> UserSubscription | None:
+    if not subscription_id:
+        return None
+
+    return (
+        db.query(UserSubscription)
+        .filter(UserSubscription.id == subscription_id)
+        .with_for_update()
+        .first()
+    )
+
+
+def _subscription_period_valid(subscription: UserSubscription | None) -> bool:
+    if subscription is None:
+        return False
+
+    now = wit_now()
+    return (
+        subscription.status == "active"
+        and subscription.current_period_start <= now
+        and subscription.current_period_end > now
+    )
+
+
+def reserve_tokens(
+    db: Session,
+    user: User,
+    estimated_tokens: int,
+    reference: str,
+    description: str = "",
+) -> TokenReservation | None:
+    """Reservasi saldo sebelum permintaan AI dijalankan."""
+
+    if user.role == "admin":
+        return None
+
+    if user.status != "active" or not user.is_active:
+        raise HTTPException(status_code=403, detail="Akun belum aktif.")
+
+    try:
+        estimated_tokens = int(estimated_tokens)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail="Estimasi token tidak valid.",
+        )
+
+    if estimated_tokens <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Estimasi token harus lebih dari nol.",
+        )
+
+    now_wit = wit_now()
+    now_utc = utc_now()
+    day_start_utc, day_end_utc = wit_day_utc_range()
+
+    try:
+        # Semua transaksi token pengguna harus mengunci User terlebih dahulu.
+        if _lock_user(db, user.id) is None:
+            raise HTTPException(status_code=404, detail="Pengguna tidak ditemukan.")
+
+        # Lock langganan setelah User terkunci.
+        subscription = (
+            db.query(UserSubscription)
+            .filter(
+                UserSubscription.user_id == user.id,
+                UserSubscription.status == "active",
+                UserSubscription.current_period_start <= now_wit,
+                UserSubscription.current_period_end > now_wit,
+            )
+            .order_by(UserSubscription.current_period_end.desc())
+            .with_for_update()
+            .first()
+        )
+
+        if subscription is None:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Tidak ada paket langganan aktif. "
+                    "Silakan berlangganan terlebih dahulu."
+                ),
+            )
+
+        wallet = _get_wallet(db, user.id)
+
+        # Saldo top-up negatif berarti ada pemakaian aktual yang belum tertutup.
+        if int(wallet.topup_balance) < 0:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Terdapat kekurangan saldo dari pemakaian sebelumnya. "
+                    "Silakan isi saldo terlebih dahulu."
+                ),
+            )
+
+        # Pemakaian aktual hari ini, berdasarkan hari WIT.
+        used_today = (
+            db.query(func.coalesce(func.sum(TokenUsage.total_tokens), 0))
+            .filter(
+                TokenUsage.user_id == user.id,
+                TokenUsage.created_at >= day_start_utc,
+                TokenUsage.created_at < day_end_utc,
+            )
+            .scalar()
+        ) or 0
+
+        # Reservasi pending tetap dihitung sampai diselesaikan atau dibatalkan.
+        # Semua reservasi pending tetap dihitung, termasuk yang dibuat
+        # pada hari WIT sebelumnya tetapi belum selesai.
+        reserved_today = (
+            db.query(
+                func.coalesce(func.sum(TokenReservation.reserved_daily), 0)
+            )
+            .filter(
+                TokenReservation.user_id == user.id,
+                TokenReservation.status == "pending",
+            )
+            .scalar()
+        ) or 0
+
+        daily_limit = int(subscription.daily_token_limit)
+
+        if int(used_today) + int(reserved_today) + estimated_tokens > daily_limit:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Batas token harian tidak mencukupi. "
+                    f"Terpakai: {int(used_today)}, "
+                    f"reservasi: {int(reserved_today)}, "
+                    f"batas: {daily_limit}."
+                ),
+            )
+
+        monthly_available = max(
+            0, int(subscription.monthly_tokens_remaining)
+        )
+        topup_available = max(0, int(wallet.topup_balance))
+
+        if monthly_available + topup_available < estimated_tokens:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Saldo token tidak mencukupi. "
+                    "Silakan isi ulang atau perbarui paket."
+                ),
+            )
+
+        # Paket bulanan digunakan lebih dahulu.
+        reserved_monthly = min(monthly_available, estimated_tokens)
+        reserved_topup = estimated_tokens - reserved_monthly
+
+        subscription.monthly_tokens_remaining -= reserved_monthly
+        wallet.topup_balance -= reserved_topup
+
+        reservation = TokenReservation(
+            id=str(uuid.uuid4()),
+            user_id=user.id,
+            subscription_id=subscription.id,
+            reserved_monthly=reserved_monthly,
+            reserved_topup=reserved_topup,
+            reserved_daily=estimated_tokens,
+            actual_tokens=0,
+            status="pending",
+            reference=reference,
+            description=description,
+            expires_at=now_utc + timedelta(
+                minutes=RESERVATION_TIMEOUT_MINUTES
+            ),
+        )
+
+        db.add(reservation)
+
+        db.add(
+            TokenTransaction(
+                id=str(uuid.uuid4()),
+                user_id=user.id,
+                transaction_type="reserve",
+                amount=-estimated_tokens,
+                balance_after=int(wallet.topup_balance),
+                reference=reference,
+                description=(
+                    f"Reservasi AI: {reserved_monthly} token paket, "
+                    f"{reserved_topup} token top-up."
+                ),
+            )
+        )
+
+        db.commit()
+        db.refresh(reservation)
+        return reservation
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def cancel_reservation(
+    db: Session,
+    reservation_id: str,
+) -> None:
+    """Batalkan reservasi dan kembalikan saldo ke sumber asalnya."""
+
+    try:
+        reservation_info = (
+            db.query(TokenReservation.user_id)
+            .filter(TokenReservation.id == reservation_id)
+            .first()
+        )
+
+        if reservation_info is None:
+            db.rollback()
+            return
+
+        user_id = reservation_info[0]
+        if _lock_user(db, user_id) is None:
+            db.rollback()
+            return
+
+        reservation = (
+            db.query(TokenReservation)
+            .filter(
+                TokenReservation.id == reservation_id,
+                TokenReservation.user_id == user_id,
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if reservation is None or reservation.status != "pending":
+            db.rollback()
+            return
+
+        subscription = _get_subscription_by_id(
+            db, reservation.subscription_id
+        )
+        wallet = _get_wallet(db, reservation.user_id)
+
+        monthly_refund = int(reservation.reserved_monthly)
+        topup_refund = int(reservation.reserved_topup)
+
+        # Jika periode paket sudah berakhir atau paket tidak ditemukan,
+        # refund token paket dipindahkan menjadi saldo top-up permanen.
+        if _subscription_period_valid(subscription):
+            subscription.monthly_tokens_remaining += monthly_refund
+        else:
+            topup_refund += monthly_refund
+
+        wallet.topup_balance += topup_refund
+
+        reservation.status = "cancelled"
+        reservation.completed_at = utc_now()
+
+        db.add(
+            TokenTransaction(
+                id=str(uuid.uuid4()),
+                user_id=reservation.user_id,
+                transaction_type="refund",
+                amount=monthly_refund + int(reservation.reserved_topup),
+                balance_after=int(wallet.topup_balance),
+                reference=reservation.reference,
+                description=(
+                    f"Refund reservasi: {monthly_refund} token paket "
+                    f"dan {int(reservation.reserved_topup)} token top-up."
+                ),
+            )
+        )
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def complete_reservation(
+    db: Session,
+    reservation_id: str,
+    actual_tokens: int,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    skill: str = "general",
+) -> None:
+    """Selesaikan reservasi berdasarkan pemakaian aktual provider."""
+
+    actual_tokens = max(0, int(actual_tokens))
+    prompt_tokens = max(0, int(prompt_tokens))
+    completion_tokens = max(0, int(completion_tokens))
+
+    try:
+        reservation_info = (
+            db.query(TokenReservation.user_id)
+            .filter(TokenReservation.id == reservation_id)
+            .first()
+        )
+
+        if reservation_info is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Reservasi tidak ditemukan atau sudah diselesaikan.",
+            )
+
+        user_id = reservation_info[0]
+        if _lock_user(db, user_id) is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Pengguna reservasi tidak ditemukan.",
+            )
+
+        reservation = (
+            db.query(TokenReservation)
+            .filter(
+                TokenReservation.id == reservation_id,
+                TokenReservation.user_id == user_id,
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if reservation is None or reservation.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail="Reservasi tidak ditemukan atau sudah diselesaikan.",
+            )
+
+        subscription = _get_subscription_by_id(
+            db, reservation.subscription_id
+        )
+        wallet = _get_wallet(db, reservation.user_id)
+
+        reserved_monthly = int(reservation.reserved_monthly)
+        reserved_topup = int(reservation.reserved_topup)
+        reserved_total = reserved_monthly + reserved_topup
+
+        # Pemakaian aktual mengambil porsi paket yang telah direservasi dahulu.
+        actual_monthly = min(actual_tokens, reserved_monthly)
+        actual_topup = min(
+            max(0, actual_tokens - actual_monthly),
+            reserved_topup,
+        )
+
+        # Kembalikan reservasi yang tidak terpakai.
+        monthly_refund = reserved_monthly - actual_monthly
+        topup_refund = reserved_topup - actual_topup
+
+        if _subscription_period_valid(subscription):
+            subscription.monthly_tokens_remaining += monthly_refund
+        else:
+            # Paket sudah kedaluwarsa: refund menjadi top-up permanen.
+            topup_refund += monthly_refund
+
+        wallet.topup_balance += topup_refund
+
+        # Catat kelebihan pemakaian. Saldo top-up boleh negatif sebagai
+        # kewajiban, sehingga pemakaian aktual tidak hilang dari pembukuan.
+        extra = max(0, actual_tokens - reserved_total)
+
+        if extra > 0:
+            extra_monthly = 0
+
+            if _subscription_period_valid(subscription):
+                extra_monthly = min(
+                    max(0, int(subscription.monthly_tokens_remaining)),
+                    extra,
+                )
+                subscription.monthly_tokens_remaining -= extra_monthly
+
+            extra_topup = extra - extra_monthly
+            wallet.topup_balance -= extra_topup
+
+        reservation.actual_tokens = actual_tokens
+        reservation.status = "completed"
+        reservation.completed_at = utc_now()
+
+        db.add(
+            TokenUsage(
+                user_id=reservation.user_id,
+                skill=skill,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=actual_tokens,
+            )
+        )
+
+        db.add(
+            TokenTransaction(
+                id=str(uuid.uuid4()),
+                user_id=reservation.user_id,
+                transaction_type="usage",
+                amount=-actual_tokens,
+                balance_after=int(wallet.topup_balance),
+                reference=reservation.reference,
+                description=(
+                    f"Pemakaian aktual AI: {actual_tokens} token. "
+                    f"Kelebihan dari reservasi: {extra} token."
+                ),
+            )
+        )
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise

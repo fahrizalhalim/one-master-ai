@@ -24,6 +24,7 @@ from app.models.subscription import (  # noqa: F401
 )
 from app.models.topup import TopUpRequest  # noqa: F401
 from app.models.token_usage import TokenUsage  # noqa: F401
+from app.models.sumopod_model_quota import SumopodModelQuota  # noqa: F401
 from app.models.token_reservation import TokenReservation  # noqa: F401
 from app.models.token_reservation_result import TokenReservationResult  # noqa: F401
 from app.models.telegram_account import TelegramAccount  # noqa: F401
@@ -37,8 +38,66 @@ from app.models.automation import (  # noqa: F401
     AutomationExecution,
 )
 
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from app.services.purge_service import purge_expired_user_data
+from app.services.telegram_monitor_service import run_telegram_monitor_cycle
+
+logger = logging.getLogger("oma.main")
+PURGE_INTERVAL_SECONDS = 6 * 3600
+TELEGRAM_MONITOR_INTERVAL_SECONDS = 60
+
 # Buat tabel otomatis saat startup (untuk tabel baru seperti users_jwt)
 Base.metadata.create_all(bind=engine)
+
+
+async def _auto_purge_loop():
+    await asyncio.sleep(45)
+    while True:
+        try:
+            summary = await asyncio.to_thread(purge_expired_user_data)
+            if summary.get("purged_count", 0) > 0:
+                logger.info("Siklus auto-purge berhasil: %s", summary)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("Gagal menjalankan siklus auto-purge.")
+        await asyncio.sleep(PURGE_INTERVAL_SECONDS)
+
+
+async def _auto_telegram_monitor_loop():
+    await asyncio.sleep(30)
+    while True:
+        try:
+            summary = await run_telegram_monitor_cycle()
+            if (
+                summary.get("retried_ok", 0) > 0
+                or summary.get("retried_failed", 0) > 0
+                or summary.get("auto_closed", 0) > 0
+            ):
+                logger.info("Siklus auto-monitoring Telegram: %s", summary)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("Gagal menjalankan siklus auto-monitoring Telegram.")
+        await asyncio.sleep(TELEGRAM_MONITOR_INTERVAL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    purge_task = asyncio.create_task(_auto_purge_loop())
+    monitor_task = asyncio.create_task(_auto_telegram_monitor_loop())
+    try:
+        yield
+    finally:
+        purge_task.cancel()
+        monitor_task.cancel()
+        for task in (purge_task, monitor_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 # Dokumentasi API (/docs, /openapi.json) hanya terbuka jika API_DOCS_PUBLIC=true.
 # Default: TERTUTUP untuk publik (produksi). Set true hanya saat development.
@@ -47,6 +106,7 @@ if API_DOCS_PUBLIC:
         title=APP_NAME,
         description="Asisten AI multi-skill: akademik, pemerintahan, bisnis, teknologi, riset.",
         version=APP_VERSION,
+        lifespan=lifespan,
     )
 else:
     app = FastAPI(
@@ -55,6 +115,7 @@ else:
         docs_url=None,       # /docs dimatikan
         redoc_url=None,      # /redoc dimatikan
         openapi_url=None,    # /openapi.json dimatikan
+        lifespan=lifespan,
     )
 
 # CORS — izinkan frontend dev server & domain produksi
@@ -97,3 +158,12 @@ def home():
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
+
+@app.on_event('startup')
+async def _start_omai_automation_scheduler():
+    from app.services.automation_scheduler import ensure_automation_scheduler_started
+    ensure_automation_scheduler_started()
+
+from app.api import routes_hermes_meter
+app.include_router(routes_hermes_meter.router)

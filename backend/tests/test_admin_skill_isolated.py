@@ -66,3 +66,56 @@ def test_subskill_penelitian_dosen_still_wins_satria():
         user_role="user",
     )
     assert "Penelitian Dosen" in prepared["prompt"]
+
+
+def test_document_response_parser():
+    from app.services.master_agent import _parse_document_response
+
+    raw = (
+        "<<<TELEGRAM_REPLY>>>\n"
+        "Dokumen berhasil disiapkan.\n"
+        "<<<DOCUMENT_CONTENT>>>\n"
+        "# Laporan\n\n"
+        "## Pendahuluan\n"
+        "Isi laporan lengkap.\n"
+        "<<<END_DOCUMENT>>>"
+    )
+
+    reply, document = _parse_document_response(raw)
+
+    assert reply == "Dokumen berhasil disiapkan."
+    assert document.startswith("# Laporan")
+    assert "Isi laporan lengkap." in document
+
+
+def test_document_response_parser_rejects_incomplete_output():
+    from app.services.master_agent import _parse_document_response
+
+    reply, document = _parse_document_response(
+        "Ini hanya jawaban biasa tanpa penanda dokumen."
+    )
+
+    assert document is None
+    assert "belum dapat diproses" in reply
+
+
+def test_document_mode_prompt_contains_output_contract():
+    prepared = prepare_master_prompt(
+        "Buatkan laporan dalam PDF",
+        document_mode=True,
+    )
+
+    assert "<<<TELEGRAM_REPLY>>>" in prepared["prompt"]
+    assert "<<<DOCUMENT_CONTENT>>>" in prepared["prompt"]
+    assert "<<<END_DOCUMENT>>>" in prepared["prompt"]
+    assert "Jangan mengarang sumber" in prepared["prompt"]
+
+
+def test_normal_chat_prompt_does_not_enable_document_contract():
+    prepared = prepare_master_prompt(
+        "Jelaskan apa itu kecerdasan buatan",
+        document_mode=False,
+    )
+
+    assert "<<<TELEGRAM_REPLY>>>" not in prepared["prompt"]
+    assert "<<<DOCUMENT_CONTENT>>>" not in prepared["prompt"]

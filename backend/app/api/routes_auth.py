@@ -1,6 +1,10 @@
+from collections import defaultdict
+import logging
 import math
+from threading import Lock
+import time
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
@@ -9,7 +13,7 @@ from app.api.dependencies import get_current_user
 from app.models.database import get_db
 from app.models.user import User
 from app.models.subscription import SubscriptionPlan, UserSubscription, TokenWallet
-from app.services.token_service import wit_now
+from app.services.token_service import utc_now, wit_now
 from app.services.auth_service import (
     create_access_token,
     hash_password,
@@ -17,6 +21,36 @@ from app.services.auth_service import (
 )
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+logger = logging.getLogger("uvicorn.error")
+
+_ATTEMPTS: dict[str, list[float]] = defaultdict(list)
+_RATE_LOCK = Lock()
+MAX_ATTEMPTS = 5
+WINDOW_SECONDS = 60
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_rate_limit(key: str) -> None:
+    now = time.monotonic()
+    with _RATE_LOCK:
+        if len(_ATTEMPTS) > 10000:
+            _ATTEMPTS.clear()
+        recent = [t for t in _ATTEMPTS[key] if now - t < WINDOW_SECONDS]
+        if len(recent) >= MAX_ATTEMPTS:
+            _ATTEMPTS[key] = recent
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Terlalu banyak percobaan. Silakan coba lagi dalam 1 menit.",
+                headers={"Retry-After": str(WINDOW_SECONDS)},
+            )
+        recent.append(now)
+        _ATTEMPTS[key] = recent
 
 
 # ---------- Schemas ----------
@@ -115,7 +149,10 @@ def build_user_info(db: Session, user: User) -> UserInfo:
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def register(data: RegisterRequest, db: Session = Depends(get_db)):
+def register(
+    request: Request, data: RegisterRequest, db: Session = Depends(get_db)
+):
+    _enforce_rate_limit(f"register:{_get_client_ip(request)}")
     # Cek email sudah terdaftar
     existing = (
         db.query(User).filter(User.email == data.email.lower()).first()
@@ -161,10 +198,24 @@ def register(data: RegisterRequest, db: Session = Depends(get_db)):
 
 @router.post("/login", response_model=TokenResponse)
 def login(
-    form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)
+    request: Request,
+    form: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
 ):
-    user = db.query(User).filter(User.email == form.username.lower()).first()
+    client_ip = _get_client_ip(request)
+    email = form.username.lower().strip()
+    user_agent = request.headers.get("user-agent", "-")
+    _enforce_rate_limit(f"login_ip:{client_ip}")
+    _enforce_rate_limit(f"login_email:{email}")
+
+    user = db.query(User).filter(User.email == email).first()
     if user is None or not verify_password(form.password, user.password_hash):
+        logger.warning(
+            "AUTH_LOGIN_FAILED ip=%s email=%s ua=%s",
+            client_ip,
+            email,
+            user_agent,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Email atau password salah.",
@@ -189,6 +240,12 @@ def login(
             detail="Akun dinonaktifkan.",
         )
 
+    user.last_login_at = utc_now()
+    db.commit()
+
+    if user.role == "admin":
+        logger.info("AUTH_ADMIN_LOGIN ip=%s email=%s", client_ip, email)
+
     token = create_access_token({"sub": user.id, "sv": user.token_version})
     return TokenResponse(access_token=token, user=build_user_info(db, user))
 
@@ -212,3 +269,30 @@ def me(
     db: Session = Depends(get_db),
 ):
     return build_user_info(db, current_user)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+@router.post("/change-password", response_model=MessageResponse)
+def change_password(
+    data: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Ubah password akun yang sedang login (admin maupun user)."""
+    if not verify_password(data.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password saat ini salah.",
+        )
+    if data.current_password == data.new_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password baru tidak boleh sama dengan password lama.",
+        )
+    current_user.password_hash = hash_password(data.new_password)
+    db.commit()
+    return MessageResponse(message="Password berhasil diperbarui.")

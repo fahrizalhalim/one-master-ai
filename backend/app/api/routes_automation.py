@@ -21,6 +21,17 @@ from app.models.database import get_db
 from app.models.telegram_central_link import TelegramCentralLink
 from app.models.user import User
 from app.services.n8n_service import N8NServiceError, execute_webhook
+from app.services.billing_automation_service import (
+    AUTOMATION_RESERVE_ESTIMATE,
+    extract_automation_token_usage,
+    get_user_active_plan_info,
+    get_user_limits_summary,
+)
+from app.services.token_service import (
+    cancel_reservation,
+    complete_reservation,
+    reserve_tokens,
+)
 
 router = APIRouter(prefix="/api/v1/automation", tags=["automation"])
 
@@ -45,7 +56,7 @@ def require_active_user(user: User) -> None:
 def has_workflow_access(
     db: Session, workflow: AutomationWorkflow, user: User
 ) -> bool:
-    if workflow.access_mode == "all":
+    if str(getattr(workflow, "created_by", "") or "") == str(user.id):
         return True
     if workflow.access_mode != "selected":
         return False
@@ -186,8 +197,13 @@ async def execute_automation_workflow(
         )
         .count()
     )
-    if recent_count >= MAX_EXECUTIONS_PER_HOUR:
-        raise HTTPException(status_code=429, detail="Batas 20 eksekusi per jam tercapai.")
+    plan_info = get_user_active_plan_info(db, current_user)
+    max_per_hour = int(plan_info.get("max_executions_per_hour") or MAX_EXECUTIONS_PER_HOUR)
+    if recent_count >= max_per_hour:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Batas {max_per_hour} eksekusi per jam untuk paket {plan_info['plan_name']} tercapai.",
+        )
 
     running_count = (
         db.query(AutomationExecution)
@@ -222,6 +238,17 @@ async def execute_automation_workflow(
             status_code=500,
             detail="Riwayat eksekusi gagal disiapkan.",
         ) from None
+
+    # Reservasi token sebelum eksekusi workflow n8n (metering nyata)
+    reservation = reserve_tokens(
+        db=db,
+        user=current_user,
+        estimated_tokens=AUTOMATION_RESERVE_ESTIMATE,
+        estimated_prompt_tokens=600,
+        requested_output_tokens=AUTOMATION_RESERVE_ESTIMATE - 600,
+        reference=f"automation:{execution.id}",
+        description=f"Eksekusi automasi n8n: {workflow.name}",
+    )
 
     started = time.monotonic()
 
@@ -293,6 +320,43 @@ async def execute_automation_workflow(
     execution.finished_at = datetime.utcnow()
     execution.duration_ms = int((time.monotonic() - started) * 1000)
 
+    # Settlement token nyata jika sukses, atau refund otomatis jika gagal
+    metered_usage: dict[str, Any] | None = None
+    if execution.status == "completed":
+        p_tok, c_tok, t_tok, used_model = extract_automation_token_usage(
+            execution.result_data,
+            input_data,
+        )
+        if isinstance(execution.result_data, dict) and "_omai_usage" in execution.result_data:
+            cleaned_res = dict(execution.result_data)
+            cleaned_res.pop("_omai_usage", None)
+            execution.result_data = cleaned_res
+        metered_usage = {
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": t_tok,
+            "model": used_model,
+        }
+        if reservation is not None:
+            try:
+                complete_reservation(
+                    db=db,
+                    reservation_id=reservation.id,
+                    actual_tokens=t_tok,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    skill="automation",
+                    model=used_model,
+                )
+            except Exception:
+                db.rollback()
+    else:
+        if reservation is not None:
+            try:
+                cancel_reservation(db, reservation.id)
+            except Exception:
+                db.rollback()
+
     try:
         db.commit()
         db.refresh(execution)
@@ -306,6 +370,7 @@ async def execute_automation_workflow(
     return {
         "success": execution.status == "completed",
         "execution": public_execution(execution),
+        "token_usage": metered_usage,
         "message": (
             "Workflow berhasil dijalankan."
             if execution.status == "completed"
@@ -358,3 +423,13 @@ def get_my_execution(
         raise HTTPException(status_code=404, detail="Riwayat eksekusi tidak ditemukan.")
 
     return public_execution(item)
+
+
+@router.get("/limits")
+def get_my_automation_limits(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Informasi batas paket automasi, jadwal aktif, dan kuota token pengguna."""
+    require_active_user(current_user)
+    return get_user_limits_summary(db, current_user)

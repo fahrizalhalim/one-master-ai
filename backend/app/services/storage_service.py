@@ -97,9 +97,13 @@ def _latest_subscription(
             SubscriptionPlan,
             SubscriptionPlan.id == UserSubscription.plan_id,
         )
-        .filter(UserSubscription.user_id == user_id)
+        .filter(
+            UserSubscription.user_id == user_id,
+            UserSubscription.status.in_(["active", "expired"]),
+        )
         .order_by(
-            UserSubscription.current_period_start.desc(),
+            (UserSubscription.status == "active").desc(),
+            UserSubscription.current_period_end.desc(),
             UserSubscription.created_at.desc(),
             UserSubscription.id.desc(),
         )
@@ -156,59 +160,17 @@ def get_storage_policy(
             "expires_at": None,
         }
 
-    if created_at is None:
-        return {
-            "status": "not_eligible",
-            "eligible": False,
-            "package_code": None,
-            "quota_bytes": None,
-            "quota_mb": None,
-            "upload_allowed": True,
-            "purge_due": False,
-            "expires_at": None,
-        }
-
-    # Semua akun yang sudah terdaftar sebelum kebijakan dimulai
-    # merupakan akun uji coba saat ini dan dikecualikan.
-    # created_at users_jwt disimpan sebagai UTC-naive.
-    if created_at < POLICY_START_UTC:
-        return {
-            "status": "exempt",
-            "exemption_reason": "pre_policy_test_account",
-            "eligible": False,
-            "package_code": None,
-            "quota_bytes": None,
-            "quota_mb": None,
-            "upload_allowed": True,
-            "purge_due": False,
-            "expires_at": None,
-        }
-
-    if not _has_successful_topup(db, user.id):
-        return {
-            "status": "not_eligible",
-            "eligible": False,
-            "package_code": None,
-            "quota_bytes": None,
-            "quota_mb": None,
-            "upload_allowed": True,
-            "purge_due": False,
-            "expires_at": None,
-        }
-
     latest = _latest_subscription(db, user.id)
 
     if latest is None:
-        package_code = _latest_approved_package(db, user.id)
-        quota = STORAGE_QUOTAS.get(package_code)
-
+        quota = STORAGE_QUOTAS["starter"]
         return {
-            "status": "subscription_unavailable",
+            "status": "active",
             "eligible": True,
-            "package_code": package_code,
+            "package_code": "starter",
             "quota_bytes": quota,
-            "quota_mb": quota // MB if quota is not None else None,
-            "upload_allowed": False,
+            "quota_mb": quota // MB,
+            "upload_allowed": True,
             "purge_due": False,
             "expires_at": None,
         }
@@ -325,3 +287,18 @@ def user_storage_lock(user_id: str):
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def calculate_combined_user_storage(storage_root: Path, user_id: str) -> int:
+    """Menghitung total pemakaian file asli user di uploads dan generated."""
+    storage_root = Path(storage_root)
+    total = 0
+    for sub in ("uploads", "generated"):
+        base = storage_root / sub
+        if base.is_symlink():
+            continue
+        user_path = base / str(user_id)
+        if user_path.is_symlink():
+            continue
+        total += calculate_storage_usage(user_path)
+    return total
