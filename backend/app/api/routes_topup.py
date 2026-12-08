@@ -1162,6 +1162,74 @@ async def omai_pay_telegram_webhook(
                         })
                 return {"ok": True, "pending_count": len(rows)}
 
+            if text_msg.startswith("/rekap"):
+                from datetime import datetime, time, timedelta
+                from zoneinfo import ZoneInfo
+
+                wit_tz = ZoneInfo("Asia/Jayapura")
+                now_wit = datetime.now(wit_tz)
+                start_wit = datetime.combine(now_wit.date(), time.min, tzinfo=wit_tz)
+                end_wit = start_wit + timedelta(days=1)
+                start_utc_naive = start_wit.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+                end_utc_naive = end_wit.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+
+                approved_rows = (
+                    db.query(TopUpRequest, User)
+                    .join(User, User.id == TopUpRequest.user_id)
+                    .filter(
+                        TopUpRequest.status == "approved",
+                        TopUpRequest.reviewed_at.isnot(None),
+                        TopUpRequest.reviewed_at >= start_utc_naive,
+                        TopUpRequest.reviewed_at < end_utc_naive,
+                    )
+                    .order_by(TopUpRequest.reviewed_at.desc())
+                    .limit(20)
+                    .all()
+                )
+
+                total_revenue_idr = sum(int(r.amount_idr or 0) for r, _ in approved_rows)
+                total_tokens_sold = sum(int(r.token_amount or 0) for r, _ in approved_rows)
+                pending_cnt = int(
+                    db.query(func.count(TopUpRequest.id))
+                    .filter(TopUpRequest.status == "pending")
+                    .scalar()
+                    or 0
+                )
+                active_users_cnt = int(
+                    db.query(func.count(User.id))
+                    .filter(User.is_active.is_(True))
+                    .scalar()
+                    or 0
+                )
+
+                rev_fmt = f"Rp {total_revenue_idr:,}".replace(",", ".")
+                tok_fmt = f"{total_tokens_sold:,}".replace(",", ".")
+                tgl_label = now_wit.strftime("%d-%m-%Y WIT")
+
+                detail_lines = []
+                for req_item, u_item in approved_rows[:8]:
+                    amt_item = f"Rp {int(req_item.amount_idr or 0):,}".replace(",", ".")
+                    detail_lines.append(
+                        f"• {html.escape(u_item.full_name or u_item.email or '-')} — <b>{amt_item}</b> ({html.escape((req_item.package_code or '').upper())})"
+                    )
+                rincian_txt = "\n".join(detail_lines) if detail_lines else "• Belum ada transaksi Top Up disetujui hari ini."
+
+                rekap_html = (
+                    f"📊 <b>REKAP KEUANGAN HARIAN OMAI PAY</b> ({tgl_label})\n\n"
+                    f"💰 <b>Pendapatan Disetujui:</b> {rev_fmt}\n"
+                    f"🧾 <b>Transaksi Disetujui:</b> {len(approved_rows)} transaksi\n"
+                    f"🪙 <b>Token Terdistribusi:</b> {tok_fmt} token\n"
+                    f"⏳ <b>Antrean Pending:</b> {pending_cnt}\n"
+                    f"👥 <b>Pengguna Aktif:</b> {active_users_cnt} akun\n\n"
+                    f"<b>Rincian Transaksi Hari Ini:</b>\n{rincian_txt}"
+                )
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": rekap_html[:4096],
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "rekap", "approved_count": len(approved_rows)}
+
             if text_msg.startswith("/start"):
                 pending_total = (
                     db.query(func.count(TopUpRequest.id))
@@ -1176,7 +1244,7 @@ async def omai_pay_telegram_webhook(
                         f"Antrean Top Up Pending: <b>{int(pending_total)}</b>\n\n"
                         "Setiap pengajuan Top Up baru akan masuk ke sini lengkap dengan tombol "
                         "<b>✅ Setujui Top Up</b> dan <b>❌ Tolak</b>.\n"
-                        "Ketik /pending untuk melihat daftar antrean yang belum diproses."
+                        "Ketik /pending untuk antrean pending atau /rekap untuk rekap keuangan harian."
                     ),
                     "parse_mode": "HTML",
                 })
