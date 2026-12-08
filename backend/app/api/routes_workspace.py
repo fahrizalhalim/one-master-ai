@@ -90,6 +90,7 @@ def remove_workspace_folder(
     except WorkspaceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+@router.get("")
 @router.get("/files")
 def get_workspace_files(
     limit: int = Query(default=100, ge=1, le=200),

@@ -646,13 +646,13 @@ def get_admin_topup_proof(
     )
 
 
-@router.post("/admin/requests/{request_id}/review")
-def review_topup_request(
+def process_topup_review_decision(
+    db: Session,
     request_id: str,
-    body: ReviewRequest,
-    admin: User = Depends(require_topup_admin),
-    db: Session = Depends(get_db),
-):
+    decision: Literal["approved", "rejected"],
+    reviewed_by_id: str | None = None,
+    admin_note: str = "",
+) -> dict:
     try:
         # Urutan lock: User -> Wallet -> TopUpRequest -> SubscriptionPlan.
         initial = (
@@ -698,15 +698,14 @@ def review_topup_request(
 
         subscription_changed = False
         subscription_note = ""
+        plan = None
 
-        if body.decision == "approved":
+        if decision == "approved":
             legacy_code = item.package_code.strip().lower()
             canonical_code = PLAN_CODE_ALIASES.get(
                 legacy_code, legacy_code
             )
 
-            # Ambil dan kunci master paket. Tidak membuat atau menimpa
-            # konfigurasi paket dari nilai hardcoded.
             plan = (
                 db.query(SubscriptionPlan)
                 .filter(SubscriptionPlan.code == canonical_code)
@@ -758,7 +757,6 @@ def review_topup_request(
                     .first()
                 )
 
-                # Paket lama yang tidak dikenal tidak diturunkan.
                 current_order = (
                     int(current_plan.sort_order)
                     if current_plan is not None else 99
@@ -767,8 +765,6 @@ def review_topup_request(
                 if int(plan.sort_order) > current_order:
                     should_activate = True
 
-            # Kapasitas diperiksa ulang saat persetujuan, di bawah lock
-            # master paket agar persetujuan bersamaan tidak oversubscribe.
             if should_activate and plan.max_users is not None:
                 active_count = active_subscriber_count(db, plan)
 
@@ -781,7 +777,6 @@ def review_topup_request(
                         ),
                     )
 
-            # Gunakan snapshot transaksi, bukan nilai paket terbaru.
             credited_tokens = int(item.token_amount)
             wallet.topup_balance += credited_tokens
 
@@ -834,16 +829,16 @@ def review_topup_request(
                     "karena paket yang dibeli sama atau lebih rendah."
                 )
 
-        item.status = body.decision
-        item.admin_note = body.admin_note.strip()
-        item.reviewed_by = admin.id
+        item.status = decision
+        item.admin_note = admin_note.strip()
+        item.reviewed_by = reviewed_by_id
         item.reviewed_at = utc_now()
 
         db.commit()
         db.refresh(item)
 
         receipt_ready = False
-        if body.decision == "approved":
+        if decision == "approved":
             try:
                 from app.services.billing_automation_service import generate_and_dispatch_topup_receipt
                 pdf_p = generate_and_dispatch_topup_receipt(
@@ -860,7 +855,7 @@ def review_topup_request(
             "message": (
                 "Top Up disetujui dan saldo berhasil ditambahkan. "
                 + subscription_note
-                if body.decision == "approved"
+                if decision == "approved"
                 else "Pengajuan Top Up ditolak."
             ),
             "subscription_changed": subscription_changed,
@@ -872,6 +867,22 @@ def review_topup_request(
     except Exception:
         db.rollback()
         raise
+
+
+@router.post("/admin/requests/{request_id}/review")
+def review_topup_request(
+    request_id: str,
+    body: ReviewRequest,
+    admin: User = Depends(require_topup_admin),
+    db: Session = Depends(get_db),
+):
+    return process_topup_review_decision(
+        db=db,
+        request_id=request_id,
+        decision=body.decision,
+        reviewed_by_id=admin.id,
+        admin_note=body.admin_note,
+    )
 
 
 @router.get("/requests/{request_id}/receipt")
@@ -940,3 +951,235 @@ async def payment_gateway_webhook(
         raise HTTPException(status_code=403, detail=provider_or_err)
 
     return process_payment_webhook_settlement(db, payload, provider_or_err)
+
+
+@router.post("/telegram-webhook")
+async def omai_pay_telegram_webhook(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Webhook resmi OMAI Pay (@OmAIpay_Bot) untuk persetujuan Top Up langsung oleh Admin."""
+    import html
+    import os
+    import secrets
+    import httpx
+    from fastapi import Header
+    from app.models.telegram_central_link import TelegramCentralLink
+    from app.services.topup_notification import build_topup_review_markup
+
+    expected_secret = (os.getenv("TOPUP_TELEGRAM_WEBHOOK_SECRET") or "").strip()
+    incoming_secret = (request.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
+    if expected_secret:
+        if not incoming_secret or not secrets.compare_digest(incoming_secret, expected_secret):
+            raise HTTPException(status_code=403, detail="Webhook secret OMAI Pay tidak valid.")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON tidak valid.") from None
+
+    if not isinstance(payload, dict):
+        return {"ok": True}
+
+    bot_token = (os.getenv("TOPUP_TELEGRAM_BOT_TOKEN") or "").strip()
+    allowed_admins = {
+        x.strip()
+        for x in (os.getenv("TOPUP_TELEGRAM_ADMIN_CHAT_ID") or "").split(",")
+        if x.strip()
+    }
+    if not bot_token:
+        return {"ok": False, "reason": "bot_token_missing"}
+
+    async def _tg_call(client: httpx.AsyncClient, method: str, body: dict) -> dict:
+        try:
+            r = await client.post(f"https://api.telegram.org/bot{bot_token}/{method}", json=body)
+            return r.json()
+        except Exception:
+            return {"ok": False}
+
+    # 1. Tangani klik tombol inline Setujui / Tolak Top Up
+    cb = payload.get("callback_query")
+    if isinstance(cb, dict):
+        cb_id = str(cb.get("id") or "")
+        cb_data = str(cb.get("data") or "")
+        sender = cb.get("from") or {}
+        sender_id = str(sender.get("id") or "")
+        msg = cb.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or "")
+        message_id = msg.get("message_id")
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            if sender_id not in allowed_admins and chat_id not in allowed_admins:
+                await _tg_call(client, "answerCallbackQuery", {
+                    "callback_query_id": cb_id,
+                    "text": "⛔ Akses ditolak: hanya Administrator OMAI Pay.",
+                    "show_alert": True,
+                })
+                return {"ok": True, "unauthorized": True}
+
+            if cb_data.startswith("omai_topup:"):
+                parts = cb_data.split(":", 2)
+                action = parts[1] if len(parts) > 1 else ""
+                req_id = parts[2].strip() if len(parts) > 2 else ""
+
+                if action not in {"approve", "reject"} or not req_id:
+                    await _tg_call(client, "answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": "Format aksi Top Up tidak valid.",
+                        "show_alert": True,
+                    })
+                    return {"ok": True, "invalid_action": True}
+
+                decision: Literal["approved", "rejected"] = (
+                    "approved" if action == "approve" else "rejected"
+                )
+
+                # Cari ID user admin di database untuk pencatatan reviewed_by
+                admin_user_id: str | None = None
+                if sender_id.isdigit():
+                    link_row = (
+                        db.query(TelegramCentralLink)
+                        .filter(TelegramCentralLink.telegram_user_id == int(sender_id))
+                        .first()
+                    )
+                    if link_row:
+                        linked_u = db.get(User, link_row.user_id)
+                        if linked_u and linked_u.role == "admin":
+                            admin_user_id = linked_u.id
+                if admin_user_id is None:
+                    fallback_admin = (
+                        db.query(User)
+                        .filter(User.role == "admin", User.is_active.is_(True))
+                        .order_by(User.created_at.asc())
+                        .first()
+                    )
+                    if fallback_admin:
+                        admin_user_id = fallback_admin.id
+
+                ts_wit = wit_now().strftime("%d-%m-%Y %H:%M:%S WIT")
+                try:
+                    res = process_topup_review_decision(
+                        db=db,
+                        request_id=req_id,
+                        decision=decision,
+                        reviewed_by_id=admin_user_id,
+                        admin_note=f"Diverifikasi via OMAI Pay Telegram ({ts_wit})",
+                    )
+                    status_banner = (
+                        f"\n\n✅ <b>DISETUJUI</b> ({ts_wit})\n{html.escape(res['message'])}"
+                        if decision == "approved"
+                        else f"\n\n❌ <b>DITOLAK</b> ({ts_wit})"
+                    )
+                    alert_text = (
+                        "✅ Top Up disetujui & saldo ditambahkan!"
+                        if decision == "approved"
+                        else "❌ Pengajuan Top Up ditolak."
+                    )
+                except HTTPException as exc:
+                    detail_txt = str(exc.detail or "Gagal memproses.")
+                    status_banner = f"\n\nℹ️ <b>INFO:</b> {html.escape(detail_txt)}"
+                    alert_text = detail_txt[:180]
+
+                await _tg_call(client, "answerCallbackQuery", {
+                    "callback_query_id": cb_id,
+                    "text": alert_text,
+                    "show_alert": True,
+                })
+
+                # Perbarui tampilan pesan & hapus tombol inline
+                if chat_id and message_id:
+                    is_media = bool(msg.get("photo") or msg.get("document") or msg.get("caption") is not None)
+                    base_raw = (msg.get("caption") if is_media else msg.get("text")) or ""
+                    cleaned_base = html.escape(base_raw).replace(
+                        "Status: ⏳ MENUNGGU VERIFIKASI", ""
+                    ).replace("Status: MENUNGGU VERIFIKASI", "").strip()
+                    updated_html = f"{cleaned_base}{status_banner}"
+                    if is_media:
+                        await _tg_call(client, "editMessageCaption", {
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "caption": updated_html[:1024],
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        })
+                    else:
+                        await _tg_call(client, "editMessageText", {
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "text": updated_html[:4096],
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        })
+
+                return {"ok": True, "processed": decision, "request_id": req_id}
+
+    # 2. Tangani perintah teks Admin (/start, /pending) di @OmAIpay_Bot
+    message = payload.get("message")
+    if isinstance(message, dict):
+        chat_id = str((message.get("chat") or {}).get("id") or "")
+        sender_id = str((message.get("from") or {}).get("id") or "")
+        text_msg = str(message.get("text") or "").strip()
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            if sender_id not in allowed_admins and chat_id not in allowed_admins:
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "⛔ Bot ini khusus Administrator OMAI Pay.",
+                })
+                return {"ok": True, "unauthorized": True}
+
+            if text_msg.startswith("/pending"):
+                rows = (
+                    db.query(TopUpRequest, User)
+                    .join(User, User.id == TopUpRequest.user_id)
+                    .filter(TopUpRequest.status == "pending")
+                    .order_by(TopUpRequest.created_at.asc())
+                    .limit(10)
+                    .all()
+                )
+                if not rows:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": chat_id,
+                        "text": "✅ Tidak ada pengajuan Top Up yang menunggu verifikasi saat ini.",
+                    })
+                else:
+                    for item_req, u_acc in rows:
+                        amt = f"Rp {int(item_req.amount_idr):,}".replace(",", ".")
+                        toks = f"{int(item_req.token_amount):,}".replace(",", ".")
+                        card_html = (
+                            "⏳ <b>TOP UP PENDING</b>\n\n"
+                            f"<b>Nama:</b> {html.escape(u_acc.full_name or '-')}\n"
+                            f"<b>Email:</b> {html.escape(u_acc.email or '-')}\n"
+                            f"<b>Paket:</b> {html.escape(item_req.package_code.upper())}\n"
+                            f"<b>Nominal:</b> {amt} ({toks} token)\n"
+                            f"<b>ID:</b> <code>{html.escape(str(item_req.id))}</code>"
+                        )
+                        await _tg_call(client, "sendMessage", {
+                            "chat_id": chat_id,
+                            "text": card_html,
+                            "parse_mode": "HTML",
+                            "reply_markup": build_topup_review_markup(str(item_req.id)),
+                        })
+                return {"ok": True, "pending_count": len(rows)}
+
+            if text_msg.startswith("/start"):
+                pending_total = (
+                    db.query(func.count(TopUpRequest.id))
+                    .filter(TopUpRequest.status == "pending")
+                    .scalar()
+                ) or 0
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": (
+                        "💳 <b>OMAI Pay Admin Bot Aktif</b>\n\n"
+                        f"Chat ID Admin: <code>{html.escape(chat_id)}</code>\n"
+                        f"Antrean Top Up Pending: <b>{int(pending_total)}</b>\n\n"
+                        "Setiap pengajuan Top Up baru akan masuk ke sini lengkap dengan tombol "
+                        "<b>✅ Setujui Top Up</b> dan <b>❌ Tolak</b>.\n"
+                        "Ketik /pending untuk melihat daftar antrean yang belum diproses."
+                    ),
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "started": True}
+
+    return {"ok": True}

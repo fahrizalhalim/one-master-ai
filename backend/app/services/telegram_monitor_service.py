@@ -108,34 +108,36 @@ def _get_superadmin_telegram_ids(db) -> list[int]:
 
 def _send_superadmin_telegram_alert(chat_ids: list[int], text: str) -> bool:
     notif_tok = (os.getenv("NOTIF_TELEGRAM_BOT_TOKEN") or "").strip()
-    tokens = [notif_tok] if notif_tok else []
-    if not tokens or not chat_ids:
+    if not notif_tok or not chat_ids:
+        logger.warning("NOTIF_TELEGRAM_BOT_TOKEN atau daftar admin chat_id kosong.")
         return False
     sent_any = False
     try:
         with httpx.Client(timeout=10.0) as client:
             for cid in chat_ids:
-                delivered = False
-                for tok in tokens:
-                    try:
-                        resp = client.post(
-                            f"https://api.telegram.org/bot{tok}/sendMessage",
-                            json={
-                                "chat_id": cid,
-                                "text": text[:3900],
-                                "disable_web_page_preview": True,
-                            },
+                try:
+                    resp = client.post(
+                        f"https://api.telegram.org/bot{notif_tok}/sendMessage",
+                        json={
+                            "chat_id": cid,
+                            "text": text[:3900],
+                            "disable_web_page_preview": True,
+                        },
+                    )
+                    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+                    if resp.status_code == 200 and data.get("ok"):
+                        sent_any = True
+                    else:
+                        logger.warning(
+                            "@OMAI_Notif_Bot gagal mengirim alert ke admin %s (HTTP %s: %s)",
+                            cid,
+                            resp.status_code,
+                            data.get("description") or resp.text[:150],
                         )
-                        if resp.status_code == 200 and resp.json().get("ok"):
-                            sent_any = True
-                            delivered = True
-                            break
-                    except Exception as exc:
-                        logger.warning("Gagal kirim alert Telegram ke admin %s: %s", cid, exc)
-                if not delivered:
-                    logger.warning("Semua token bot gagal mengirim alert ke admin %s", cid)
+                except Exception as exc:
+                    logger.warning("@OMAI_Notif_Bot gagal kirim alert ke admin %s: %s", cid, exc)
     except Exception as exc:
-        logger.warning("Koneksi HTTP alert Telegram admin gagal: %s", exc)
+        logger.warning("Koneksi HTTP @OMAI_Notif_Bot gagal: %s", exc)
     return sent_any
 
 

@@ -1,0 +1,11 @@
+# ONE MASTER AI — Checkpoint Terakhir (2026-12-08)
+- **Direktori Proyek:** `/home/ubuntu/one-master-ai`
+- **Baseline Standar (Immutable):** `/home/ubuntu/baselines/baseline_20261208_092258` (`CURRENT_STANDARD` & Git tag `baseline-20261208_092258`)
+- **File UI Utama:**
+  - `frontend/app/page.tsx`: Header kanan hanya `Saldo Token = [saldo]`, hero sapaan kontekstual + quick prompt file, email `[nama] ([email])` di atas kartu Paket & Saldo Token, tombol bawah sidebar 2 kolom berikon (Telegram, Top-up, Otomasi, Sandi, Keluar).
+  - `frontend/app/phase-workspace-panels.tsx`: Baris 1 `Sync Web - Telegram : On/Off`, baris 2 `RAG (0/5)` & `Persona (0)` sejajar (`h-8`).
+- **Pembaruan Backend & Bot Admin pada Baseline Ini:**
+  - `backend/app/main.py` & `backend/app/api/routes_workspace.py`: Urutan `workspace_router` sebelum `files_router` dan alias `GET /api/v1/files/workspace` (`200 OK`).
+  - `backend/app/services/telegram_monitor_service.py`: Alert sistem & monitoring terpusat ke `@OMAI_Notif_Bot` (`NOTIF_TELEGRAM_BOT_TOKEN`).
+  - `backend/app/services/topup_notification.py` & `backend/app/api/routes_topup.py`: Persetujuan Top Up inline langsung via webhook **OMAI Pay** (`@OmAIpay_Bot`) di `/api/v1/topup/telegram-webhook`.
+- **Perintah Deploy Wajib:** `/home/ubuntu/baselines/verify_no_downgrade.sh && cd /home/ubuntu/one-master-ai && docker compose up -d --build`
