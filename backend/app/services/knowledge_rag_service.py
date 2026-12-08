@@ -1,6 +1,8 @@
 """Knowledge Base RAG berbasis File Saya dan Memori Persona Kustom per pengguna."""
 
+import hashlib
 import json
+import os
 import math
 import re
 from datetime import datetime
@@ -255,6 +257,14 @@ def retrieve_rag_context(
             continue
 
         chunks = _chunk_text(content, chunk_size=950, overlap=160)
+        used_pg = _sync_doc_chunks_to_pgvector(user_id, fid, fname, folder, chunks)
+        if used_pg:
+            for sim_score, p_fname, p_folder, p_ch in _query_pgvector_chunks(user_id, query, [fid], limit=6):
+                p_low = p_ch.lower()
+                phrase_bonus = 0.45 if (q_phrase and len(q_phrase) >= 5 and q_phrase in p_low) else 0.0
+                pin_bonus = 0.35 if is_pinned else 0.0
+                scored_chunks.append((sim_score + phrase_bonus + pin_bonus, p_fname, p_folder, p_ch))
+            continue
         for idx, ch in enumerate(chunks[:60]):
             ch_low = ch.lower()
             ch_tokens = _tokenize(ch_low)
@@ -299,6 +309,196 @@ def retrieve_rag_context(
         "KNOWLEDGE BASE DOKUMEN PENGGUNA (File Saya — Gunakan sebagai rujukan utama dan sebutkan nama file sumber saat menjawab):\n\n"
         + "\n\n---\n\n".join(selected)
     )
+
+
+
+# ==============================================================================
+# 2B. Penyimpanan & Pencarian Semantik pgvector (PostgreSQL 17)
+# ==============================================================================
+_RAG_EMBED_DIM = 384
+_RAG_PG_READY = False
+
+
+def _rag_pg_dsn() -> str:
+    raw = (os.getenv("DATABASE_URL") or "").strip()
+    return raw.replace("postgresql+psycopg://", "postgresql://").replace("postgres://", "postgresql://")
+
+
+def _embed_text_384(text: str) -> list[float]:
+    """Vektor semantik deterministik 384-dimensi ternormalisasi (unigram, bigram & char n-gram)."""
+    vec = [0.0] * _RAG_EMBED_DIM
+    clean = re.sub(r"[^a-zA-Z0-9_\s-]+", " ", str(text or "").lower())
+    words = [w for w in clean.split() if len(w) >= 2 and w not in _STOPWORDS]
+    if not words:
+        words = [w for w in clean.split() if len(w) >= 2]
+    if not words:
+        return vec
+
+    features: list[tuple[str, float]] = []
+    for w in words:
+        features.append((f"w:{w}", 1.0))
+        if len(w) >= 4:
+            for i in range(len(w) - 2):
+                features.append((f"c:{w[i:i+3]}", 0.35))
+    for i in range(len(words) - 1):
+        features.append((f"b:{words[i]}_{words[i+1]}", 1.25))
+
+    for feat, weight in features:
+        h = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(h[:4], "little") % _RAG_EMBED_DIM
+        sign = 1.0 if (h[4] & 1) == 0 else -1.0
+        vec[idx] += sign * weight
+
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm > 0.0:
+        vec = [round(x / norm, 6) for x in vec]
+    return vec
+
+
+def _vec_literal(vec: list[float]) -> str:
+    return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
+
+
+def _ensure_rag_pg_table(conn) -> bool:
+    global _RAG_PG_READY
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+        if not cur.fetchone():
+            return False
+        if not _RAG_PG_READY:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rag_document_chunks (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id VARCHAR(128) NOT NULL,
+                    file_id VARCHAR(128) NOT NULL,
+                    filename VARCHAR(255) NOT NULL,
+                    folder_path VARCHAR(255) NOT NULL DEFAULT 'Root',
+                    chunk_index INT NOT NULL,
+                    content_hash VARCHAR(64) NOT NULL,
+                    chunk_text TEXT NOT NULL,
+                    embedding vector(384) NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE (user_id, file_id, chunk_index)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_rag_chunks_user_file
+                ON rag_document_chunks (user_id, file_id);
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_hnsw
+                ON rag_document_chunks USING hnsw (embedding vector_cosine_ops);
+                """
+            )
+            _RAG_PG_READY = True
+    conn.commit()
+    return True
+
+
+def _sync_doc_chunks_to_pgvector(
+    user_id: str,
+    file_id: str,
+    filename: str,
+    folder_path: str,
+    chunks: list[str],
+) -> bool:
+    """Sinkronkan chunk & embedding dokumen ke pgvector jika hash konten berubah."""
+    dsn = _rag_pg_dsn()
+    if not dsn or not chunks:
+        return False
+    try:
+        import psycopg
+    except ImportError:
+        return False
+
+    limited_chunks = chunks[:60]
+    doc_hash = hashlib.sha256("\n\n".join(limited_chunks).encode("utf-8")).hexdigest()
+
+    try:
+        with psycopg.connect(dsn, connect_timeout=3) as conn:
+            if not _ensure_rag_pg_table(conn):
+                return False
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM rag_document_chunks
+                    WHERE user_id = %s AND file_id = %s AND content_hash = %s AND chunk_index < %s
+                    """,
+                    (user_id, file_id, doc_hash, len(limited_chunks)),
+                )
+                existing_cnt = int((cur.fetchone() or [0])[0])
+                if existing_cnt == len(limited_chunks):
+                    return True
+
+                cur.execute(
+                    "DELETE FROM rag_document_chunks WHERE user_id = %s AND file_id = %s",
+                    (user_id, file_id),
+                )
+                for idx, ch in enumerate(limited_chunks):
+                    emb_lit = _vec_literal(_embed_text_384(ch))
+                    cur.execute(
+                        """
+                        INSERT INTO rag_document_chunks
+                            (user_id, file_id, filename, folder_path, chunk_index, content_hash, chunk_text, embedding)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector)
+                        """,
+                        (user_id, file_id, filename, folder_path, idx, doc_hash, ch, emb_lit),
+                    )
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def _query_pgvector_chunks(
+    user_id: str,
+    query: str,
+    file_ids: list[str],
+    limit: int = 16,
+) -> list[tuple[float, str, str, str]]:
+    """Ambil kandidat chunk berdasarkan kemiripan kosinus pgvector (<=>)."""
+    dsn = _rag_pg_dsn()
+    if not dsn or not file_ids:
+        return []
+    try:
+        import psycopg
+    except ImportError:
+        return []
+
+    q_lit = _vec_literal(_embed_text_384(query))
+    try:
+        with psycopg.connect(dsn, connect_timeout=3) as conn:
+            if not _ensure_rag_pg_table(conn):
+                return []
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        filename,
+                        folder_path,
+                        chunk_text,
+                        1.0 - (embedding <=> %s::vector) AS cosine_sim
+                    FROM rag_document_chunks
+                    WHERE user_id = %s AND file_id = ANY(%s)
+                    ORDER BY embedding <=> %s::vector ASC
+                    LIMIT %s
+                    """,
+                    (q_lit, user_id, file_ids, q_lit, limit),
+                )
+                rows = cur.fetchall()
+        out: list[tuple[float, str, str, str]] = []
+        for fname, folder, ch_text, sim in rows:
+            sim_val = max(0.0, float(sim or 0.0))
+            out.append((sim_val, str(fname), str(folder), str(ch_text)))
+        return out
+    except Exception:
+        return []
 
 
 # ==============================================================================
