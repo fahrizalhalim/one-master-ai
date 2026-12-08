@@ -1,6 +1,6 @@
 # ONE MASTER AI — Checkpoint Terakhir (2026-12-08)
 - **Direktori Proyek:** `/home/ubuntu/one-master-ai`
-- **Baseline Standar (Immutable):** `/home/ubuntu/baselines/baseline_20261208_092258` (`CURRENT_STANDARD` & Git tag `baseline-20261208_092258`)
+- **Baseline Standar (Immutable):** `/home/ubuntu/baselines/baseline_20261208_092321` (`CURRENT_STANDARD` & Git tag `baseline-20261208_092321`)
 - **File UI Utama:**
   - `frontend/app/page.tsx`: Header kanan hanya `Saldo Token = [saldo]`, hero sapaan kontekstual + quick prompt file, email `[nama] ([email])` di atas kartu Paket & Saldo Token, tombol bawah sidebar 2 kolom berikon (Telegram, Top-up, Otomasi, Sandi, Keluar).
   - `frontend/app/phase-workspace-panels.tsx`: Baris 1 `Sync Web - Telegram : On/Off`, baris 2 `RAG (0/5)` & `Persona (0)` sejajar (`h-8`).
