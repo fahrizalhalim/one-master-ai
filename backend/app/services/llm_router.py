@@ -279,9 +279,82 @@ def ask_groq_buffer(prompt: str, max_output_tokens: int = 4096, cancel_event=Non
     return {"text": ans, "prompt_tokens": pt, "completion_tokens": ct, "provider": "groq", "model": GROQ_DEFAULT_MODEL, "provider_route": "fallback_groq"}
 
 
+_sumopod_alert_lock = threading.Lock()
+_sumopod_last_alert_at: dict[str, datetime] = {}
+
+
+def is_sumopod_quota_or_balance_error(exc: Exception) -> bool:
+    code = getattr(exc, "status_code", None)
+    if code == 402:
+        return True
+    msg = f"{exc} {getattr(exc, 'reason', '')}".lower()
+    return any(
+        k in msg
+        for k in (
+            "insufficient_quota",
+            "insufficient credits",
+            "negative balance",
+            "exceeded your current quota",
+            "billing",
+            "credit",
+            "saldo",
+            "402",
+        )
+    )
+
+
+def sumopod_in_cooldown() -> bool:
+    return tracker.in_cooldown("sumopod")
+
+
+def mark_sumopod_unavailable(reason: str, is_billing: bool = False) -> None:
+    """Aktifkan cooldown Sumopod & kirim peringatan ke @OMAI_Notif_Bot (maks 1x/15 menit per kategori)."""
+    import html
+    import os
+    import httpx
+
+    ttl = 1800 if is_billing else 90
+    tracker.set_cooldown("sumopod", ttl)
+
+    category = "billing" if is_billing else "gateway"
+    now = datetime.now(timezone.utc)
+    with _sumopod_alert_lock:
+        last = _sumopod_last_alert_at.get(category)
+        if last and (now - last).total_seconds() < 900:
+            return
+        _sumopod_last_alert_at[category] = now
+
+    tok = (os.getenv("NOTIF_TELEGRAM_BOT_TOKEN") or "").strip()
+    cids = [x.strip() for x in (os.getenv("NOTIF_TELEGRAM_ADMIN_CHAT_ID") or "").split(",") if x.strip().isdigit()]
+    if not tok or not cids:
+        return
+
+    title = (
+        "⚠️ <b>SALDO / KUOTA SUMOPOD HABIS — AUTO-FAILOVER AKTIF</b>"
+        if is_billing
+        else "⚠️ <b>GANGGUAN GATEWAY SUMOPOD — AUTO-FAILOVER AKTIF</b>"
+    )
+    txt = (
+        f"{title}\n\n"
+        f"<b>Model Utama:</b> <code>{html.escape(OPENAI_MODEL)}</code>\n"
+        f"<b>Penyebab:</b> <code>{html.escape(str(reason)[:180])}</code>\n"
+        f"<b>Jeda Cooldown:</b> {ttl // 60} menit {ttl % 60} detik\n"
+        "<b>Tindakan Otomatis:</b> Permintaan dialihkan ke OpenRouter (:free) / Groq agar layanan pengguna tetap berjalan."
+    )
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            for cid in cids:
+                client.post(
+                    f"https://api.telegram.org/bot{tok}/sendMessage",
+                    json={"chat_id": int(cid), "text": txt, "parse_mode": "HTML"},
+                )
+    except Exception:
+        pass
+
+
 def get_llm_router_status() -> dict:
     return {
         "openrouter": {"configured": bool(OPENROUTER_API_KEY), "model": OR_MODEL, "daily_limit": OPENROUTER_DAILY_LIMIT, **tracker.get_usage("openrouter")},
         "groq": {"configured": bool(GROQ_API_KEY), "model": GROQ_DEFAULT_MODEL, "daily_limit": GROQ_DAILY_LIMIT, **tracker.get_usage("groq")},
-        "sumopod_fallback": {"model": OPENAI_MODEL},
+        "sumopod_fallback": {"model": OPENAI_MODEL, "cooldown": tracker.in_cooldown("sumopod")},
     }

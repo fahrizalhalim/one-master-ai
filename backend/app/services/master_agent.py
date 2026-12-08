@@ -507,6 +507,9 @@ def ask_ai(
         RouterFallbackError,
         ask_groq_buffer,
         ask_openrouter_primary,
+        is_sumopod_quota_or_balance_error,
+        mark_sumopod_unavailable,
+        sumopod_in_cooldown,
     )
     if cancel_event is not None and cancel_event.is_set():
         raise ProviderCancelledError(0, 0, "none", model_id)
@@ -523,7 +526,61 @@ def ask_ai(
 
     if prefer_sumopod or model_id in ("aisumopod", "sumopod", "paid"):
         route_tag = "primary" if prefer_sumopod else "manual"
-        return _ask_legacy(prompt, cancel_event=cancel_event, provider_route=route_tag, max_output_tokens=output_limit, image_data_url=image_data_url)
+        sumopod_fail_reason = "cooldown"
+        if not sumopod_in_cooldown():
+            try:
+                return _ask_legacy(
+                    prompt,
+                    cancel_event=cancel_event,
+                    provider_route=route_tag,
+                    max_output_tokens=output_limit,
+                    image_data_url=image_data_url,
+                )
+            except ProviderCancelledError:
+                raise
+            except ProviderCallError as sp_err:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError(0, 0, "aisumopod", OPENAI_MODEL) from sp_err
+                sumopod_fail_reason = sp_err.reason or "sumopod_error"
+                is_bill = is_sumopod_quota_or_balance_error(sp_err)
+                print(f"[master_agent] Sumopod gagal ({sumopod_fail_reason}), auto-failover ke cadangan...", flush=True)
+                mark_sumopod_unavailable(sumopod_fail_reason, is_billing=is_bill)
+
+        # Jalur Auto-Failover saat Sumopod bermasalah/cooldown: OpenRouter (:free) -> Groq
+        try:
+            res = ask_openrouter_primary(
+                prompt,
+                max_output_tokens=output_limit,
+                image_data_url=image_data_url,
+                cancel_event=cancel_event,
+            )
+            res["provider_route"] = "failover_from_sumopod"
+            return res
+        except RouterCancelledError as ce:
+            raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
+        except RouterFallbackError as or_fb:
+            if not image_data_url:
+                try:
+                    res = ask_groq_buffer(
+                        prompt,
+                        max_output_tokens=output_limit,
+                        cancel_event=cancel_event,
+                    )
+                    res["provider_route"] = "failover_from_sumopod"
+                    return res
+                except RouterCancelledError as ce:
+                    raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
+                except RouterFallbackError as gr_fb:
+                    raise ProviderCallError(
+                        "Sumopod dan seluruh provider cadangan sedang tidak tersedia.",
+                        safe_to_refund=True,
+                        reason=f"sumopod_{sumopod_fail_reason};openrouter_{or_fb.reason};groq_{gr_fb.reason}",
+                    ) from gr_fb
+            raise ProviderCallError(
+                "Sumopod dan provider vision cadangan sedang tidak tersedia.",
+                safe_to_refund=True,
+                reason=f"sumopod_{sumopod_fail_reason};openrouter_{or_fb.reason}",
+            ) from or_fb
 
     groq_reason = "skipped_image" if image_data_url else "skipped"
     if not image_data_url:
