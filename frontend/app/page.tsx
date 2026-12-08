@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "@/app/auth-context";
+import { NewUserOnboarding } from "@/app/new-user-onboarding";
 import UploadButton, { VoiceRecordButton, type AttachedFile } from "@/app/upload-button";
 import ChatMarkdown from "@/app/chat-markdown";
 import { useConversations } from "@/app/use-conversations";
@@ -541,6 +542,8 @@ export default function Home() {
         subtitle: "Lanjutkan riset, susun dokumen otomatis, atau eksplorasi file di workspace Anda.",
       };
 
+  const isNewUnpaidUser = user.role !== "admin" && quota !== null && !user.has_topup && user.package_is_default !== false && (quota.topup_balance ?? 0) <= 0;
+
   const fileQuickPrompts = [
     { label: "✨ Ringkas poin utama", prompt: "Ringkas poin-poin utama dari file ini secara sistematis." },
     { label: "📊 Ekstrak data penting", prompt: "Ekstrak data, angka, dan temuan penting dari file ini dalam bentuk tabel." },
@@ -694,14 +697,18 @@ export default function Home() {
         {messages.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-12">
             <div className="w-full max-w-3xl">
-              <div className="mb-6 text-center">
-                <div className="mb-3 inline-flex max-w-full items-center gap-1.5 rounded-full border border-gray-800 bg-neutral-950 px-3.5 py-1 text-xs font-medium text-gray-300">
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
-                  <span className="truncate">{heroContext.badge}</span>
+              {isNewUnpaidUser ? (
+                <NewUserOnboarding timeGreeting={timeGreeting} displayName={displayName} profession={user.profession} onStartChat={() => chatInputRef.current?.focus()} />
+              ) : (
+                <div className="mb-6 text-center">
+                  <div className="mb-3 inline-flex max-w-full items-center gap-1.5 rounded-full border border-gray-800 bg-neutral-950 px-3.5 py-1 text-xs font-medium text-gray-300">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                    <span className="truncate">{heroContext.badge}</span>
+                  </div>
+                  <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">{heroContext.title}</h2>
+                  <p className="mx-auto mt-2 max-w-xl text-xs leading-relaxed text-gray-400 sm:text-sm">{heroContext.subtitle}</p>
                 </div>
-                <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">{heroContext.title}</h2>
-                <p className="mx-auto mt-2 max-w-xl text-xs leading-relaxed text-gray-400 sm:text-sm">{heroContext.subtitle}</p>
-              </div>
+              )}
               {composerBox}
               <div className="mt-4 flex flex-wrap justify-center gap-2">
                 {attached
