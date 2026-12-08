@@ -45,7 +45,7 @@ from app.services.purge_service import purge_expired_user_data
 from app.services.telegram_monitor_service import run_telegram_monitor_cycle
 
 logger = logging.getLogger("oma.main")
-PURGE_INTERVAL_SECONDS = 6 * 3600
+PURGE_INTERVAL_SECONDS = 5 * 60
 TELEGRAM_MONITOR_INTERVAL_SECONDS = 60
 
 # Buat tabel otomatis saat startup (untuk tabel baru seperti users_jwt)
@@ -53,7 +53,7 @@ Base.metadata.create_all(bind=engine)
 
 
 async def _auto_purge_loop():
-    await asyncio.sleep(45)
+    await asyncio.sleep(20)
     while True:
         try:
             summary = await asyncio.to_thread(purge_expired_user_data)

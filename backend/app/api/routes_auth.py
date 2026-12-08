@@ -13,6 +13,7 @@ from app.api.dependencies import get_current_user
 from app.models.database import get_db
 from app.models.user import User
 from app.models.subscription import SubscriptionPlan, UserSubscription, TokenWallet
+from app.services.storage_service import _has_successful_topup
 from app.services.token_service import utc_now, wit_now
 from app.services.auth_service import (
     create_access_token,
@@ -78,11 +79,12 @@ class UserInfo(BaseModel):
     organization: str
     role: str = "user"
     status: str = "pending"
-    package_code: str = "starter"
-    package_name: str = "Starter"
+    package_code: str | None = None
+    package_name: str | None = None
     package_expires_at: str | None = None
     package_days_remaining: int | None = None
     package_is_default: bool = True
+    has_topup: bool = False
 
     class Config:
         from_attributes = True
@@ -116,13 +118,15 @@ def build_user_info(db: Session, user: User) -> UserInfo:
         .first()
     )
 
+    has_topup = _has_successful_topup(db, user.id) or (active is not None)
     if active is None:
         data.update({
-            "package_code": "starter",
-            "package_name": "Starter",
+            "package_code": None,
+            "package_name": None,
             "package_expires_at": None,
             "package_days_remaining": None,
             "package_is_default": True,
+            "has_topup": has_topup,
         })
     else:
         subscription, plan = active
@@ -137,6 +141,7 @@ def build_user_info(db: Session, user: User) -> UserInfo:
             "package_expires_at": subscription.current_period_end.isoformat(),
             "package_days_remaining": days_left,
             "package_is_default": False,
+            "has_topup": True,
         })
 
     return UserInfo(**data)

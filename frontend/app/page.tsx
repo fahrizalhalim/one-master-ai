@@ -29,8 +29,8 @@ const PACKAGE_DISPLAY: Record<string, { icon: string; name: string }> = {
 
 function PackageStatus({ user }: { user: {
   role?: string;
-  package_code?: string;
-  package_name?: string;
+  package_code?: string | null;
+  package_name?: string | null;
   package_days_remaining?: number | null;
   package_is_default?: boolean;
 } }) {
@@ -42,16 +42,12 @@ function PackageStatus({ user }: { user: {
     );
   }
 
-  const info = PACKAGE_DISPLAY[user.package_code || "starter"] || PACKAGE_DISPLAY.starter;
-  const name = user.package_name || info.name;
-  if (user.package_is_default !== false) {
-    return (
-      <p className="shrink-0 truncate text-xs font-bold text-gray-200" title={`Paket ${name}`}>
-        <span className="mr-1 inline-block text-[1.5em] leading-none align-middle">{info.icon}</span>
-        Paket {name}
-      </p>
-    );
+  if (!user.package_code || !user.package_name || user.package_is_default !== false) {
+    return null;
   }
+
+  const info = PACKAGE_DISPLAY[user.package_code] || PACKAGE_DISPLAY.starter;
+  const name = user.package_name || info.name;
 
   const detail = `${user.package_days_remaining ?? 1} hari tersisa`;
 
@@ -128,6 +124,10 @@ function StoragePanel({ token }: { token: string }) {
     not_eligible: "Belum dikenai kuota paket baru",
     subscription_unavailable: "Status paket perlu diperiksa",
   };
+
+  if (loading || !storage || storage.status === "no_topup" || storage.status === "not_eligible") {
+    return null;
+  }
 
   return (
     <div className="rounded-2xl border border-gray-800 bg-neutral-950/60 p-3">

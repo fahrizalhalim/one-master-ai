@@ -188,6 +188,10 @@ async def _download_telegram_document(
 
         if not policy.get("upload_allowed", True):
             status = policy.get("status")
+            if status == "no_topup":
+                raise ValueError(
+                    "Media penyimpanan belum aktif. Silakan lakukan Top Up paket terlebih dahulu."
+                )
             if status == "upload_locked":
                 raise ValueError(
                     "Upload terkunci karena masa tenggang paket telah berakhir. "

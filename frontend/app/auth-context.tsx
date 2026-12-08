@@ -14,8 +14,9 @@ export type User = {
   organization: string;
   role?: string;
   status?: string;
-  package_code?: string;
-  package_name?: string;
+  package_code?: string | null;
+  package_name?: string | null;
+  has_topup?: boolean;
   package_expires_at?: string | null;
   package_days_remaining?: number | null;
   package_is_default?: boolean;

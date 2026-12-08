@@ -163,14 +163,27 @@ def get_storage_policy(
     latest = _latest_subscription(db, user.id)
 
     if latest is None:
-        quota = STORAGE_QUOTAS["starter"]
+        if _has_successful_topup(db, user.id):
+            fallback_pkg = _latest_approved_package(db, user.id)
+            fallback_quota = STORAGE_QUOTAS.get(fallback_pkg or "")
+            if fallback_pkg and fallback_quota:
+                return {
+                    "status": "active",
+                    "eligible": True,
+                    "package_code": fallback_pkg,
+                    "quota_bytes": fallback_quota,
+                    "quota_mb": fallback_quota // MB,
+                    "upload_allowed": True,
+                    "purge_due": False,
+                    "expires_at": None,
+                }
         return {
-            "status": "active",
-            "eligible": True,
-            "package_code": "starter",
-            "quota_bytes": quota,
-            "quota_mb": quota // MB,
-            "upload_allowed": True,
+            "status": "no_topup",
+            "eligible": False,
+            "package_code": None,
+            "quota_bytes": 0,
+            "quota_mb": 0,
+            "upload_allowed": False,
             "purge_due": False,
             "expires_at": None,
         }

@@ -360,6 +360,10 @@ async def upload_telegram_document(
     with user_storage_lock(user.id):
         policy = get_storage_policy(db, user)
         if not policy.get("upload_allowed", True):
+            if policy.get("status") == "no_topup":
+                raise WorkspaceError(
+                    "Media penyimpanan belum aktif. Silakan lakukan Top Up paket terlebih dahulu."
+                )
             raise WorkspaceError(
                 "Upload sedang dikunci oleh kebijakan masa aktif paket penyimpanan."
             )
@@ -452,6 +456,11 @@ def create_user_document(
     with user_storage_lock(user.id):
         policy = get_storage_policy(db, user)
         already_exists = final_path.is_file() and not final_path.is_symlink()
+
+        if not already_exists and policy.get("status") == "no_topup":
+            raise WorkspaceError(
+                "Media penyimpanan belum aktif. Silakan lakukan Top Up paket terlebih dahulu."
+            )
 
         if not already_exists and policy.get("eligible"):
             if not policy.get("upload_allowed", False):

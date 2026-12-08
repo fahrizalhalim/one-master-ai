@@ -165,8 +165,24 @@ def get_storage_status(
     db: Session = Depends(get_db),
 ):
     """Informasi kuota dan pemakaian storage personal."""
-    user_dir = _user_dir(current_user.id)
     policy = get_storage_policy(db, current_user)
+    if policy.get("status") == "no_topup":
+        return {
+            "status": "no_topup",
+            "eligible": False,
+            "exemption_reason": None,
+            "package_code": None,
+            "used_bytes": 0,
+            "used_mb": 0.0,
+            "quota_bytes": 0,
+            "quota_mb": 0,
+            "remaining_bytes": 0,
+            "remaining_mb": 0.0,
+            "upload_allowed": False,
+            "purge_due": False,
+            "expires_at": None,
+        }
+    user_dir = _user_dir(current_user.id)
     used = calculate_combined_user_storage(STORAGE_DIR, current_user.id)
     quota = policy.get("quota_bytes")
 
@@ -239,7 +255,12 @@ async def upload_file(
 
         if not policy.get("upload_allowed", True):
             status = policy.get("status")
-            if status == "upload_locked":
+            if status == "no_topup":
+                detail = (
+                    "Media penyimpanan belum aktif. "
+                    "Silakan lakukan Top Up paket terlebih dahulu."
+                )
+            elif status == "upload_locked":
                 detail = (
                     "Masa tenggang 7 hari telah berakhir. "
                     "Upload dikunci, tetapi file lama tetap dapat diakses."
