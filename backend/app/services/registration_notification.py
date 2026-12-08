@@ -31,7 +31,7 @@ def notify_admin_new_registration(user) -> bool:
         f"<b>Instansi:</b> {html.escape(user.organization or '-')}\n"
         f"<b>Waktu:</b> {ts}\n"
         f"<b>ID:</b> <code>{html.escape(str(user.id))}</code>\n"
-        "<b>Status:</b> ⏳ MENUNGGU PERSETUJUAN"
+        "<b>Status:</b> ✅ AKTIF OTOMATIS (TANPA APPROVAL)"
     )
     markup = build_registration_review_markup(str(user.id))
     sent_any = False

@@ -78,7 +78,7 @@ class UserInfo(BaseModel):
     profession: str
     organization: str
     role: str = "user"
-    status: str = "pending"
+    status: str = "active"
     package_code: str | None = None
     package_name: str | None = None
     package_expires_at: str | None = None
@@ -174,7 +174,8 @@ def register(
         full_name=data.full_name,
         profession=data.profession,
         organization=data.organization,
-        status="pending",  # menunggu persetujuan admin
+        status="active",
+        last_login_at=utc_now(),
     )
     try:
         # Buat wallet dengan saldo Top Up awal 0 untuk setiap pendaftar baru.
@@ -195,8 +196,7 @@ def register(
         db.rollback()
         raise
 
-    # Token tetap diterbitkan agar user bisa cek status via /auth/me,
-    # TAPI chat diblokir selama status != active.
+    # Akun baru langsung aktif dan dapat langsung login setelah pendaftaran.
     token = create_access_token({"sub": user.id, "sv": user.token_version})
     return TokenResponse(access_token=token, user=build_user_info(db, user))
 

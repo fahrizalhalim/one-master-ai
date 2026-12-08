@@ -21,8 +21,8 @@ class User(Base):
     organization: Mapped[str] = mapped_column(String(255), default="")
     is_active: Mapped[bool] = mapped_column(default=True)
     role: Mapped[str] = mapped_column(String(20), default="user", index=True)
-    # Status persetujuan admin: pending / active / rejected
-    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    # Status akun: active / pending / rejected (aktif otomatis saat sign-up)
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)
     # Versi sesi untuk mencabut seluruh JWT akun secara serentak.
     token_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
