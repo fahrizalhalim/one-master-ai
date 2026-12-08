@@ -5,14 +5,37 @@ function getProfessionInfo(raw?: string | null) {
   const c = (raw || "").trim();
   const label = c && c.toLowerCase() !== "umum" ? c : "Profesional & Umum";
   const l = c.toLowerCase();
-  if (/(dosen|guru|mahasiswa|pelajar|peneliti|instruktur|kepala sekolah|kependidikan)/.test(l)) {
+
+  if (/(mahasiswa|pelajar)/.test(l)) {
     return {
       label,
-      tagline: `Mempercepat riset, penyusunan materi ajar, dan penulisan akademik bagi ${label}.`,
+      tagline: `Membantu riset tugas kuliah, penyusunan makalah/skripsi, dan pemahaman materi belajar bagi ${label}.`,
       points: [
-        "Menyusun bahan ajar, RPS/silabus, modul praktikum, hingga kerangka karya ilmiah dan sitasi terstruktur.",
+        "Menyusun kerangka makalah, proposal penelitian, laporan praktikum, hingga skripsi/tugas akhir dengan sitasi ilmiah yang rapi.",
+        "Merangkum materi kuliah, jurnal PDF, dan modul pelajaran menjadi catatan belajar atau slide presentasi (PPTX/DOCX) siap pakai.",
+        "Berlatih tanya-jawab konsep sulit dan mengakses asisten belajar cepat lewat Bot Telegram maupun Web kapan saja.",
+      ],
+    };
+  }
+  if (/peneliti/.test(l)) {
+    return {
+      label,
+      tagline: `Mempercepat tinjauan literatur, sintesis jurnal, dan penulisan publikasi ilmiah bagi ${label}.`,
+      points: [
+        "Melakukan sintesis literature review, menyusun kerangka artikel jurnal, serta merapikan struktur metodologi penelitian.",
+        "Mengekstrak temuan utama dari berbagai referensi PDF/Word di workspace pribadi ke dalam tabel perbandingan dan laporan siap unduh.",
+        "Akses cepat melalui Bot Telegram dan perintah / untuk mendukung riset dari mana saja.",
+      ],
+    };
+  }
+  if (/(dosen|guru|instruktur|kepala sekolah|kependidikan)/.test(l)) {
+    return {
+      label,
+      tagline: `Mempercepat riset, penyusunan perangkat ajar, dan penulisan akademik bagi ${label}.`,
+      points: [
+        "Menyusun bahan ajar, RPS/silabus, modul praktikum, bank soal evaluasi, hingga kerangka karya ilmiah dan sitasi terstruktur.",
         "Merangkum jurnal PDF & Word di workspace pribadi serta mengekspor dokumen DOCX, PPTX, dan PDF siap pakai.",
-        "Akses cepat lewat Bot Telegram & perintah / untuk membantu penyusunan materi kapan saja.",
+        "Akses cepat lewat Bot Telegram & perintah / untuk membantu penyusunan materi perkuliahan maupun kelas kapan saja.",
       ],
     };
   }
@@ -171,7 +194,7 @@ export function NewUserOnboarding({
           <div className="mt-3 flex items-center gap-1.5">
             <Link
               href="/telegram"
-              className="inline-flex flex-1 items-center justify-center rounded-xl border border-gray-700 bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-gray-200 transition hover:border-gray-600 hover:text-white"
+              className="inline-flex flex-1 items-center justify-center rounded-xl border border-gray-700 bg-neutral-900 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium text-gray-200 transition hover:border-gray-600 hover:text-white"
             >
               Hubungkan
             </Link>
@@ -179,7 +202,7 @@ export function NewUserOnboarding({
               href="https://t.me/OMAI_user_Bot"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center justify-center rounded-xl border border-gray-800 bg-neutral-950 px-2.5 py-1.5 text-xs font-medium text-sky-300 transition hover:bg-neutral-900"
+              className="inline-flex items-center justify-center rounded-xl border border-gray-800 bg-neutral-950 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium text-sky-300 transition hover:bg-neutral-900"
             >
               Bot ↗
             </a>
@@ -199,14 +222,14 @@ export function NewUserOnboarding({
           <div className="mt-3 flex items-center gap-1.5">
             <Link
               href="/automation"
-              className="inline-flex flex-1 items-center justify-center rounded-xl border border-gray-700 bg-neutral-900 px-2.5 py-1.5 text-xs font-medium text-gray-200 transition hover:border-gray-600 hover:text-white"
+              className="inline-flex flex-1 items-center justify-center rounded-xl border border-gray-700 bg-neutral-900 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium text-gray-200 transition hover:border-gray-600 hover:text-white"
             >
               Otomasi
             </Link>
             <button
               type="button"
               onClick={onStartChat}
-              className="inline-flex items-center justify-center rounded-xl border border-gray-800 bg-neutral-950 px-2.5 py-1.5 text-xs font-medium text-gray-300 transition hover:bg-neutral-900 hover:text-white"
+              className="inline-flex items-center justify-center rounded-xl border border-gray-800 bg-neutral-950 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium text-gray-300 transition hover:bg-neutral-900 hover:text-white"
             >
               Mulai Chat
             </button>
