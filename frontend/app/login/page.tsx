@@ -42,6 +42,12 @@ export default function LoginPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  function switchMode(nextMode: "login" | "register") {
+    setMode(nextMode);
+    setError(null);
+    setNotice(null);
+  }
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -69,7 +75,7 @@ export default function LoginPage() {
     } catch {
       setError(
         mode === "login"
-          ? "Invalid User or Password"
+          ? "Email atau password tidak valid."
           : "Tidak dapat terhubung ke server."
       );
     } finally {
@@ -84,25 +90,68 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="flex min-h-[100dvh] items-center justify-center bg-black px-4 py-4 text-white">
-      <section className="w-full max-w-md rounded-2xl border border-neutral-800 bg-transparent px-5 pt-0 pb-5 shadow-2xl sm:px-8 sm:pt-0 sm:pb-5">
-        <div className="relative top-5 mb-7 aspect-[16/9] overflow-hidden">
+    <main className="relative flex min-h-[100dvh] flex-col items-center justify-center overflow-x-hidden bg-black px-4 py-8 text-gray-100">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute top-1/2 left-1/2 h-[420px] w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[radial-gradient(circle,rgba(16,185,129,0.10)_0%,rgba(6,182,212,0.06)_45%,transparent_72%)] blur-2xl"
+      />
+
+      <section className="relative z-10 w-full max-w-[430px] rounded-2xl border border-gray-800/90 bg-neutral-950/95 px-6 pt-6 pb-6 shadow-[0_24px_60px_rgba(0,0,0,0.85)] sm:px-8 sm:pt-7 sm:pb-7">
+        {/* Logo dengan pendar lembut menyatu */}
+        <div className="relative mx-auto mb-5 flex h-24 w-full max-w-[300px] items-center justify-center sm:h-28">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-4 inset-y-2 rounded-full bg-[radial-gradient(ellipse_at_center,rgba(34,211,238,0.16)_0%,rgba(16,185,129,0.10)_50%,transparent_75%)] blur-xl"
+          />
           <img
             src="/qris/AIku.jpg"
             alt="Logo ONE MASTER AI"
-            className="h-full w-full object-contain"
+            className="relative z-10 h-full w-full object-contain mix-blend-lighten"
           />
         </div>
 
-        {mode === "register" && (
-          <div className="mb-5">
-            <p className="mb-4 text-center text-sm text-neutral-400">
-              Buat akun ONE MASTER AI
-            </p>
-          </div>
-        )}
+        {/* Capsule Tab Switcher: Masuk | Daftar */}
+        <div
+          role="tablist"
+          aria-label="Pilih mode akses"
+          className="mb-5 grid grid-cols-2 rounded-xl border border-gray-800 bg-black/80 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "login"}
+            onClick={() => switchMode("login")}
+            className={`flex min-h-10 items-center justify-center gap-2 rounded-lg text-sm font-medium transition-all ${
+              mode === "login"
+                ? "border border-gray-700/80 bg-neutral-900 text-white shadow-sm"
+                : "text-gray-400 hover:text-gray-200"
+            }`}
+          >
+            <span>Masuk</span>
+            {mode === "login" && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]" />
+            )}
+          </button>
 
-        <form onSubmit={submit} className="space-y-4">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "register"}
+            onClick={() => switchMode("register")}
+            className={`flex min-h-10 items-center justify-center gap-2 rounded-lg text-sm font-medium transition-all ${
+              mode === "register"
+                ? "border border-gray-700/80 bg-neutral-900 text-white shadow-sm"
+                : "text-gray-400 hover:text-gray-200"
+            }`}
+          >
+            <span>Daftar</span>
+            {mode === "register" && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]" />
+            )}
+          </button>
+        </div>
+
+        <form onSubmit={submit} className="space-y-3.5">
           {mode === "register" && (
             <>
               <Field
@@ -114,7 +163,7 @@ export default function LoginPage() {
               />
 
               <label className="block">
-                <span className="mb-2 block text-sm text-neutral-300">
+                <span className="mb-1.5 block text-xs font-medium text-gray-300">
                   Profesi
                 </span>
                 <input
@@ -124,7 +173,7 @@ export default function LoginPage() {
                   onChange={(e) => setProfession(e.target.value)}
                   placeholder="Pilih atau ketik profesi"
                   autoComplete="off"
-                  className="w-full rounded-lg border border-neutral-700 bg-transparent px-4 py-3 text-base text-white outline-none transition placeholder:text-neutral-600 sm:text-sm focus:border-neutral-400"
+                  className="w-full rounded-xl border border-gray-800 bg-black/80 px-3.5 py-2.5 text-base text-white outline-none transition placeholder:text-gray-600 sm:text-sm focus:border-emerald-500/60 focus:ring-1 focus:ring-emerald-500/30"
                 />
                 <datalist id="profession-options">
                   {PROFESSION_OPTIONS.map((item) => (
@@ -137,7 +186,7 @@ export default function LoginPage() {
                 label="Organisasi"
                 value={organization}
                 onChange={setOrganization}
-                placeholder="Nama organisasi (opsional)"
+                placeholder="Nama instansi/perusahaan (opsional)"
               />
             </>
           )}
@@ -152,7 +201,7 @@ export default function LoginPage() {
           />
 
           <label className="block">
-            <span className="mb-2 block text-sm text-neutral-300">
+            <span className="mb-1.5 block text-xs font-medium text-gray-300">
               Password
             </span>
 
@@ -167,22 +216,22 @@ export default function LoginPage() {
                     : "Masukkan password"
                 }
                 required
-                className="w-full rounded-lg border border-neutral-700 bg-transparent px-4 py-3 pr-12 text-base text-white outline-none transition placeholder:text-neutral-600 sm:text-sm focus:border-neutral-400"
+                className="w-full rounded-xl border border-gray-800 bg-black/80 px-3.5 py-2.5 pr-11 text-base text-white outline-none transition placeholder:text-gray-600 sm:text-sm focus:border-emerald-500/60 focus:ring-1 focus:ring-emerald-500/30"
               />
 
               <button
                 type="button"
                 onClick={() => setShowPassword((value) => !value)}
                 aria-label={showPassword ? "Sembunyikan password" : "Tampilkan password"}
-                className="absolute inset-y-0 right-0 flex items-center px-4 text-neutral-400 transition hover:text-white"
+                className="absolute inset-y-0 right-0 flex items-center px-3.5 text-gray-400 transition hover:text-emerald-300"
               >
                 {showPassword ? (
-                  <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.7">
+                  <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8">
                     <path d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8" />
                     <path d="M9.9 5.2A10.8 10.8 0 0112 5c5 0 8.5 4.5 9 7-.2 1-1 2.3-2.2 3.5M6.2 6.2C3.8 7.8 2.2 10.2 2 12c.5 2.5 4 7 10 7 1.1 0 2.1-.2 3-.5" />
                   </svg>
                 ) : (
-                  <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.7">
+                  <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8">
                     <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
                     <circle cx="12" cy="12" r="3" />
                   </svg>
@@ -192,23 +241,11 @@ export default function LoginPage() {
           </label>
 
           {mode === "login" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("register");
-                  setError(null);
-                  setNotice(null);
-                }}
-                className="min-h-11 rounded-lg border border-neutral-600 px-4 py-2.5 text-sm font-medium text-neutral-200 transition hover:border-white hover:text-white"
-              >
-                Daftar
-              </button>
-
+            <div className="flex justify-end pt-0.5">
               <button
                 type="button"
                 onClick={showForgotPasswordNotice}
-                className="min-h-11 px-2 py-2.5 text-sm text-neutral-400 transition hover:text-white"
+                className="text-xs text-gray-400 transition hover:text-emerald-300"
               >
                 Lupa password?
               </button>
@@ -216,13 +253,19 @@ export default function LoginPage() {
           )}
 
           {error && (
-            <p role="alert" className="rounded-lg border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+            <p
+              role="alert"
+              className="rounded-xl border border-red-900/80 bg-red-950/40 px-3.5 py-2 text-xs leading-relaxed text-red-300"
+            >
               {error}
             </p>
           )}
 
           {notice && (
-            <p role="status" className="rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-2 text-sm text-neutral-300">
+            <p
+              role="status"
+              className="rounded-xl border border-gray-800 bg-neutral-900/90 px-3.5 py-2 text-xs leading-relaxed text-gray-300"
+            >
               {notice}
             </p>
           )}
@@ -230,38 +273,26 @@ export default function LoginPage() {
           <button
             type="submit"
             disabled={busy}
-            className="min-h-12 w-full rounded-lg bg-sky-300 py-3 font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className="mt-1 min-h-11 w-full rounded-xl bg-emerald-400 py-2.5 text-sm font-semibold text-slate-950 shadow-[0_0_20px_rgba(52,211,153,0.22)] transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {busy
               ? "Memproses..."
               : mode === "login"
-                ? "Sign In"
-                : "Buat Akun"}
+                ? "Masuk"
+                : "Buat Akun & Masuk"}
           </button>
-
-          {mode === "register" && (
-            <button
-              type="button"
-              onClick={() => {
-                setMode("login");
-                setError(null);
-                setNotice(null);
-              }}
-              className="w-full py-2 min-h-11 px-2 py-2.5 text-sm text-neutral-400 transition hover:text-white"
-            >
-              Kembali ke Login
-            </button>
-          )}
         </form>
 
-        <p className="mt-7 text-center text-xs leading-relaxed text-neutral-500">
-          Satu asisten AI untuk berbagai kebutuhan Anda.
+        <p className="mt-5 text-center text-xs leading-relaxed text-gray-500">
+          {mode === "login"
+            ? "Satu asisten AI untuk berbagai kebutuhan Anda."
+            : "Akun baru langsung aktif tanpa menunggu persetujuan admin."}
         </p>
       </section>
 
-      <p className="absolute bottom-3 left-0 w-full px-3 text-center text-[11px] leading-relaxed text-neutral-500">
+      <footer className="relative z-10 mt-6 px-3 text-center text-[11px] leading-relaxed text-gray-500">
         Developed by: GMHTech | Fahrizal Halim | 2026
-      </p>
+      </footer>
     </main>
   );
 }
@@ -283,14 +314,14 @@ function Field({
 }) {
   return (
     <label className="block">
-      <span className="mb-2 block text-sm text-neutral-300">{label}</span>
+      <span className="mb-1.5 block text-xs font-medium text-gray-300">{label}</span>
       <input
         type={type}
         value={value}
         required={required}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className="w-full rounded-lg border border-neutral-700 bg-transparent px-4 py-3 text-base text-white outline-none transition placeholder:text-neutral-600 sm:text-sm focus:border-neutral-400"
+        className="w-full rounded-xl border border-gray-800 bg-black/80 px-3.5 py-2.5 text-base text-white outline-none transition placeholder:text-gray-600 sm:text-sm focus:border-emerald-500/60 focus:ring-1 focus:ring-emerald-500/30"
       />
     </label>
   );
