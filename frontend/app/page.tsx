@@ -228,6 +228,7 @@ export default function Home() {
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+  const [showAllSlash, setShowAllSlash] = useState(false);
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
@@ -706,17 +707,28 @@ export default function Home() {
                         {qp.label}
                       </button>
                     ))
-                  : SLASH_SUGGESTIONS.filter((item) => !item.adminOnly || user.role === "admin").map((item) => (
-                      <button
-                        key={item.cmd}
-                        type="button"
-                        onClick={() => void send(item.cmd)}
-                        title={item.desc}
-                        className="rounded-full border border-gray-800 bg-neutral-950 px-3.5 py-1.5 text-xs text-gray-300 transition-colors hover:border-gray-700 hover:bg-neutral-900 hover:text-white"
-                      >
-                        {item.cmd}
-                      </button>
-                    ))}
+                    : (() => {
+                        const avail = SLASH_SUGGESTIONS.filter((x) => !x.adminOnly || user.role === "admin");
+                        const top = ["/template", "/daftar_file", "/cari_file", "/folder", "/status"];
+                        const main = top.map((c) => avail.find((x) => x.cmd.trim() === c)).filter((x): x is (typeof avail)[number] => Boolean(x));
+                        const rest = avail.filter((x) => !top.includes(x.cmd.trim()));
+                        const shown = showAllSlash ? [...main, ...rest] : main;
+                        const cls = "rounded-full border border-gray-800 bg-neutral-950 px-3.5 py-1.5 text-xs text-gray-300 transition-colors hover:border-gray-700 hover:bg-neutral-900 hover:text-white";
+                        return (
+                          <>
+                            {shown.map((item) => (
+                              <button key={item.cmd} type="button" onClick={() => void send(item.cmd)} title={item.desc} className={cls}>
+                                {item.cmd}
+                              </button>
+                            ))}
+                            {rest.length > 0 && (
+                              <button type="button" onClick={() => setShowAllSlash((v) => !v)} className={cls.replace("text-gray-300", "text-gray-400")}>
+                                {showAllSlash ? "Ringkas" : `+${rest.length} lainnya`}
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
               </div>
             </div>
           </div>
