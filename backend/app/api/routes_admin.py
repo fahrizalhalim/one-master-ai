@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from app.core.config import (
     OPENAI_MODEL,
     TELEGRAM_WEBHOOK_BASE_URL,
@@ -2145,3 +2145,181 @@ def get_admin_monitoring_overview(
         raise HTTPException(status_code=403, detail="Akses khusus administrator.")
     from app.services.billing_automation_service import build_admin_monitoring_overview
     return build_admin_monitoring_overview(db)
+
+
+@router.post("/notif-telegram-webhook")
+async def omai_notif_telegram_webhook(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Webhook resmi OMAI Notifikasi (@OMAI_Notif_Bot) untuk persetujuan akun baru & perintah /pending."""
+    import html
+    import os
+    import secrets
+    import httpx
+    from app.services.registration_notification import build_registration_review_markup
+
+    expected_secret = (os.getenv("NOTIF_TELEGRAM_WEBHOOK_SECRET") or "").strip()
+    incoming_secret = (request.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
+    if expected_secret:
+        if not incoming_secret or not secrets.compare_digest(incoming_secret, expected_secret):
+            raise HTTPException(status_code=403, detail="Webhook secret OMAI Notifikasi tidak valid.")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON tidak valid.") from None
+
+    if not isinstance(payload, dict):
+        return {"ok": True}
+
+    bot_token = (os.getenv("NOTIF_TELEGRAM_BOT_TOKEN") or "").strip()
+    allowed_admins = {
+        x.strip()
+        for x in (os.getenv("NOTIF_TELEGRAM_ADMIN_CHAT_ID") or "").split(",")
+        if x.strip()
+    }
+    if not bot_token:
+        return {"ok": False, "reason": "bot_token_missing"}
+
+    async def _tg_call(client: httpx.AsyncClient, method: str, body: dict) -> dict:
+        try:
+            r = await client.post(f"https://api.telegram.org/bot{bot_token}/{method}", json=body)
+            return r.json()
+        except Exception:
+            return {"ok": False}
+
+    # 1. Tangani klik tombol inline Terima / Tolak akun baru
+    cb = payload.get("callback_query")
+    if isinstance(cb, dict):
+        cb_id = str(cb.get("id") or "")
+        cb_data = str(cb.get("data") or "")
+        sender_id = str((cb.get("from") or {}).get("id") or "")
+        msg = cb.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or "")
+        message_id = msg.get("message_id")
+
+        async with httpx.AsyncClient(timeout=15) as client:
+            if sender_id not in allowed_admins and chat_id not in allowed_admins:
+                await _tg_call(client, "answerCallbackQuery", {
+                    "callback_query_id": cb_id,
+                    "text": "⛔ Akses ditolak: hanya Administrator OMAI.",
+                    "show_alert": True,
+                })
+                return {"ok": True, "unauthorized": True}
+
+            if cb_data.startswith("omai_reg:"):
+                parts = cb_data.split(":", 2)
+                action = parts[1] if len(parts) > 1 else ""
+                target_uid = parts[2].strip() if len(parts) > 2 else ""
+
+                if action not in {"approve", "reject"} or not target_uid:
+                    await _tg_call(client, "answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": "Format aksi persetujuan akun tidak valid.",
+                        "show_alert": True,
+                    })
+                    return {"ok": True, "invalid_action": True}
+
+                target = db.get(User, target_uid)
+                ts_wit = wit_now().strftime("%d-%m-%Y %H:%M:%S WIT")
+                if target is None:
+                    alert_text = "⚠️ Data pendaftar tidak ditemukan."
+                    status_banner = f"\n\n⚠️ <b>TIDAK DITEMUKAN</b> ({ts_wit})"
+                elif target.role == "admin":
+                    alert_text = "ℹ️ Akun ini adalah Administrator."
+                    status_banner = f"\n\nℹ️ <b>AKUN ADMIN</b> ({ts_wit})"
+                elif target.status == "active" and action == "approve":
+                    alert_text = "ℹ️ Akun ini sudah berstatus aktif."
+                    status_banner = f"\n\n✅ <b>SUDAH AKTIF</b> ({ts_wit})"
+                elif target.status == "rejected" and action == "reject":
+                    alert_text = "ℹ️ Akun ini sudah berstatus ditolak."
+                    status_banner = f"\n\n❌ <b>SUDAH DITOLAK</b> ({ts_wit})"
+                else:
+                    if action == "approve":
+                        target.status = "active"
+                        target.is_active = True
+                        alert_text = "✅ Akun pendaftar disetujui & diaktifkan!"
+                        status_banner = f"\n\n✅ <b>DISETUJUI & AKTIF</b> ({ts_wit})"
+                    else:
+                        target.status = "rejected"
+                        target.is_active = False
+                        alert_text = "❌ Permohonan akun ditolak."
+                        status_banner = f"\n\n❌ <b>DITOLAK</b> ({ts_wit})"
+                    db.commit()
+
+                await _tg_call(client, "answerCallbackQuery", {
+                    "callback_query_id": cb_id,
+                    "text": alert_text,
+                    "show_alert": True,
+                })
+
+                if chat_id and message_id:
+                    orig_text = str(msg.get("text") or "")
+                    updated_text = orig_text.replace("⏳ MENUNGGU PERSETUJUAN", "").rstrip() + status_banner
+                    await _tg_call(client, "editMessageText", {
+                        "chat_id": int(chat_id),
+                        "message_id": message_id,
+                        "text": updated_text[:3900],
+                        "parse_mode": "HTML",
+                        "reply_markup": {"inline_keyboard": []},
+                    })
+                return {"ok": True, "action": action, "user_id": target_uid}
+
+    # 2. Tangani perintah /start, /help, dan /pending dari Admin
+    message = payload.get("message")
+    if isinstance(message, dict):
+        chat_id = str((message.get("chat") or {}).get("id") or "")
+        sender_id = str((message.get("from") or {}).get("id") or "")
+        text_cmd = str(message.get("text") or "").strip()
+
+        if sender_id in allowed_admins or chat_id in allowed_admins:
+            async with httpx.AsyncClient(timeout=15) as client:
+                if text_cmd.startswith("/pending"):
+                    pendings = (
+                        db.query(User)
+                        .filter(User.status == "pending")
+                        .order_by(User.created_at.asc())
+                        .limit(10)
+                        .all()
+                    )
+                    if not pendings:
+                        await _tg_call(client, "sendMessage", {
+                            "chat_id": int(chat_id),
+                            "text": "✅ Tidak ada permohonan akun baru yang menunggu persetujuan saat ini.",
+                        })
+                    else:
+                        for u in pendings:
+                            ts_reg = u.created_at.strftime("%d-%m-%Y %H:%M UTC") if u.created_at else "-"
+                            card = (
+                                "🆕 <b>PERMOHONAN AKUN BARU OM AI</b>\n\n"
+                                f"<b>Nama:</b> {html.escape(u.full_name or '-')}\n"
+                                f"<b>Email:</b> {html.escape(u.email or '-')}\n"
+                                f"<b>Profesi:</b> {html.escape(u.profession or '-')}\n"
+                                f"<b>Instansi:</b> {html.escape(u.organization or '-')}\n"
+                                f"<b>Daftar:</b> {ts_reg}\n"
+                                f"<b>ID:</b> <code>{html.escape(str(u.id))}</code>\n"
+                                "<b>Status:</b> ⏳ MENUNGGU PERSETUJUAN"
+                            )
+                            await _tg_call(client, "sendMessage", {
+                                "chat_id": int(chat_id),
+                                "text": card,
+                                "parse_mode": "HTML",
+                                "reply_markup": build_registration_review_markup(str(u.id)),
+                            })
+                    return {"ok": True, "command": "pending", "count": len(pendings)}
+
+                if text_cmd.startswith("/start") or text_cmd.startswith("/help"):
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": (
+                            "🔔 <b>OMAI Notifikasi Aktif</b>\n\n"
+                            "Bot ini mengirim alert sistem, peringatan kuota LLM, dan permohonan akun baru.\n"
+                            "Perintah admin:\n"
+                            "• /pending — Tampilkan daftar akun baru yang menunggu persetujuan."
+                        ),
+                        "parse_mode": "HTML",
+                    })
+                    return {"ok": True, "command": "help"}
+
+    return {"ok": True}
