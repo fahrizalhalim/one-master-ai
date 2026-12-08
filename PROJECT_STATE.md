@@ -9,3 +9,6 @@
   - `backend/app/services/telegram_monitor_service.py`: Alert sistem & monitoring terpusat ke `@OMAI_Notif_Bot` (`NOTIF_TELEGRAM_BOT_TOKEN`).
   - `backend/app/services/topup_notification.py` & `backend/app/api/routes_topup.py`: Persetujuan Top Up inline langsung via webhook **OMAI Pay** (`@OmAIpay_Bot`) di `/api/v1/topup/telegram-webhook`.
 - **Perintah Deploy Wajib:** `/home/ubuntu/baselines/verify_no_downgrade.sh && cd /home/ubuntu/one-master-ai && docker compose up -d --build`
+
+## Pembaruan Inkremental di Atas Baseline
+- **Standardisasi Compiler & Dry-Run Automasi n8n** (`backend/app/services/automation_builder.py`, `backend/app/api/routes_telegram_central.py`): perbaikan sintaks node `Format Telegram`, toleransi SSL/timeout & `onError: continueRegularOutput` pada node `httpRequest`/`rssFeedRead`/`code`, konversi parameter URL dinamis (`_render_n8n_url`), penyaringan portal tertutup (`lpse.*.go.id`, dll.), serta fungsi standar `run_workflow_dry_run` (terverifikasi `ok=True, live=True` pada pola tiket `AUTO-51543C`).

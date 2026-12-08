@@ -66,6 +66,9 @@ async def generate_plan_with_ai(prompt_text: str, pref: str) -> dict[str, Any]:
         'http={method:"GET|POST",url:"https://...",body_json:""}, ai={system_prompt:"...",user_prompt:"{{prev_data}} {{topik}}"}, '
         'code={js_code:"return [{json:{message: String($json.message || \'\')}}];"}, telegram={template:"{{message}}"}. '
         'Output step ai SELALU berada di $json.message (jangan gunakan nama field lain seperti $json.rangkuman). '
+        'Jangan pernah men-scrape portal tertutup/AJAX/CAPTCHA (seperti lpse.*.go.id, scholar.google.com, researchgate.net, linkedin.com, instagram.com) sebagai sumber utama; '
+        'gunakan API JSON publik atau Google News RSS (https://news.google.com/rss/search?q=KATA_KUNCI&hl=id&gl=ID&ceid=ID:id) agar 100% lolos Dry-Run n8n. '
+        'Pada step code, tangani input kosong dengan aman dan wajib kembalikan array [{json: {message: "...", ...}}] dengan field message terisi. '
         'Jangan gunakan heading # atau garis pemisah --- pada output teks; gunakan penomoran rapi (1. Judul) dengan poin menjorok. '
         'Gunakan delivery_mode="async_telegram" jika ada jeda wait atau kirim Telegram.'
     )
@@ -91,6 +94,26 @@ async def generate_plan_with_ai(prompt_text: str, pref: str) -> dict[str, Any]:
         return parsed
     except Exception:
         raise HTTPException(status_code=502, detail="Format rencana AI tidak valid.") from None
+
+def _render_n8n_url(raw_url: str) -> str:
+    """Konversi placeholder {{param}} pada URL menjadi ekspresi n8n dinamis."""
+    u = raw_url.strip()
+    if "{{" not in u:
+        return u
+    parts: list[str] = []
+    pos = 0
+    for m in re.finditer(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}", u):
+        if m.start() > pos:
+            parts.append(json.dumps(u[pos:m.start()]))
+        k = m.group(1)
+        parts.append(
+            f"encodeURIComponent(String(($('Webhook').item.json.body || {{}})[{json.dumps(k)}] ?? $json[{json.dumps(k)}] ?? ''))"
+        )
+        pos = m.end()
+    if pos < len(u):
+        parts.append(json.dumps(u[pos:]))
+    return "={{ " + " + ".join(parts) + " }}"
+
 
 def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str, ack_message: str, steps: list[BuilderStep]) -> dict[str, Any]:
     nodes, conns, x_pos = [], {}, 220
@@ -131,25 +154,34 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
             n = add_node(label, "n8n-nodes-base.wait", 1.1, {"resume": "timeInterval", "amount": amt, "unit": unit}, {"webhookId": str(uuid.uuid4())})
             link(prev, n); prev = n
         elif step.type == "rss":
-            url = str(cfg.get("url") or "https://news.google.com/rss?hl=id&gl=ID&ceid=ID:id").strip()
+            url = _render_n8n_url(str(cfg.get("url") or "https://news.google.com/rss?hl=id&gl=ID&ceid=ID:id"))
             mx = max(1, min(int(cfg.get("max_items", 10) or 10), 30))
-            n1 = add_node(label, "n8n-nodes-base.rssFeedRead", 1.1, {"url": url, "options": {}})
+            n1 = add_node(label, "n8n-nodes-base.rssFeedRead", 1.1, {"url": url, "options": {}}, {"onError": "continueRegularOutput"})
             n2 = add_node(f"Batasi {mx}", "n8n-nodes-base.limit", 1, {"maxItems": mx})
             n3 = add_node("Gabung List", "n8n-nodes-base.aggregate", 1, {"aggregate": "aggregateAllItemData", "destinationFieldName": "items", "options": {}})
             link(prev, n1); link(n1, n2); link(n2, n3); prev = n3
         elif step.type == "http":
             m = str(cfg.get("method") or "GET").upper()
             m = m if m in ("GET", "POST", "PUT", "PATCH", "DELETE") else "GET"
-            url = str(cfg.get("url") or "").strip()
-            if "api.openalex.org" in url and "mailto=" not in url:
-                url += ("&" if "?" in url else "?") + "mailto=admin@gamalama-mht.my.id"
-            if not url:
+            raw_u = str(cfg.get("url") or "").strip()
+            if "api.openalex.org" in raw_u and "mailto=" not in raw_u:
+                raw_u += ("&" if "?" in raw_u else "?") + "mailto=admin@gamalama-mht.my.id"
+            if not raw_u:
                 raise HTTPException(status_code=422, detail=f"URL pada '{label}' wajib diisi.")
-            p: dict[str, Any] = {"method": m, "url": url, "options": {}}
+            url = _render_n8n_url(raw_u)
+            p: dict[str, Any] = {
+                "method": m,
+                "url": url,
+                "options": {
+                    "allowUnauthorizedCerts": True,
+                    "timeout": 15000,
+                    "response": {"response": {"neverError": True}},
+                },
+            }
             b = str(cfg.get("body_json") or "").strip()
             if m != "GET" and b:
                 p.update({"sendBody": True, "specifyBody": "json", "jsonBody": b if b.startswith("=") else f"={b}"})
-            n = add_node(label, "n8n-nodes-base.httpRequest", 4.2, p)
+            n = add_node(label, "n8n-nodes-base.httpRequest", 4.2, p, {"onError": "continueRegularOutput"})
             link(prev, n); prev = n
         elif step.type == "ai":
             ai_base, ai_key, ai_model = get_llm_credentials()
@@ -188,7 +220,7 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
             link(prev, n1); link(n1, n2); link(n2, n3); prev = n3
         elif step.type == "code":
             js = str(cfg.get("js_code") or "return [{ json: { message: 'Selesai', data: $input.first().json } }];")
-            n = add_node(label, "n8n-nodes-base.code", 2, {"jsCode": js})
+            n = add_node(label, "n8n-nodes-base.code", 2, {"jsCode": js}, {"onError": "continueRegularOutput"})
             link(prev, n); prev = n
         elif step.type == "telegram":
             if not OMAI_TELEGRAM_BOT_TOKEN:
@@ -277,25 +309,25 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
                 "  return v == null ? '' : String(v);",
                 '});',
                 "if (!t.trim()) t = String(cur.message || cur.text || 'Otomatisasi selesai.');",
-                'function safeCutTelegramHtml(h, maxLen) {',
-'  if (h.length <= maxLen) return h;',
-'  const sep = \"\n\n──────────────\n\n\";',
-'  const parts = h.split(sep);',
-'  let acc = \"\";',
-'  for (const part of parts) {',
-'    const cand = acc ? (acc + sep + part) : part;',
-'    if (cand.length > maxLen) break;',
-'    acc = cand;',
-'  }',
-'  let out = acc || h.slice(0, maxLen).replace(/<[^>]*$/, \"\");',
-'  const openBq = (out.match(/<blockquote>/g) || []).length;',
-'  const closeBq = (out.match(/<\/blockquote>/g) || []).length;',
-'  if (openBq > closeBq) out += \"</blockquote>\";',
-'  const openB = (out.match(/<b>/g) || []).length;',
-'  const closeB = (out.match(/<\/b>/g) || []).length;',
-'  if (openB > closeB) out += \"</b>\";',
-'  return out;',
-'}',
+r'function safeCutTelegramHtml(h, maxLen) {',
+r'  if (h.length <= maxLen) return h;',
+r'  const sep = "\n\n──────────────\n\n";',
+r'  const parts = h.split(sep);',
+r'  let acc = "";',
+r'  for (const part of parts) {',
+r'    const cand = acc ? (acc + sep + part) : part;',
+r'    if (cand.length > maxLen) break;',
+r'    acc = cand;',
+r'  }',
+r'  let out = acc || h.slice(0, maxLen).replace(/<[^>]*$/, "");',
+r'  const openBq = (out.match(/<blockquote>/g) || []).length;',
+r'  const closeBq = (out.match(/<\/blockquote>/g) || []).length;',
+r'  if (openBq > closeBq) out += "</blockquote>";',
+r'  const openB = (out.match(/<b>/g) || []).length;',
+r'  const closeB = (out.match(/<\/b>/g) || []).length;',
+r'  if (openB > closeB) out += "</b>";',
+r'  return out;',
+r'}',
 'const formatted = formatTelegramHtml(t);',
 'const safeText = safeCutTelegramHtml(formatted, 3900);',
 'const targetChat = wb.telegram_chat_id || wb.chat_id;',
@@ -392,3 +424,47 @@ async def create_workflow_service(payload: AutomationBuildRequest, admin_id: str
         db.rollback()
         raise HTTPException(500, "Gagal menyimpan ke Registry OM.AI.") from None
     return wf, is_live
+
+
+async def run_workflow_dry_run(wf: Any, admin_chat_id: str, timeout_seconds: int = 45) -> tuple[bool, str]:
+    """Standar validasi Dry-Run workflow n8n dengan input sampel otomatis."""
+    from app.services.n8n_service import execute_webhook
+
+    sample_payload: dict[str, Any] = {
+        "telegram_chat_id": str(admin_chat_id),
+        "chat_id": str(admin_chat_id),
+        "dry_run": True,
+    }
+    schema = getattr(wf, "input_schema", None) or {}
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if isinstance(props, dict):
+        for field_name, meta in props.items():
+            if field_name in sample_payload:
+                continue
+            ftype = (meta or {}).get("type", "string") if isinstance(meta, dict) else "string"
+            low = field_name.lower()
+            if ftype == "number":
+                sample_payload[field_name] = 5
+            elif ftype == "boolean":
+                sample_payload[field_name] = True
+            elif any(k in low for k in ("kota", "city", "lokasi", "wilayah")):
+                sample_payload[field_name] = "Ternate"
+            elif any(k in low for k in ("kunci", "query", "topik", "topic", "cari", "search")):
+                sample_payload[field_name] = "konstruksi"
+            else:
+                sample_payload[field_name] = "contoh"
+
+    try:
+        dry_res = await execute_webhook(
+            str(wf.webhook_path),
+            sample_payload,
+            timeout_seconds=timeout_seconds,
+        )
+    except Exception as exc:
+        return False, str(exc)
+
+    flat_res = str(dry_res)
+    for marker in ("ENOTFOUND", "AI tidak membalas", "ECONNREFUSED", "SyntaxError", "Workflow could not be started"):
+        if marker in flat_res:
+            return False, f"Respons mengandung galat eksekusi ({marker}): {flat_res[:240]}"
+    return True, ""

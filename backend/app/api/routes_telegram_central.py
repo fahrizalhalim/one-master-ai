@@ -6181,7 +6181,7 @@ async def _preview_refined_automation_proposal(
         "node n8n OM.AI (Webhook -> [Respond Konfirmasi jika async] -> RSS / HTTP / AI / Code -> Output).\n"
         "Aturan wajib:\n"
         "1. Jika pengguna menyebut situs tertutup/ber-captcha yang gagal diakses HTTP request "
-        "(seperti scholar.google.com, researchgate.net, linkedin.com, instagram.com), ganti otomatis "
+        "(seperti lpse.*.go.id, scholar.google.com, researchgate.net, linkedin.com, instagram.com), ganti otomatis "
         "dengan API/RSS publik yang terbuka dan lolos Dry-Run n8n:\n"
         "   - Publikasi ilmiah/penelitian dosen: OpenAlex API "
         "(https://api.openalex.org/works?search=KATA_KUNCI&per-page=5) atau Crossref API "
@@ -6614,24 +6614,11 @@ async def automation_admin_telegram_webhook(
                     )
                     wf, is_live = await create_workflow_service(build_req, owner_uid, db)
 
-                    # Validasi Dry-Run otomatis sebelum dinyatakan lolos
-                    from app.services.n8n_service import execute_webhook, n8n_api_request
+                    # Validasi Dry-Run otomatis terstandar sebelum dinyatakan lolos
+                    from app.services.automation_builder import run_workflow_dry_run
+                    from app.services.n8n_service import n8n_api_request
 
-                    dry_ok = False
-                    dry_err = ""
-                    try:
-                        dry_res = await execute_webhook(
-                            str(wf.webhook_path),
-                            {"telegram_chat_id": str(admin_chat_id), "dry_run": True},
-                            timeout_seconds=45,
-                        )
-                        flat_res = str(dry_res)
-                        if any(bad in flat_res for bad in ("ENOTFOUND", "AI tidak membalas", "ECONNREFUSED")):
-                            dry_err = f"Respons mengandung galat sumber data: {flat_res[:240]}"
-                        else:
-                            dry_ok = True
-                    except Exception as dry_exc:
-                        dry_err = str(dry_exc)
+                    dry_ok, dry_err = await run_workflow_dry_run(wf, str(admin_chat_id), timeout_seconds=45)
 
                     if not dry_ok:
                         n8n_bad_id = str(getattr(wf, "n8n_workflow_id", "") or "").strip()
