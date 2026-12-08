@@ -662,13 +662,16 @@ export default function Home() {
           </div>
 
           <div className="flex items-center gap-2 text-xs text-gray-400">
-           <Link
-             href="/telegram"
-             className="inline-flex items-center gap-1.5 rounded-lg border border-gray-800 bg-neutral-950 px-2.5 py-1 text-[11px] font-medium text-gray-200 hover:bg-gray-900"
-           >
-             <TelegramIcon className="h-3.5 w-3.5" />
-             <span>Telegram</span>
-           </Link>
+              <a
+                href="https://t.me/OMAI_user_Bot"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Buka Bot Telegram User (@OMAI_user_Bot)"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-gray-800 bg-neutral-950 px-2.5 py-1 text-[11px] font-medium text-gray-200 hover:bg-gray-900"
+              >
+                <span>Bot</span>
+                <TelegramIcon className="h-3.5 w-3.5" />
+              </a>
             {quota && (
               <span>
                 {quota.unlimited || user?.role === "admin"
