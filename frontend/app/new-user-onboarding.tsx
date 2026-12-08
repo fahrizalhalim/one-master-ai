@@ -119,7 +119,7 @@ export function NewUserOnboarding({
   const info = getProfessionInfo(profession);
 
   return (
-    <div className="mb-6 space-y-4">
+    <div className="mb-5 space-y-3.5 sm:mb-6 sm:space-y-4">
       <div className="text-center">
         <div className="mb-3 inline-flex max-w-full items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-1 text-xs font-medium text-emerald-300">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
@@ -127,7 +127,7 @@ export function NewUserOnboarding({
             {timeGreeting}{displayName ? `, ${displayName}` : ""} · Akun Baru Aktif
           </span>
         </div>
-        <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+        <h2 className="text-xl font-semibold tracking-tight text-white sm:text-3xl">
           Selamat datang di ONE MASTER AI{displayName ? `, ${displayName}` : ""}!
         </h2>
         <p className="mx-auto mt-2 max-w-2xl text-xs leading-relaxed text-gray-400 sm:text-sm">
@@ -137,7 +137,7 @@ export function NewUserOnboarding({
         </p>
       </div>
 
-      <div className="rounded-2xl border border-gray-800 bg-neutral-950/90 p-4 sm:p-5">
+      <div className="rounded-2xl border border-gray-800 bg-neutral-950/90 p-3.5 sm:p-5">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-950/30 text-xs text-emerald-300">
@@ -162,7 +162,7 @@ export function NewUserOnboarding({
         </ul>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 sm:gap-3">
         <div className="flex flex-col justify-between rounded-2xl border border-emerald-500/30 bg-neutral-950/90 p-3.5">
           <div>
             <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
@@ -191,7 +191,7 @@ export function NewUserOnboarding({
               Tautkan akun Anda dengan <span className="text-gray-200">@OMAI_user_Bot</span> untuk chat AI dan kelola file dari Telegram.
             </p>
           </div>
-          <div className="mt-3 flex items-center gap-1.5">
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
             <Link
               href="/telegram"
               className="inline-flex flex-1 items-center justify-center rounded-xl border border-gray-700 bg-neutral-900 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium text-gray-200 transition hover:border-gray-600 hover:text-white"
@@ -219,7 +219,7 @@ export function NewUserOnboarding({
               Gunakan perintah cepat (<span className="text-gray-200">/template</span>, <span className="text-gray-200">/daftar_file</span>) dan jadwalkan alur kerja otomatis.
             </p>
           </div>
-          <div className="mt-3 flex items-center gap-1.5">
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
             <Link
               href="/automation"
               className="inline-flex flex-1 items-center justify-center rounded-xl border border-gray-700 bg-neutral-900 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium text-gray-200 transition hover:border-gray-600 hover:text-white"
