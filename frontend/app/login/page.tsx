@@ -202,7 +202,7 @@ export default function LoginPage() {
                 }}
                 className="min-h-11 rounded-lg border border-neutral-600 px-4 py-2.5 text-sm font-medium text-neutral-200 transition hover:border-white hover:text-white"
               >
-                Sign Up
+                Daftar
               </button>
 
               <button
