@@ -673,13 +673,21 @@ export default function Home() {
                 <span>Bot</span>
                 <TelegramIcon className="h-3.5 w-3.5" />
               </a>
-            {quota && (
-              <span>
-                {quota.unlimited || user?.role === "admin"
-                  ? "Saldo Token = Tanpa batas"
-                  : `Saldo Token = ${(quota.topup_balance ?? 0).toLocaleString("id-ID")}`}
-              </span>
-            )}
+              {quota &&
+                (quota.unlimited || user?.role === "admin" ? (
+                  <div title="Kuota & Saldo Token Tanpa Batas" className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-neutral-950 px-2.5 py-1 text-[11px]">
+                    <svg className="h-3.5 w-3.5 shrink-0 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5"/></svg>
+                    <span className="hidden text-gray-400 sm:inline">Saldo</span>
+                    <span className="font-semibold text-emerald-400">Tanpa batas</span>
+                  </div>
+                ) : (
+                  <Link href="/topup" title="Klik untuk Top-up Saldo Token" className="group inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-neutral-950 px-2.5 py-1 text-[11px] transition-colors hover:border-emerald-400/50 hover:bg-emerald-950/20">
+                    <svg className="h-3.5 w-3.5 shrink-0 text-emerald-400 transition-transform group-hover:scale-105" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5"/></svg>
+                    <span className="hidden text-gray-400 sm:inline">Saldo</span>
+                    <span className="font-semibold tabular-nums text-emerald-300">{(quota.topup_balance ?? 0).toLocaleString("id-ID")}</span>
+                    <span className="text-[10px] font-medium text-emerald-500/80">token</span>
+                  </Link>
+                ))}
           </div>
         </header>
 
