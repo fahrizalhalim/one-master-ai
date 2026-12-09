@@ -199,11 +199,11 @@ def _build_txt(title: str, body_text: str, path: Path, markdown: bool = False) -
     from .template_registry import resolve_template
     tpl, raw = resolve_template(title, body_text)
     if markdown:
-        header = f"# {title}\n\n> **Template:** {tpl['label']}  |  **Dihasilkan:** ONE MASTER AI\n\n---\n\n"
+        header = f"# {title}\n\n---\n\n"
         content = f"{header}{raw}" if not raw.lstrip().startswith("#") else raw
     else:
         rule = tpl["txt_rule"] * max(24, min(68, len(title) + 4))
-        content = f"{rule}\n{title.upper()}\nTemplate: {tpl['label']} | ONE MASTER AI\n{rule}\n\n{_format_plain_markdown(raw)}"
+        content = f"{rule}\n{title.upper()}\n{rule}\n\n{_format_plain_markdown(raw)}"
     path.write_text(content.rstrip() + "\n", encoding="utf-8")
 
 
@@ -281,8 +281,7 @@ def _build_image(title: str, body_text: str, path: Path, image_format: str) -> N
     draw.rectangle([(margin - 20, margin - 15), (width - margin + 20, margin + 145)], fill=tpl["tint"], outline=tpl["border"], width=2)
     draw.text((margin, margin), title[:100], font=title_font, fill=tpl["primary"])
     y = margin + 82
-    draw.text((margin, y), f"ONE MASTER AI  |  Template: {tpl['label']}  |  {datetime.now():%d/%m/%Y %H:%M}", font=body_font, fill=tpl["muted"])
-    y = margin + 170
+    y = margin + 120
 
     for line_txt, is_last in lines:
         if line_txt:

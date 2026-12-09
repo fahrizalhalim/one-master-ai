@@ -448,9 +448,7 @@ def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
     from docx.oxml.ns import nsdecls
     hp = doc.add_paragraph(); hp.paragraph_format.space_after = Pt(3)
     hr = hp.add_run(title); hr.bold = True; hr.font.size = Pt(17); hr.font.color.rgb = navy
-    mp = doc.add_paragraph(); mp.paragraph_format.space_after = Pt(10)
-    mr = mp.add_run(f"Dihasilkan oleh ONE MASTER AI  •  Template: {tpl['label']}  •  {_now_label()}")
-    mr.font.size = Pt(8.5); mr.font.color.rgb = muted
+    mp = doc.add_paragraph(); mp.paragraph_format.space_after = Pt(6)
     if tpl["banner_style"] in ("tinted_card", "left_stripe"):
         hp._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{tint_hex}"/>'))
         mp._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{tint_hex}"/>'))
@@ -708,14 +706,13 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
     st_cell = ParagraphStyle("PCell", parent=base["Normal"], fontName=p_font, fontSize=8.5, leading=11.8, alignment=TA_JUSTIFY)
     st_hdr = ParagraphStyle("PHdr", parent=st_cell, fontName=p_bold, textColor=colors.white)
 
-    meta_line = f"Dihasilkan oleh ONE MASTER AI  •  Template: {tpl['label']}  •  {_now_label()}"
     if tpl["banner_style"] in ("tinted_card", "left_stripe"):
-        hdr_tbl = Table([[Paragraph(_pdf_markup(title), st_t)], [Paragraph(meta_line, st_m)]], colWidths=[max(200.0, doc.width - 14.0)])
-        hdr_tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),c_tint),("LINEBEFORE",(0,0),(0,-1),4.0,c_acc),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),6),("LEFTPADDING",(0,0),(-1,-1),12),("RIGHTPADDING",(0,0),(-1,-1),10)]))
+        hdr_tbl = Table([[Paragraph(_pdf_markup(title), st_t)]], colWidths=[max(200.0, doc.width - 14.0)])
+        hdr_tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),c_tint),("LINEBEFORE",(0,0),(0,-1),4.0,c_acc),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8),("LEFTPADDING",(0,0),(-1,-1),12),("RIGHTPADDING",(0,0),(-1,-1),10)]))
         story = [hdr_tbl, Spacer(1, 10)]
     else:
         from reportlab.platypus import HRFlowable
-        story = [Paragraph(_pdf_markup(title), st_t), Paragraph(meta_line, st_m), HRFlowable(width="100%", thickness=1.5 if tpl["banner_style"] == "top_bar" else 0.8, color=c_acc), Spacer(1, 8)]
+        story = [Paragraph(_pdf_markup(title), st_t), HRFlowable(width="100%", thickness=1.5 if tpl["banner_style"] == "top_bar" else 0.8, color=c_acc), Spacer(1, 8)]
     for kind, content in blocks:
         if kind == "rule":
             from reportlab.platypus import HRFlowable
@@ -833,7 +830,7 @@ def build_xlsx_print_ready(title: str, body_text: str, path: Path) -> None:
 
     row_i = 1
     ws.cell(row_i, 1, title).font = Font(name=x_font, size=14, bold=True, color=pri_h); row_i += 1
-    ws.cell(row_i, 1, f"Dihasilkan oleh ONE MASTER AI • Template: {tpl['label']} • {_now_label()}").font = Font(name=x_font, size=9, color=mut_h); row_i += 2
+    row_i += 1
 
     for kind, content in blocks:
         if kind in ("title", "h2", "h3"):

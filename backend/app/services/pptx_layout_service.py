@@ -374,10 +374,7 @@ def _add_cover(prs, cover: dict, total: int, cover_visual: tuple | None = None):
         stf = _tb(slide, 10.1, 2.5, 2.8, 2.2)
     _runs(stf.paragraphs[0], f"{total}", 56, _SKY, bold=True)
     _runs(stf.add_paragraph(), "SLIDE PRESENTASI", 12, (203, 213, 225), bold=True)
-    p3 = stf.add_paragraph()
-    p3.space_before = Pt(14)
-    _runs(p3, "ONE MASTER AI", 11, _WHITE, bold=True)
-    _runs(stf.add_paragraph(), datetime.now(_WIT).strftime("%d/%m/%Y %H:%M WIT"), 10.5, (148, 163, 184))
+    pass
 
 
 def _chrome(slide, deck_title: str, slide_title: str, idx: int, total: int):
@@ -388,7 +385,7 @@ def _chrome(slide, deck_title: str, slide_title: str, idx: int, total: int):
     _runs(_tb(slide, 0.75, 0.56, 11.8, 0.68).paragraphs[0], slide_title, 24 if len(slide_title) <= 52 else 20, _NAVY, bold=True)
     _rect(slide, 0.75, 1.24, 1.15, 0.05, _BLUE)
     _rect(slide, 0.75, 6.95, 11.83, 0.015, _BORDER)
-    _runs(_tb(slide, 0.75, 7.02, 7.5, 0.3).paragraphs[0], "ONE MASTER AI  •  Slide Siap Pakai", 9, _MUTED)
+    _runs(_tb(slide, 0.75, 7.02, 7.5, 0.3).paragraphs[0], deck_title[:60], 9, _MUTED)
     p = _tb(slide, 10.5, 7.02, 2.08, 0.3).paragraphs[0]
     p.alignment = PP_ALIGN.RIGHT
     _runs(p, f"{idx} / {total}", 9.5, _NAVY, bold=True)
