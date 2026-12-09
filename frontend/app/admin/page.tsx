@@ -1157,25 +1157,33 @@ if (tu.ok) {
               </div>
             </div>
             <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {(sumopodModels.filter((m) => m.is_default).length > 0 ? sumopodModels.filter((m) => m.is_default) : sumopodModels.slice(0, 1)).map((m) => (
-                <div key={m.model_name} className="rounded-lg border border-gray-800 bg-black/50 p-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-xs font-bold text-white">{m.model_name} {m.is_default && <span className="ml-1 rounded bg-emerald-900/50 px-1.5 py-0.5 text-[10px] text-emerald-300">Aktif</span>}</span>
-                    <button type="button" onClick={() => calibrateSumopodModel(m.model_name, m.display_name, m.remaining_tokens, m.remaining_credit_usd)} className="rounded border border-amber-700/60 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-300">⚖️ Kalibrasi</button>
-                  </div>
-                  <div className="mt-1.5 flex items-end justify-between">
-                    <p className={`text-lg font-bold ${m.remaining_tokens <= 0 ? "text-red-400" : "text-emerald-300"}`}>{m.remaining_tokens.toLocaleString("id-ID")} <span className="text-xs font-normal text-gray-400">tok</span></p>
-                    <div className="text-right text-[11px] text-gray-400">
-                      <p>Key: ${m.latest_key_spend_usd.toFixed(4)}</p>
-                      <p>Kredit: ${m.remaining_credit_usd.toFixed(4)}</p>
+              {sumopodModels.map((m) => {
+                const isPro = m.model_name.toLowerCase().includes("pro") || m.model_name.toLowerCase().includes("deepseek");
+                const tierTag = isPro ? "Tier 2 · Pro (>15k tok / /pro)" : "Tier 1 · Vision & Cache ($0,01/1M)";
+                const tierCls = isPro ? "bg-purple-950/70 text-purple-300 border border-purple-700/50" : "bg-emerald-900/50 text-emerald-300";
+                return (
+                  <div key={m.model_name} className="rounded-lg border border-gray-800 bg-black/50 p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-xs font-bold text-white">{m.model_name}</span>
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] ${tierCls}`}>{tierTag}</span>
+                      </div>
+                      <button type="button" onClick={() => calibrateSumopodModel(m.model_name, m.display_name, m.remaining_tokens, m.remaining_credit_usd)} className="rounded border border-amber-700/60 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-300">⚖️ Kalibrasi</button>
+                    </div>
+                    <div className="mt-1.5 flex items-end justify-between">
+                      <p className={`text-lg font-bold ${m.remaining_tokens <= 0 ? "text-red-400" : isPro ? "text-purple-300" : "text-emerald-300"}`}>{m.remaining_tokens.toLocaleString("id-ID")} <span className="text-xs font-normal text-gray-400">tok</span></p>
+                      <div className="text-right text-[11px] text-gray-400">
+                        <p>Key: ${m.latest_key_spend_usd.toFixed(4)}</p>
+                        <p>Kredit: ${m.remaining_credit_usd.toFixed(4)}</p>
+                      </div>
+                    </div>
+                    <div className="mt-1.5 flex justify-between border-t border-gray-800 pt-1 text-[10px] text-gray-400">
+                      <span>Awal: {m.initial_tokens.toLocaleString("id-ID")}</span>
+                      <span>Pakai: {m.used_tokens_since_calibration.toLocaleString("id-ID")}</span>
                     </div>
                   </div>
-                  <div className="mt-1.5 flex justify-between border-t border-gray-800 pt-1 text-[10px] text-gray-400">
-                    <span>Awal: {m.initial_tokens.toLocaleString("id-ID")}</span>
-                    <span>Pakai: {m.used_tokens_since_calibration.toLocaleString("id-ID")}</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -1198,7 +1206,7 @@ if (tu.ok) {
                 const blk = Boolean(info?.blocked_until_utc) || rem === 0;
                 const cd = Boolean(info?.cooldown);
                 const cfg = Boolean(info?.configured);
-                const badge = !cfg ? "Belum Diset" : blk ? "Limit Habis" : cd ? "Cooldown" : isOr ? "Lapis 2 · Gambar & Panjang" : "Lapis 1 · Utama";
+                const badge = !cfg ? "Belum Diset" : blk ? "Limit Habis" : cd ? "Cooldown" : isOr ? "Tier 0B · Cadangan Teks" : "Tier 0A · Utama Teks";
                 const bCls = !cfg ? "bg-gray-800 text-gray-400" : blk ? "border border-red-800/60 bg-red-950/80 text-red-300" : cd ? "border border-amber-800/60 bg-amber-950/80 text-amber-300" : isOr ? "bg-emerald-900/50 text-emerald-300" : "bg-sky-900/50 text-sky-300";
                 const barCls = blk ? "bg-red-500" : pct >= 80 ? "bg-amber-400" : isOr ? "bg-emerald-400" : "bg-sky-400";
                 return (
@@ -1215,7 +1223,7 @@ if (tu.ok) {
                     <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-gray-800"><div className={`h-full transition-all ${barCls}`} style={{ width: `${pct}%` }} /></div>
                     <div className="mt-2 flex justify-between border-t border-gray-800/80 pt-1.5 text-[10px] text-gray-400">
                       <span>Terpakai hari ini: {used.toLocaleString("id-ID")} req</span>
-                      <span>{isOr ? "Teks & Gambar" : "Teks <= 6.500 tok"}</span>
+                      <span>{isOr ? "Fallback Teks <= 15.000 tok" : "Teks <= 6.500 tok"}</span>
                     </div>
                   </div>
                 );
