@@ -202,6 +202,7 @@ export default function AdminPage() {
   const [toast, setToast] = useState<string | null>(null);
   const [tokenRows, setTokenRows] = useState<TokenRow[]>([]);
   const [sumopodModels, setSumopodModels] = useState<SumopodModelItem[]>([]);
+  const [syncingSumopod, setSyncingSumopod] = useState(false);
   const [freeModels, setFreeModels] = useState<FreeStatus | null>(null);
   const [transactionHistory, setTransactionHistory] =
     useState<TokenTransactionHistoryResponse>({
@@ -542,13 +543,24 @@ if (tu.ok) {
   }
 
   async function syncSumopodMeter() {
+    if (syncingSumopod) return;
+    setSyncingSumopod(true);
+    setError("");
     try {
       const r = await fetch(`${API_URL}/api/v1/admin/sumopod-models/sync`, { method: "POST", headers: headers() });
       const d = await r.json().catch(() => ({}));
-      if (!r.ok) { setError(d.detail || "Gagal sinkronisasi meteran Sumopod."); return; }
+      if (!r.ok) {
+        setError(d.detail || `Gagal sinkronisasi Sumopod (HTTP ${r.status}).`);
+        return;
+      }
       await load();
-      flash(d.detail || "Meteran Sumopod tersinkron.");
-    } catch { setError("Gagal menghubungi server untuk sinkronisasi Sumopod."); }
+      const spendStr = typeof d.key_spend_usd === "number" ? ` (Key Spend: $${d.key_spend_usd.toFixed(4)})` : "";
+      flash(`${d.detail || "Meteran Sumopod tersinkron."}${spendStr}`);
+    } catch (err: any) {
+      setError(`Gagal menghubungi server: ${err?.message || "network error"}`);
+    } finally {
+      setSyncingSumopod(false);
+    }
   }
 
   function calibrateSumopodModel(m="",_l="",t=1000000,u=0){const id=(m||prompt("Model:","deepseek-v4-pro")||"").trim();if(!id)return;const rt=prompt(`Sisa TOKEN ${id} (1000000=1M):`,String(t>0?t:1000000));if(rt===null)return;const tok=Number(rt.replace(/[.,\s]/g,""));if(!Number.isInteger(tok)||tok<0)return setError("Token invalid");const ru=prompt("Kredit ($) opsional:",u>0?u.toFixed(4):"");if(ru===null)return;const body:any={model_name:id,current_tokens:tok};if(ru.trim())body.current_credit_usd=Number(ru.replace(",","."));requestAdminPassword({title:`Kalibrasi ${id}`,url:`${API_URL}/api/v1/admin/sumopod-models`,method:"POST",body,successMessage:"Kalibrasi OK"});}
@@ -1152,7 +1164,7 @@ if (tu.ok) {
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-gray-200">🔋 Saldo & Meteran Sumopod</span>
               <div className="flex gap-1.5">
-                <button type="button" onClick={syncSumopodMeter} className="rounded-md border border-emerald-700/60 bg-emerald-950/40 px-2 py-1 text-[11px] text-emerald-300">🔄 Sync</button>
+                <button type="button" disabled={syncingSumopod} onClick={syncSumopodMeter} className="rounded-md border border-emerald-700/60 bg-emerald-950/40 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-900/40 disabled:opacity-50">{syncingSumopod ? "⏳ Syncing..." : "🔄 Sync"}</button>
                 <button type="button" onClick={() => calibrateSumopodModel()} className="rounded-md border border-blue-600/60 bg-blue-950/40 px-2 py-1 text-[11px] text-blue-300">+ Model</button>
               </div>
             </div>
