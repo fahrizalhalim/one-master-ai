@@ -140,9 +140,10 @@ def reserve_tokens(
         # Kunci wallet terlebih dahulu agar pemeriksaan saldo dan kuota
         # dilakukan terhadap saldo yang sama selama reservasi.
         wallet = _get_wallet(db, locked_user.id)
-        topup_available = int(wallet.topup_balance or 0)
+        is_admin_user = getattr(locked_user, "role", "") == "admin"
+        topup_available = 10**12 if is_admin_user else int(wallet.topup_balance or 0)
 
-        if topup_available < 0 and getattr(locked_user, "role", "") != "admin":
+        if topup_available < 0:
             debt = abs(topup_available)
             raise HTTPException(
                 status_code=429,
@@ -158,7 +159,7 @@ def reserve_tokens(
         if daily_limit is None:
             raise RuntimeError("Batas kuota pengguna tidak valid.")
 
-        daily_remaining = max(0, daily_limit - daily_used)
+        daily_remaining = 10**12 if is_admin_user else max(0, daily_limit - daily_used)
 
         # Mode baru: prompt dan output dihitung terpisah agar output
         # provider tidak melampaui kapasitas harian maupun saldo Top Up.
