@@ -142,7 +142,7 @@ def reserve_tokens(
         wallet = _get_wallet(db, locked_user.id)
         topup_available = int(wallet.topup_balance or 0)
 
-        if topup_available < 0:
+        if topup_available < 0 and getattr(locked_user, "role", "") != "admin":
             debt = abs(topup_available)
             raise HTTPException(
                 status_code=429,
