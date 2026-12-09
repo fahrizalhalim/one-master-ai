@@ -5,6 +5,8 @@ from openai import OpenAI
 
 from app.core.config import (
     OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL,
+    OPENAI_VISION_MODEL, OPENAI_PRO_MODEL,
+    OMAI_PRO_TOKEN_THRESHOLD, OMAI_ENABLE_PROMPT_CACHE,
     GROQ_API_KEY, GROQ_BASE_URL,
 )
 from app.skills.skill_router import route_skill
@@ -243,6 +245,51 @@ def _extract_answer(response, api_type: str) -> str | None:
     return None
 
 
+
+_PRO_CMD_RE = re.compile(r"^/(pro|deep|code)\b", re.IGNORECASE)
+_HEAVY_TASK_RE = re.compile(
+    r"\b(pre-review skripsi|audit kode|analisis mendalam|refactor penuh)\b",
+    re.IGNORECASE,
+)
+
+
+def _select_sumopod_model(prompt: str, force_pro: bool = False) -> tuple[str, str, bool]:
+    raw = (prompt or "").strip()
+    est_tokens = max(1, int(len(raw) / 3.5))
+    has_pro_cmd = bool(_PRO_CMD_RE.search(raw))
+    cleaned = _PRO_CMD_RE.sub("", raw, count=1).strip() if has_pro_cmd else raw
+    if not cleaned:
+        cleaned = "Lakukan analisis mendalam pada konteks berikut."
+
+    if force_pro or has_pro_cmd or _HEAVY_TASK_RE.search(raw) or est_tokens > OMAI_PRO_TOKEN_THRESHOLD:
+        return OPENAI_PRO_MODEL, cleaned, True
+    return OPENAI_MODEL, cleaned, False
+
+
+def _build_cached_chat_messages(prompt: str, target_model: str) -> list[dict]:
+    if not OMAI_ENABLE_PROMPT_CACHE or "claude" not in target_model.lower():
+        return [{"role": "user", "content": prompt}]
+
+    marker = "--- AWAL DOKUMEN ---"
+    if marker in prompt:
+        idx = prompt.index(marker)
+        prefix = prompt[:idx].strip()
+        doc_and_tail = prompt[idx:].strip()
+        blocks = []
+        if prefix:
+            blocks.append({"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}})
+        blocks.append({"type": "text", "text": doc_and_tail, "cache_control": {"type": "ephemeral"}})
+        return [{"role": "user", "content": blocks}]
+
+    if len(prompt) >= 3500:
+        return [{
+            "role": "user",
+            "content": [{"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}],
+        }]
+
+    return [{"role": "user", "content": prompt}]
+
+
 def _ask_legacy(
     prompt: str,
     provider_route: str = "manual",
@@ -255,7 +302,7 @@ def _ask_legacy(
     output_limit = max(1024, min(int(max_output_tokens), 16000))
 
     if image_data_url:
-        vision_model = os.getenv("OPENAI_VISION_MODEL", "gpt-4o").strip() or "gpt-4o"
+        vision_model = (os.getenv("OPENAI_VISION_MODEL", OPENAI_VISION_MODEL) or OPENAI_VISION_MODEL).strip()
         try:
             raw_resp = client.chat.completions.with_raw_response.create(
                 model=vision_model,
@@ -309,13 +356,17 @@ def _ask_legacy(
             "provider_route": "vision",
         }
 
+    active_model, clean_prompt, is_pro_tier = _select_sumopod_model(prompt)
+    active_route = "pro_tier2" if is_pro_tier else provider_route
+    chat_messages = _build_cached_chat_messages(clean_prompt, active_model)
+
     if cancel_event is not None:
         if cancel_event.is_set():
-            raise ProviderCancelledError(0, 0, "aisumopod", OPENAI_MODEL)
-        est_pt = max(1, (len(prompt) + 2) // 3)
+            raise ProviderCancelledError(0, 0, "aisumopod", active_model)
+        est_pt = max(1, (len(clean_prompt) + 2) // 3)
         chunks, pt_act, ct_act = [], None, None
         try:
-            stream = client.chat.completions.create(model=OPENAI_MODEL, messages=[{"role": "user", "content": prompt}], max_tokens=output_limit, stream=True, stream_options={"include_usage": True})
+            stream = client.chat.completions.create(model=active_model, messages=chat_messages, max_tokens=output_limit, stream=True, stream_options={"include_usage": True})
             for ev in stream:
                 u = getattr(ev, "usage", None)
                 if u is not None:
@@ -330,26 +381,26 @@ def _ask_legacy(
                     try: stream.close()
                     except Exception: pass
                     part = "".join(chunks)
-                    raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", OPENAI_MODEL)
+                    raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", active_model)
         except ProviderCancelledError:
             raise
         except Exception as exc:
             if cancel_event.is_set():
                 part = "".join(chunks)
-                raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", OPENAI_MODEL) from exc
+                raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", active_model) from exc
             raise ProviderCallError("Provider Ai.sumopod Chat Completions API gagal.", safe_to_refund=_provider_error_is_definitive(exc), reason=f"legacy_chat_stream_error_{getattr(exc, 'status_code', None) or 'unknown'}") from exc
         ans = "".join(chunks).strip()
         if not ans:
             raise ProviderCallError("Ai.sumopod memberikan respons tanpa jawaban yang dapat dibaca.", safe_to_refund=False, reason="legacy_chat_stream_without_answer")
-        return {"text": ans, "prompt_tokens": pt_act if pt_act else est_pt, "completion_tokens": ct_act if ct_act else max(1, (len(ans) + 2) // 3), "provider": "aisumopod", "model": OPENAI_MODEL, "provider_route": provider_route}
+        return {"text": ans, "prompt_tokens": pt_act if pt_act else est_pt, "completion_tokens": ct_act if ct_act else max(1, (len(ans) + 2) // 3), "provider": "aisumopod", "model": active_model, "provider_route": active_route}
 
     try:
         raw_resp = client.responses.with_raw_response.create(
-            model=OPENAI_MODEL,
-            input=prompt,
+            model=active_model,
+            input=clean_prompt,
             max_output_tokens=output_limit,
         )
-        record_sumopod_headers(raw_resp.headers, OPENAI_MODEL)
+        record_sumopod_headers(raw_resp.headers, active_model)
         response = raw_resp.parse()
         api_type = "responses"
 
@@ -373,11 +424,11 @@ def _ask_legacy(
 
         try:
             raw_resp = client.chat.completions.with_raw_response.create(
-                model=OPENAI_MODEL,
-                messages=[{"role": "user", "content": prompt}],
+                model=active_model,
+                messages=chat_messages,
                 max_tokens=output_limit,
             )
-            record_sumopod_headers(raw_resp.headers, OPENAI_MODEL)
+            record_sumopod_headers(raw_resp.headers, active_model)
             response = raw_resp.parse()
             api_type = "chat_completions"
 
@@ -407,11 +458,11 @@ def _ask_legacy(
     if answer is None and api_type == "responses":
         try:
             raw_resp = client.chat.completions.with_raw_response.create(
-                model=OPENAI_MODEL,
-                messages=[{"role": "user", "content": prompt}],
+                model=active_model,
+                messages=chat_messages,
                 max_tokens=output_limit,
             )
-            record_sumopod_headers(raw_resp.headers, OPENAI_MODEL)
+            record_sumopod_headers(raw_resp.headers, active_model)
             response = raw_resp.parse()
             api_type = "chat_completions"
             usage = _validated_usage(
@@ -445,8 +496,8 @@ def _ask_legacy(
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "provider": "aisumopod",
-        "model": OPENAI_MODEL,
-        "provider_route": provider_route,
+        "model": active_model,
+        "provider_route": active_route,
     }
 
 
@@ -488,6 +539,10 @@ def _should_use_sumopod_primary(
     ):
         return True
     msg = (user_message or "").strip()
+    if _PRO_CMD_RE.search(msg) or _HEAVY_TASK_RE.search(msg):
+        return True
+    if int((len(msg) + len(ft)) / 3.5) > OMAI_PRO_TOKEN_THRESHOLD:
+        return True
     if _DIRECT_FILE_CMD_RE.search(msg) or _DATA_FILE_ACTION_RE.search(msg):
         return True
     return False
