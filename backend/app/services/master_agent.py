@@ -555,6 +555,7 @@ def ask_ai(
     image_data_url: str | None = None,
     prefer_sumopod: bool = False,
     cancel_event=None,
+    cache_key: str | None = None,
 ) -> dict:
     """Sumopod untuk olah/buat data & file; OpenRouter (:free) -> Groq untuk chat biasa."""
     from app.services.llm_router import (
@@ -643,10 +644,16 @@ def ask_ai(
         store_semantic_cache,
     )
 
-    # 1. Cek Semantic Cache (khusus chat teks biasa non-personal & tanpa lampiran)
-    cacheable = (not image_data_url) and (not prefer_sumopod) and (8 <= len((prompt or "").strip()) <= 2000)
+    # 1. Cek Semantic Cache lintas kanal (Webchat & Telegram) menggunakan kueri bersih
+    effective_cache_query = (cache_key if cache_key is not None else prompt or "").strip()
+    cacheable = (
+        (not image_data_url)
+        and (not prefer_sumopod)
+        and (cache_key is not None or len((prompt or "").strip()) <= 2000)
+        and (8 <= len(effective_cache_query) <= 2000)
+    )
     if cacheable:
-        cached_hit = lookup_semantic_cache(prompt)
+        cached_hit = lookup_semantic_cache(effective_cache_query)
         if cached_hit is not None:
             return cached_hit
 
@@ -659,7 +666,7 @@ def ask_ai(
                 res = ask_groq_buffer(prompt, max_output_tokens=output_limit, cancel_event=cancel_event)
                 circuit_breaker.record_success("groq")
                 if cacheable:
-                    store_semantic_cache(prompt, res.get("text", ""), res.get("provider", "groq"), res.get("model", ""))
+                    store_semantic_cache(effective_cache_query, res.get("text", ""), res.get("provider", "groq"), res.get("model", ""))
                 return res
             except RouterCancelledError as ce:
                 raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
@@ -677,7 +684,7 @@ def ask_ai(
             res = ask_openrouter_primary(prompt, max_output_tokens=output_limit, image_data_url=image_data_url, cancel_event=cancel_event)
             circuit_breaker.record_success("openrouter")
             if cacheable:
-                store_semantic_cache(prompt, res.get("text", ""), res.get("provider", "openrouter"), res.get("model", ""))
+                store_semantic_cache(effective_cache_query, res.get("text", ""), res.get("provider", "openrouter"), res.get("model", ""))
             return res
         except RouterCancelledError as ce:
             raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
@@ -935,6 +942,27 @@ def master_agent(
         document_mode=document_mode,
         image_data_url=image_data_url,
     )
+    _raw_q = (user_message or "").strip()
+    _is_contextual = bool(
+        re.search(
+            r"\b(?:tadi|sebelumnya|di atas|tersebut|lanjut(?:kan)?|poin\s*\d+|contohnya|maksudnya|ubah(?:lah)?|revisi|perbaiki|ringkas|terjemahkan|saya|aku|punyaku|kuota|saldo|file|dokumen)\b",
+            _raw_q,
+            flags=re.IGNORECASE,
+        )
+    )
+    _clean_cache_key = (
+        _raw_q
+        if (
+            not image_data_url
+            and not document_mode
+            and not use_sumopod
+            and not (file_text or "").strip()
+            and not _raw_q.startswith(("/", "["))
+            and 12 <= len(_raw_q) <= 2000
+            and not _is_contextual
+        )
+        else ""
+    )
     result = ask_ai(
         prepared["prompt"],
         model_id=model_id,
@@ -942,6 +970,7 @@ def master_agent(
         image_data_url=image_data_url,
         prefer_sumopod=use_sumopod,
         cancel_event=cancel_event,
+        cache_key=_clean_cache_key if _clean_cache_key else None,
     )
 
     answer = result["text"]

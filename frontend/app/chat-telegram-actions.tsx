@@ -27,10 +27,17 @@ export const TEMPLATE_PRESETS: Array<{ id: string; label: string }> = [
 ];
 
 export const SLASH_SUGGESTIONS: Array<{ cmd: string; desc: string; adminOnly?: boolean }> = [
+  { cmd: "/prompt", desc: "Katalog 10 template prompt siap pakai sesuai profesi" },
+  { cmd: "/blueprint", desc: "Katalog 6 blueprint otomatisasi n8n (1-klik pasang)" },
+  { cmd: "/install_blueprint ", desc: "Pasang blueprint otomatisasi berdasarkan slug" },
+  { cmd: "/automation", desc: "Daftar otomatisasi aktif & tombol jalankan" },
+  { cmd: "/automation_history", desc: "Riwayat 10 eksekusi otomatisasi terakhir" },
+  { cmd: "/persona", desc: "Lihat atau atur gaya bahasa & persona asisten tetap" },
+  { cmd: "/ingat ", desc: "Simpan fakta atau preferensi kerja lintas sesi" },
+  { cmd: "/memori", desc: "Lihat daftar memori tersimpan Anda" },
+  { cmd: "/rag", desc: "Kelola dokumen referensi aktif (Knowledge RAG)" },
   { cmd: "/template", desc: "Lihat & terapkan 6 variasi template dokumen (rata kiri-kanan)" },
   { cmd: "/ekspor_ulang ", desc: "Ekspor ulang jawaban terakhir ke PDF/DOCX/XLSX/PPTX/MD/PNG" },
-  { cmd: "/automation", desc: "Daftar otomatisasi & tombol jalankan", adminOnly: true },
-  { cmd: "/automation_history", desc: "Riwayat 10 eksekusi otomatisasi", adminOnly: true },
   { cmd: "/daftar_file", desc: "Daftar file di penyimpanan akun" },
   { cmd: "/cari_file ", desc: "Cari file berdasarkan kata kunci" },
   { cmd: "/folder", desc: "Lihat daftar folder penyimpanan" },

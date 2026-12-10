@@ -33,7 +33,7 @@ VERIFIED_BLUEPRINTS: dict[str, dict[str, Any]] = {
                 config={
                     "system_prompt": (
                         "Anda editor berita profesional. Rangkum 5 berita berikut dalam bahasa Indonesia yang jelas. "
-                        "Format tiap poin: 1. Judul Berita, baris kedua 📅 Tanggal • Sumber, baris ketiga ringkasan 1-2 kalimat."
+                        "Gunakan penomoran urut naik dari 1 sampai 5 (1., 2., 3., 4., 5. — jangan mengulang angka 1). Format tiap poin: [Nomor]. Judul Berita, baris kedua 📅 Tanggal • Sumber, baris ketiga ringkasan 1-2 kalimat."
                     ),
                     "user_prompt": "Berikut daftar berita terbaru:\n{{prev_data}}",
                 },

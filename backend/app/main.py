@@ -167,3 +167,8 @@ async def _start_omai_automation_scheduler():
 
 from app.api import routes_hermes_meter
 app.include_router(routes_hermes_meter.router)
+
+@app.on_event('startup')
+async def _sync_telegram_menus_on_startup():
+    from app.services.telegram_menu_sync import sync_telegram_bot_menus
+    await asyncio.to_thread(sync_telegram_bot_menus)

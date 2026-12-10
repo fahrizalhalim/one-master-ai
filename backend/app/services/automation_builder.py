@@ -190,7 +190,7 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
                 "\n\nAturan format wajib: jangan gunakan heading Markdown (#, ##, ###), "
                 "jangan gunakan garis pemisah (--- atau ===), jangan mengulang judul utama. "
                 "Jika berupa daftar poin/berita, pisahkan tiap poin dengan baris kosong: "
-                "1. Judul Singkat, baris kedua metadata ringkas (contoh: 📅 Tanggal • Sumber), "
+                "gunakan nomor urut berurutan mulai dari 1., 2., 3., dst. (jangan mengulang angka 1.): 1. Judul Singkat, baris kedua metadata ringkas (contoh: 📅 Tanggal • Sumber), "
                 "baris ketiga isi ringkasan satu paragraf mengalir tanpa tanda strip (-) "
                 "atau pemotongan baris manual di tengah kalimat. "
                 "Jika ada penutup, pisahkan dengan baris kosong dan awali dengan Kesimpulan Umum:"
@@ -345,7 +345,21 @@ r'}',
             link(prev, n1); link(n1, n2); prev = n2
 
     if delivery_mode == "sync":
-        clean_sync_js = "const cur = $input.first().json || {};\nlet m = String(cur.message || cur.text || cur.summary || cur.result || 'Workflow selesai.');\nm = m.replace(/\\r\\n/g, '\\n').trim();\nm = m.replace(/^[ \\t]*([-*_=]){3,}[ \\t]*$/gm, '');\nm = m.replace(/^[ \\t]*#{1,6}[ \\t]+/gm, '');\nm = m.replace(/\\n{3,}/g, '\\n\\n').trim();\nreturn [{ json: { ...cur, message: m, text: m } }];"
+        clean_sync_js = (
+            "const cur = $input.first().json || {};\n"
+            "let m = String(cur.message || cur.text || cur.summary || cur.result || 'Workflow selesai.');\n"
+            "m = m.replace(/\\r\\n/g, '\\n').trim();\n"
+            "m = m.replace(/^[ \\t]*([-*_=]){3,}[ \\t]*$/gm, '');\n"
+            "m = m.replace(/^[ \\t]*#{1,6}[ \\t]+/gm, '');\n"
+            "let seq = 0;\n"
+            "m = m.replace(/^(\\s*)(\\d+)\\.(\\s+)/gm, (_, sp, d, gap) => {\n"
+            "  const n = Number(d);\n"
+            "  seq = (n === 1 && seq > 0) ? (seq + 1) : n;\n"
+            "  return `${sp}${seq}.${gap}`;\n"
+            "});\n"
+            "m = m.replace(/\\n{3,}/g, '\\n\\n').trim();\n"
+            "return [{ json: { ...cur, message: m, text: m } }];"
+        )
         clean_node = add_node("Rapikan Hasil", "n8n-nodes-base.code", 2, {"jsCode": clean_sync_js})
         resp = add_node("Respond Hasil", "n8n-nodes-base.respondToWebhook", 1.1, {
             "respondWith": "json",

@@ -50,6 +50,7 @@ export default function ChatMarkdown({ content }: { content: string }) {
   const lines = (content || "").replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
   let i = 0, key = 0;
+  let lastOlNum = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -60,15 +61,15 @@ export default function ChatMarkdown({ content }: { content: string }) {
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
       if (i < lines.length) i++;
-      blocks.push(<CodeBlock key={key++} lang={lang} code={buf.join("\n")} />);
+      lastOlNum = 0; blocks.push(<CodeBlock key={key++} lang={lang} code={buf.join("\n")} />);
       continue;
     }
     if (!line.trim()) { i++; continue; }
-    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) { blocks.push(<hr key={key++} className="my-3 border-gray-700" />); i++; continue; }
+    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) { lastOlNum = 0; blocks.push(<hr key={key++} className="my-3 border-gray-700" />); i++; continue; }
     const h = line.match(/^(#{1,6})\s+(.+)$/);
     if (h) {
       const cls = h[1].length <= 2 ? "mt-3 mb-1 text-[15px] font-bold text-white" : "mt-2.5 mb-1 text-sm font-semibold text-gray-100";
-      blocks.push(<div key={key++} className={cls}>{renderInline(h[2].trim())}</div>);
+      lastOlNum = 0; blocks.push(<div key={key++} className={cls}>{renderInline(h[2].trim())}</div>);
       i++; continue;
     }
     if (line.includes("|") && i + 1 < lines.length && isSep(lines[i + 1])) {
@@ -103,9 +104,13 @@ export default function ChatMarkdown({ content }: { content: string }) {
       continue;
     }
     if (/^\s*\d+\.\s+/.test(line)) {
+      const firstMatch = line.match(/^\s*(\d+)\.\s+/);
+      const rawStart = firstMatch ? parseInt(firstMatch[1], 10) : 1;
+      const startNum = rawStart === 1 && lastOlNum > 0 ? lastOlNum + 1 : rawStart;
       const it: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) { it.push(lines[i].replace(/^\s*\d+\.\s+/, "")); i++; }
-      blocks.push(<ol key={key++} className="my-1.5 list-decimal space-y-1 pl-5">{it.map((x, xi) => <li key={xi} className="leading-relaxed">{renderInline(x)}</li>)}</ol>);
+      lastOlNum = startNum + it.length - 1;
+      blocks.push(<ol key={key++} start={startNum} className="my-1.5 list-decimal space-y-1 pl-5">{it.map((x, xi) => <li key={xi} className="leading-relaxed">{renderInline(x)}</li>)}</ol>);
       continue;
     }
     const p: string[] = [];

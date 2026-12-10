@@ -42,6 +42,16 @@ SLASH_HELP = (
     "• /hapus_file ID_FILE — Hapus file\n"
     "• /hapus_folder path — Hapus folder\n"
     "• /storage — Cek pemakaian penyimpanan\n\n"
+    "💡 Katalog Prompt & Blueprint Automasi:\n"
+    "• /prompt — Katalog 10 template prompt sesuai profesi Anda\n"
+    "• /prompt auto — Katalog 10 ide prompt otomatisasi\n"
+    "• /blueprint — Lihat 6 blueprint n8n terverifikasi (1-klik pasang)\n"
+    "• /install_blueprint SLUG — Pasang & aktifkan blueprint ke akun Anda\n\n"
+    "🧠 Persona, Memori & Knowledge (RAG):\n"
+    "• /persona — Lihat/atur gaya bahasa & persona asisten tetap\n"
+    "• /ingat catatan — Simpan fakta/preferensi lintas sesi\n"
+    "• /memori — Lihat daftar memori tersimpan\n"
+    "• /rag — Kelola dokumen referensi aktif\n\n"
     "ℹ️ Akun & Bantuan:\n"
     "• /status — Cek status akun, paket & kuota token\n"
     "• /menu atau /help — Tampilkan panduan ini"
@@ -262,6 +272,83 @@ def _build_interactive_file_list_response(uid: str, rows: list[dict], header_tit
     }
 
 
+def _run_coro_sync(coro):
+    """Jalankan coroutine secara aman baik dari thread sync FastAPI maupun loop aktif."""
+    import asyncio
+    import concurrent.futures
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _get_web_prompt_catalog(profession_raw: str | None, category: str = "prof") -> tuple[str, list[tuple[str, str]]]:
+    raw = str(profession_raw or "").strip()
+    low = raw.lower()
+    is_lecturer = any(
+        k in low
+        for k in ("dosen", "guru", "pengajar", "akademisi", "pendidik", "lecturer", "peneliti", "kaprodi", "dekan")
+    )
+    is_student = any(k in low for k in ("mahasiswa", "mahasiswi", "pelajar", "student"))
+
+    if category == "auto":
+        if is_lecturer and not is_student:
+            return (raw or "Dosen & Peneliti"), [
+                ("📅 Pengingat Jadwal Kuliah", "Setiap hari kerja pukul [07.00 WIT], ambil jadwal mengajar/bimbingan hari ini dari [Google Calendar/Sheet] dan kirim ringkasannya ke Telegram."),
+                ("📥 Rekap Tugas / Form Kelas", "Pantau pengisian [Google Form/Sheet] untuk kelas [Nama MK], rekap status mahasiswa, dan kirim ringkasan ke Telegram tiap sore."),
+                ("🔬 Pantau Riset & Publikasi", "Ambil artikel terbaru tentang [Topik Riset/IEEE/SINTA] dari RSS/feed, rangkum poin utamanya dengan AI, lalu kirim ke Telegram tiap [Senin 08.00 WIT]."),
+                ("🎓 Antrean Bimbingan Skripsi", "Cek update draf atau catatan bimbingan di [Google Drive/Sheet], ringkas progres tiap mahasiswa, dan kirim ke Telegram sebelum jadwal bimbingan."),
+                ("✉️ Ringkas Email Akademik", "Pantau email masuk terkait [Prodi/Fakultas/Hibah/Jurnal], ekstrak poin penting dan tenggat waktu, lalu kirim ke Telegram."),
+                ("📰 Digest Berita Teknologi", "Ambil 5 berita terbaru tentang [AI/Informatika/Pendidikan Tinggi] dari RSS, rangkum dalam bahasa Indonesia, dan kirim ke Telegram pagi hari."),
+                ("📊 Rekap Absensi & Nilai", "Setiap ada perubahan data di Sheet [Rekap Nilai/Absensi], hitung ringkasan ketuntasan dan kirim notifikasi ke Telegram."),
+                ("📌 Notifikasi Pengumuman", "Pantau halaman/RSS [Pengumuman Kampus/Lembaga], deteksi item baru, ringkas isinya, dan kirim ke Telegram."),
+                ("🗂️ Backup Catatan Kuliah", "Setiap akhir pekan, rangkum catatan/log penting dari [Folder/Sheet] menjadi ringkasan mingguan dan kirim ke Telegram."),
+                ("🔔 Pengingat Deadline Tridarma", "Cek tenggat [BKD/RPS/Hibah/Seminar] dari kalender atau sheet setiap [Senin 07.30 WIT] dan kirim pengingat ke Telegram."),
+            ]
+        return (raw or "Umum & Mahasiswa"), [
+            ("🗓️ Pengingat Jadwal Kuliah", "Setiap hari pukul [07.00 WIT], ambil jadwal kuliah & praktikum hari ini dari [Google Calendar/Sheet] dan kirim ke Telegram."),
+            ("⏰ Pengingat Deadline Tugas", "Cek daftar tugas & tenggat di [Google Sheets/Notion/Calendar] tiap [08.00 WIT] dan kirim pengingat prioritas ke Telegram."),
+            ("🔬 Pantau Topik Skripsi/Riset", "Ambil artikel/berita terbaru tentang [Topik Skripsi/AI/Web] dari RSS, rangkum poin pentingnya, dan kirim ke Telegram tiap [Senin 08.30 WIT]."),
+            ("📥 Rekap Catatan Praktikum", "Setiap ada catatan/data baru di Sheet [Log Praktikum], buat ringkasan poin penting dan kirim notifikasi ke Telegram."),
+            ("✉️ Ringkas Email Kampus", "Pantau email masuk dengan kata kunci [Dosen/Akademik/Beasiswa/Magang], ekstrak info inti & deadline, lalu kirim ke Telegram."),
+            ("📰 Digest Berita & Tech", "Ambil 5 berita terbaru tentang [Topik/Teknologi] dari RSS, rangkum singkat dalam bahasa Indonesia, lalu kirim ke Telegram pagi hari."),
+            ("📖 Target Belajar Harian", "Setiap malam pukul [20.00 WIT], kirim ringkasan target belajar/progres [Skripsi/Materi] untuk esok hari ke Telegram."),
+            ("💰 Catatan Keuangan Kuliah", "Setiap ada entri pengeluaran baru di Sheet [Keuangan Bulanan], rekap total pemakaian dan kirim notifikasi ke Telegram."),
+            ("📌 Pantau Info Beasiswa/Lomba", "Cek pembaruan dari [Sumber RSS/Halaman Info], saring yang relevan dengan [Bidang/Jurusan], dan kirim ringkasannya ke Telegram."),
+            ("📝 Ringkasan Materi Mingguan", "Setiap [Minggu 16.00 WIT], rangkum poin utama catatan [Mata Kuliah] dari [Sumber] dan kirimkan ke Telegram untuk review."),
+        ]
+
+    if is_lecturer and not is_student:
+        return (raw or "Dosen & Peneliti"), [
+            ("📐 RPS Berbasis OBE", "Susun RPS OBE mata kuliah [Nama MK] ([SKS] SKS) lengkap dengan CPL, CPMK, Sub-CPMK, bobot asesmen, dan rencana 16 minggu."),
+            ("🧪 Modul Praktikum", "Buat panduan praktikum [Topik/Stack] meliputi tujuan, persiapan alat/lingkungan, langkah uji coba, studi kasus, dan tugas latihan."),
+            ("📝 Soal & Rubrik Nilai", "Buatkan [Jumlah] soal [UTS/UAS/Kuis] bertingkat untuk [Topik] beserta kunci/pembahasan dan rubrik penilaian terukur."),
+            ("🎓 Bimbingan Skripsi", "Review naskah [Proposal/Skripsi] mahasiswa topik [Judul] bagian [Bab/Bagian], soroti celah logika/metode, dan beri catatan revisi."),
+            ("🔬 Ide Topik Riset", "Berikan 5 ide topik riset di bidang [AI/RPL/Basis Data/SI/Robotika] lengkap dengan rumusan masalah, metode, dan target luaran."),
+            ("📄 Draf Paper IEEE", "Susun kerangka dan draf awal artikel format IEEE tentang [Judul/Topik] (Abstract, Introduction, Method, Evaluation, Conclusion)."),
+            ("📚 Audit Sitasi & Pustaka", "Evaluasi kekuatan argumen dan kebutuhan sitasi pada paragraf berikut serta rapikan format daftar pustaka [IEEE/APA]: [Tempel teks]"),
+            ("🗄️ Arsitektur & ERD", "Rancang arsitektur sistem, alur proses, dan rancangan tabel/ERD (entitas, atribut, relasi) untuk studi kasus [Nama Sistem]."),
+            ("🐞 Debug & Solusi Kode", "Analisis error/masalah pada kode atau query berikut, jelaskan penyebab utamanya, dan berikan perbaikan yang siap diuji: [Tempel kode/error]"),
+            ("📊 Slide Kuliah & Riset", "Susun outline slide presentasi tentang [Topik] ([Jumlah] slide) berisi poin inti, saran diagram/tabel, dan catatan penyampaian."),
+        ]
+
+    return (raw or "Umum & Mahasiswa"), [
+        ("📚 Ringkas Materi & Soal", "Ringkas materi kuliah [Topik/Bab] menjadi poin inti, analogi sederhana, dan 5 soal latihan beserta pembahasannya."),
+        ("🎓 Kerangka Skripsi", "Susun kerangka Bab 1–3 untuk skripsi berjudul [Judul Sementara], meliputi latar belakang, rumusan masalah, tujuan, dan metode."),
+        ("🔬 Ide Judul Skripsi/Riset", "Berikan 5 rekomendasi judul di bidang [AI/Web/Mobile/Basis Data/IoT] lengkap dengan masalah, metode, dan data yang dibutuhkan."),
+        ("✍️ Parafrase Akademik", "Perbaiki gaya bahasa paragraf berikut agar formal, objektif, dan natural tanpa mengubah makna aslinya: [Tempel paragraf]"),
+        ("🧪 Laporan Praktikum", "Bantu susun laporan praktikum [Nama Praktikum/Topik] (tujuan, alat/bahan, langkah kerja, hasil percobaan, analisis, dan kesimpulan)."),
+        ("🗄️ Rancang ERD & Database", "Buatkan rancangan ERD (entitas, atribut, primary/foreign key, relasi) dan skema tabel SQL untuk aplikasi [Nama Aplikasi]."),
+        ("📄 Draf Paper IEEE", "Susun kerangka dan draf awal paper format IEEE tentang [Judul/Topik] (Abstract, Introduction, Method, Results, Conclusion)."),
+        ("📚 Cek Sitasi & Referensi", "Periksa bagian yang perlu diberi sitasi dan rapikan format daftar pustaka [IEEE/APA] pada teks berikut: [Tempel teks]"),
+        ("🐞 Debug Kode / Error", "Jelaskan penyebab error pada kode/program berikut dan berikan solusi perbaikan langkah demi langkah: [Tempel kode & pesan error]"),
+        ("📊 Slide Presentasi / Sidang", "Susun outline slide presentasi tentang [Topik/Skripsi] ([Jumlah] slide) berisi poin singkat per slide dan catatan penjelasan."),
+    ]
+
+
 def handle_web_chat_command(
     db: Session, user: User, raw_text: str, conv_id: str | None = None, template_id: str | None = None
 ) -> dict[str, Any] | None:
@@ -376,6 +463,98 @@ def handle_web_chat_command(
                 f"• Saldo Top Up: {bal:,} token"
             )
         return {"skill": "command", "answer": ans}
+
+    if cmd in {"/prompt", "/prompts", "/katalog_prompt"}:
+        is_auto = rest.lower() in {"auto", "automasi", "automation", "workflow"}
+        cat_key = "auto" if is_auto else "prof"
+        prof_label, items = _get_web_prompt_catalog(getattr(user, "profession", None), cat_key)
+        header = (
+            f"⚙️ **Katalog Prompt Automasi ({prof_label})**"
+            if is_auto
+            else f"💡 **Katalog Prompt Siap Pakai ({prof_label})**"
+        )
+        lines = [
+            header,
+            "Salin template di bawah ini, ganti bagian `[...]` sesuai kebutuhan Anda, lalu kirim ke chat:\n",
+        ]
+        for idx, (title, tpl) in enumerate(items, start=1):
+            lines.append(f"**{idx}. {title}**\n`{tpl}`\n")
+        toggle_action = (
+            {"type": "command", "label": "🎓 Lihat Prompt Profesi", "value": "/prompt"}
+            if is_auto
+            else {"type": "command", "label": "⚙️ Lihat Prompt Automasi", "value": "/prompt auto"}
+        )
+        return {
+            "skill": "prompt_library",
+            "answer": "\n".join(lines).strip(),
+            "actions": [
+                toggle_action,
+                {"type": "command", "label": "📦 Blueprint Automasi 1-Klik", "value": "/blueprint"},
+            ],
+        }
+
+    if cmd in {"/blueprint", "/buat_automasi", "/new_automation"}:
+        from app.services.automation_blueprints import list_verified_blueprints
+
+        bps = list_verified_blueprints()
+        lines = [
+            "📦 **Katalog Blueprint Automasi Terverifikasi (n8n OM.AI)**",
+            "Pilih salah satu blueprint di bawah untuk langsung dipasang ke akun Anda (1-klik aktif tanpa konfigurasi rumit):\n",
+        ]
+        actions = []
+        for idx, bp in enumerate(bps, start=1):
+            lines.append(f"**{idx}. {bp['title']}** (`{bp['slug']}`)\n   {bp['description']}")
+            actions.append({
+                "type": "command",
+                "label": f"📦 Pasang: {bp['name'][:26]}",
+                "value": f"/install_blueprint {bp['slug']}",
+            })
+        lines.append("\nAtau ketik `/install_blueprint SLUG` (contoh: `/install_blueprint gempa_bmkg`).")
+        return {
+            "skill": "automation",
+            "answer": "\n".join(lines),
+            "actions": actions,
+        }
+
+    if cmd in {"/install_blueprint", "/pasang_blueprint"}:
+        slug = arg1.lower()
+        if not slug:
+            return {
+                "skill": "automation",
+                "answer": "Gunakan: `/install_blueprint SLUG`\nKetik `/blueprint` untuk melihat daftar slug blueprint yang tersedia.",
+                "actions": [{"type": "command", "label": "📦 Lihat Daftar Blueprint", "value": "/blueprint"}],
+            }
+        from fastapi import HTTPException as _FastHTTPException
+        from app.services.automation_blueprints import install_verified_blueprint
+
+        try:
+            wf, is_live = _run_coro_sync(install_verified_blueprint(slug, user, db))
+        except _FastHTTPException as he:
+            return {"skill": "automation", "answer": f"⚠️ {he.detail}"}
+        except Exception as exc:
+            return {"skill": "automation", "answer": f"⚠️ Gagal memasang blueprint `{slug}`: {exc}"}
+
+        status_txt = "Aktif & Siap Dijalankan" if is_live else "Tersimpan (Draft)"
+        return {
+            "skill": "automation",
+            "answer": (
+                f"✅ **Blueprint Berhasil Dipasang!**\n\n"
+                f"• **Nama Workflow:** {wf.name}\n"
+                f"• **ID Workflow:** `{wf.id}`\n"
+                f"• **Status:** {status_txt}\n\n"
+                f"Klik tombol **▶️ Jalankan** di bawah untuk menguji langsung sekarang:"
+            ),
+            "actions": [
+                {
+                    "type": "run_automation",
+                    "label": f"▶️ Jalankan {wf.name}",
+                    "workflow_id": str(wf.id),
+                    "workflow_name": wf.name,
+                    "fields": [],
+                },
+                {"type": "command", "label": "⚙️ Daftar Automasi Saya", "value": "/automation"},
+            ],
+        }
 
     if cmd == "/automation":
         wfs = _user_workflows(db, user)

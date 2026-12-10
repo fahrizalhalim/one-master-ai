@@ -724,7 +724,7 @@ export default function Home() {
                     ))
                     : (() => {
                         const avail = SLASH_SUGGESTIONS.filter((x) => !x.adminOnly || user.role === "admin");
-                        const top = ["/template", "/daftar_file", "/cari_file", "/folder", "/status"];
+                        const top = ["/prompt", "/blueprint", "/template", "/persona", "/memori", "/daftar_file", "/status"];
                         const main = top.map((c) => avail.find((x) => x.cmd.trim() === c)).filter((x): x is (typeof avail)[number] => Boolean(x));
                         const rest = avail.filter((x) => !top.includes(x.cmd.trim()));
                         const shown = showAllSlash ? [...main, ...rest] : main;

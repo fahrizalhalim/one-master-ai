@@ -1193,6 +1193,23 @@ async def _handle_filesaya_callback(
         )
         return {"ok": True, "unlinked": True}
 
+    if data.startswith("wcmd:"):
+        cmd_val = data.split(":", 1)[1].strip()
+        await _send_raw_telegram_method(
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": f"Menjalankan {cmd_val}..."},
+        )
+        dummy_update = TelegramCentralUpdate(
+            update_id=int(str(callback_query.get("id") or "0").isdigit() and callback_query["id"] or 0),
+            telegram_user_id=sender_id,
+            telegram_message_id=msg.get("message_id"),
+            status="processing",
+        )
+        db.add(dummy_update)
+        db.flush()
+        await _try_dispatch_webchat_command_for_telegram(cmd_val, db, user, link, chat_id, dummy_update)
+        return {"ok": True, "wcmd": cmd_val}
+
     if data.startswith("fopen:"):
         fid = data.split(":", 1)[1].strip()
         await _send_raw_telegram_method(
@@ -2060,8 +2077,11 @@ def _format_numbered_sections(text: str) -> str:
 
     intro = _dedupe_intro_lines(parts[0].strip()) if parts[0].strip() else ""
     formatted_items = []
+    seq_num = 0
     for i in range(1, len(parts), 2):
-        num = int(parts[i])
+        raw_num = int(parts[i])
+        seq_num = (seq_num + 1) if (raw_num == 1 and seq_num > 0) else raw_num
+        num = seq_num
         body = parts[i + 1].strip()
         lines = [re.sub(r"^[-•*]\s+", "", ln.strip()) for ln in body.splitlines() if ln.strip()]
         if not lines:
@@ -3459,6 +3479,91 @@ async def _handle_filesaya_command(
 
     db.commit()
     return True
+
+# === FASE1_WEBCHAT_BRIDGE_HELPER ===
+async def _try_dispatch_webchat_command_for_telegram(
+    raw_text: str,
+    db: Session,
+    user: User,
+    link: TelegramCentralLink,
+    chat_id: int,
+    update: TelegramCentralUpdate,
+) -> bool:
+    """Jembatan perintah Webchat (file, folder, template, ekspor ulang, admin) ke Bot Telegram."""
+    import re as _re_wb
+    from app.services.web_chat_commands import handle_web_chat_command
+
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("/"):
+        cleaned = _re_wb.sub(r"^(/[a-z0-9_]+)@[a-z0-9_]+", r"\1", cleaned, count=1, flags=_re_wb.IGNORECASE)
+
+    # Pastikan thread percakapan aktif tersedia agar riwayat Web & Telegram sinkron
+    if not link.conversation_id:
+        conv = Conversation(user_id=user.id, title=cleaned[:60] or "Chat Telegram")
+        db.add(conv)
+        db.flush()
+        link.conversation_id = conv.id
+
+    try:
+        cmd_res = handle_web_chat_command(db, user, cleaned, conv_id=link.conversation_id)
+    except Exception as exc:
+        update.user_id = user.id
+        update.status = "completed"
+        update.completed_at = _utc_now()
+        db.commit()
+        await _send_message(chat_id, f"⚠️ {str(exc)}", reply_markup=_workspace_menu_markup())
+        return True
+
+    if cmd_res is None:
+        return False
+
+    answer_text = str(cmd_res.get("answer") or "").strip()
+    skill_name = str(cmd_res.get("skill") or "command")
+    actions = cmd_res.get("actions") if isinstance(cmd_res.get("actions"), list) else []
+
+    db.add(Message(conversation_id=link.conversation_id, role="user", content=cleaned, skill=skill_name))
+    db.add(Message(conversation_id=link.conversation_id, role="assistant", content=answer_text, skill=skill_name))
+    update.user_id = user.id
+    update.status = "completed"
+    update.error_code = None
+    update.completed_at = _utc_now()
+    db.commit()
+
+    # Susun tombol inline jika ada aksi command (misalnya 6 pilihan /template)
+    inline_rows = []
+    download_items = []
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        atype = str(act.get("type") or "")
+        if atype == "command":
+            val = str(act.get("value") or "").strip()
+            lbl = str(act.get("label") or val).strip()
+            cb = f"wcmd:{val}"
+            if val and len(cb.encode("utf-8")) <= 64:
+                inline_rows.append([{"text": lbl[:40], "callback_data": cb}])
+        elif atype == "download_file":
+            download_items.append(act)
+
+    markup = {"inline_keyboard": inline_rows} if inline_rows else _workspace_menu_markup()
+    if answer_text:
+        await _send_message(chat_id, answer_text, reply_markup=markup)
+
+    # Kirim langsung file biner hasil /ekspor_ulang atau /template <nama> ke chat Telegram
+    for dl in download_items:
+        fid = str(dl.get("file_id") or "").strip()
+        fname = str(dl.get("filename") or "").strip()
+        if fid and "." in fname:
+            stem, ext = fname.rsplit(".", 1)
+            try:
+                await send_generated_document(chat_id, str(user.id), fid, ext.lower(), stem)
+            except Exception as dl_exc:
+                await _send_message(chat_id, f"⚠️ File siap di Workspace (ID: {fid}), namun pengiriman lampiran gagal: {dl_exc}")
+
+    return True
+
 
 @router.post("/webhook")
 async def central_telegram_webhook(
@@ -5169,6 +5274,9 @@ async def central_telegram_webhook(
 
     if await _handle_filesaya_command(text, db, user, chat_id, update):
         return {"ok": True, "workspace_section": "files"}
+
+    if await _try_dispatch_webchat_command_for_telegram(text, db, user, link, chat_id, update):
+        return {"ok": True, "workspace_section": "webchat_command"}
 
     if menu_choice in workspace_placeholders:
         update.user_id = user.id

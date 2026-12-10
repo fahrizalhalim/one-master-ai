@@ -1,6 +1,7 @@
 """Endpoint automation pengguna ONE MASTER AI."""
 
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -32,6 +33,24 @@ from app.services.token_service import (
     complete_reservation,
     reserve_tokens,
 )
+
+
+def _normalize_repeated_numbering(val: Any) -> Any:
+    if isinstance(val, str):
+        seq = 0
+        def _rep(m: re.Match) -> str:
+            nonlocal seq
+            n = int(m.group(2))
+            seq = (seq + 1) if (n == 1 and seq > 0) else n
+            return f"{m.group(1)}{seq}.{m.group(3)}"
+        return re.sub(r"(?m)^(\s*)(\d+)\.(\s+)", _rep, val)
+    if isinstance(val, dict):
+        out = dict(val)
+        for k in ("message", "text", "summary", "result", "output", "content"):
+            if isinstance(out.get(k), str):
+                out[k] = _normalize_repeated_numbering(out[k])
+        return out
+    return val
 
 router = APIRouter(prefix="/api/v1/automation", tags=["automation"])
 
@@ -289,7 +308,7 @@ async def execute_automation_workflow(
                 "message": "Workflow selesai, tetapi hasil melebihi batas tampilan 64 KB."
             }
         elif isinstance(result, dict):
-            stored_result = result
+            stored_result = _normalize_repeated_numbering(result)
         elif isinstance(result, list):
             stored_result = {"items": result}
         else:
