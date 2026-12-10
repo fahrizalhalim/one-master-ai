@@ -332,6 +332,36 @@ def handle_web_chat_command(
         res = try_export_last_assistant_message(db, user, conv_id or "", f"buat ulang dalam {fmt}", template_id=tpl)
         return res or {"skill": "workspace", "answer": "Belum ada jawaban/dokumen sebelumnya di percakapan ini untuk diekspor ulang."}
 
+    if cmd in {"/stats", "/models", "/topqueries", "/setquota"}:
+        if (user.role or "").strip().lower() != "admin":
+            return {"skill": "command", "answer": "⛔ Perintah ini khusus untuk akun Administrator."}
+        import re as _re_html
+        from app.services.admin_observability_service import (
+            admin_set_user_daily_quota,
+            build_admin_models_html,
+            build_admin_stats_html,
+            build_top_queries_html,
+        )
+
+        def _html_to_plain(raw_html: str) -> str:
+            txt = (raw_html or "").replace("&", "&").replace("<", "<").replace(">", ">")
+            txt = txt.replace("<b>", "").replace("</b>", "").replace("<code>", "`").replace("</code>", "`")
+            txt = txt.replace("<i>", "").replace("</i>", "")
+            return _re_html.sub(r"<[^>]+>", "", txt)
+
+        if cmd == "/stats":
+            out = _html_to_plain(build_admin_stats_html(db))
+        elif cmd == "/models":
+            out = _html_to_plain(build_admin_models_html(db))
+        elif cmd == "/topqueries":
+            out = _html_to_plain(build_top_queries_html())
+        else:
+            if not arg1 or not arg2.isdigit():
+                out = "⚠️ Format salah. Gunakan:\n/setquota email@domain.com 100000"
+            else:
+                out = _html_to_plain(admin_set_user_daily_quota(db, arg1, int(arg2)))
+        return {"skill": "command", "answer": out}
+
     if cmd == "/status":
         if user.role == "admin":
             ans = f"👑 Akun Administrator: {user.full_name or user.email}\nStatus: Aktif · Kuota AI: Tanpa batas"
