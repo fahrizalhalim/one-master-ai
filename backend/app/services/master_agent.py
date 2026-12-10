@@ -637,26 +637,55 @@ def ask_ai(
                 reason=f"sumopod_{sumopod_fail_reason};openrouter_{or_fb.reason}",
             ) from or_fb
 
+    from app.services.semantic_cache import (
+        circuit_breaker,
+        lookup_semantic_cache,
+        store_semantic_cache,
+    )
+
+    # 1. Cek Semantic Cache (khusus chat teks biasa non-personal & tanpa lampiran)
+    cacheable = (not image_data_url) and (not prefer_sumopod) and (8 <= len((prompt or "").strip()) <= 2000)
+    if cacheable:
+        cached_hit = lookup_semantic_cache(prompt)
+        if cached_hit is not None:
+            return cached_hit
+
     groq_reason = "skipped_image" if image_data_url else "skipped"
     if not image_data_url:
-        try:
-            return ask_groq_buffer(prompt, max_output_tokens=output_limit, cancel_event=cancel_event)
-        except RouterCancelledError as ce:
-            raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
-        except RouterFallbackError as gr_err:
-            if cancel_event is not None and cancel_event.is_set():
-                raise ProviderCancelledError(0, 0, "groq", "cancelled") from gr_err
-            groq_reason = gr_err.reason
+        if circuit_breaker.is_open("groq"):
+            groq_reason = "circuit_open"
+        else:
+            try:
+                res = ask_groq_buffer(prompt, max_output_tokens=output_limit, cancel_event=cancel_event)
+                circuit_breaker.record_success("groq")
+                if cacheable:
+                    store_semantic_cache(prompt, res.get("text", ""), res.get("provider", "groq"), res.get("model", ""))
+                return res
+            except RouterCancelledError as ce:
+                raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
+            except RouterFallbackError as gr_err:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError(0, 0, "groq", "cancelled") from gr_err
+                circuit_breaker.record_failure("groq")
+                groq_reason = gr_err.reason
 
     or_reason = "skipped"
-    try:
-        return ask_openrouter_primary(prompt, max_output_tokens=output_limit, image_data_url=image_data_url, cancel_event=cancel_event)
-    except RouterCancelledError as ce:
-        raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
-    except RouterFallbackError as or_err:
-        if cancel_event is not None and cancel_event.is_set():
-            raise ProviderCancelledError(0, 0, "openrouter", "cancelled") from or_err
-        or_reason = or_err.reason
+    if circuit_breaker.is_open("openrouter"):
+        or_reason = "circuit_open"
+    else:
+        try:
+            res = ask_openrouter_primary(prompt, max_output_tokens=output_limit, image_data_url=image_data_url, cancel_event=cancel_event)
+            circuit_breaker.record_success("openrouter")
+            if cacheable:
+                store_semantic_cache(prompt, res.get("text", ""), res.get("provider", "openrouter"), res.get("model", ""))
+            return res
+        except RouterCancelledError as ce:
+            raise ProviderCancelledError(ce.prompt_tokens, ce.completion_tokens, ce.provider, ce.model) from ce
+        except RouterFallbackError as or_err:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError(0, 0, "openrouter", "cancelled") from or_err
+            circuit_breaker.record_failure("openrouter")
+            or_reason = or_err.reason
 
 
     try:
