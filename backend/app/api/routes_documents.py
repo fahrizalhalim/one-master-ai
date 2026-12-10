@@ -80,3 +80,59 @@ def download_document(
         media_type=media_type,
         filename=dl_name or path.name,
     )
+
+
+class ThesisReviewRequest(BaseModel):
+    title: str = Field(..., min_length=3, max_length=200)
+    draft_text: str = Field(..., min_length=50, max_length=80000)
+    thesis_key: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/thesis-review")
+def thesis_revision_review_endpoint(
+    data: ThesisReviewRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.academic_service import run_thesis_revision_review
+    try:
+        return run_thesis_revision_review(
+            user_id=str(current_user.id),
+            title=data.title,
+            draft_text=data.draft_text,
+            thesis_key=data.thesis_key,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Gagal memproses pra-review skripsi: {exc}")
+
+
+@router.post("/generate-academic")
+def generate_academic_document(
+    data: GenerateRequest,
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.academic_service import create_academic_docx, create_academic_pdf
+    from app.services.document_title_helper import resolve_document_title
+    import re as _re
+
+    try:
+        path = (
+            create_academic_pdf(data.title, data.content, current_user.id)
+            if data.format == "pdf"
+            else create_academic_docx(data.title, data.content, current_user.id)
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Gagal membuat dokumen akademik: {exc}")
+
+    smart_title = resolve_document_title(data.title, data.content, prefer_content=True)
+    safe_base = _re.sub(r"[^A-Za-z0-9\s_-]+", "", smart_title or "Dokumen_Akademik").strip()
+    safe_base = _re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_Akademik"
+    display_name = f"{safe_base}_Akademik.{data.format}"
+    try:
+        path.with_name(f"{path.stem}.name.txt").write_text(display_name, encoding="utf-8")
+    except Exception:
+        pass
+    return {
+        "filename": display_name,
+        "download_url": f"/api/v1/documents/download/{path.name}",
+        "format": data.format,
+    }
