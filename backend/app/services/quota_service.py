@@ -82,7 +82,15 @@ def effective_daily_token_limit(db: Session, user: User) -> int | None:
     if latest_sub is not None and latest_sub.status == "reset_zero":
         return 0
 
-    # Pengguna tanpa langganan aktif memakai paket Starter.
+    # Kebijakan berbasis peran: Admin & Dosen mendapat kuota prioritas default
+    role_val = (user.role or "").strip().lower()
+    prof_val = (user.profession or "").strip().lower()
+    if role_val == "admin" or prof_val == "dosen":
+        return 250000
+    if prof_val == "mahasiswa":
+        return 75000
+
+    # Pengguna umum tanpa langganan aktif memakai paket Starter.
     return DAILY_PACKAGE_LIMITS["starter"]
 
 

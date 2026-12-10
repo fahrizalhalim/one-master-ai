@@ -756,14 +756,20 @@ def _chat_impl(
         )
         db.commit()
 
+        # Semantic Cache Hit = 0 token terpakai (kuota pengguna dikembalikan utuh).
+        is_cache_hit = result.get("provider_route") == "semantic_cache"
+        billed_total = 0 if is_cache_hit else result["total_tokens"]
+        billed_prompt = 0 if is_cache_hit else result["prompt_tokens"]
+        billed_comp = 0 if is_cache_hit else result["completion_tokens"]
+
         # Jika settlement gagal, hasil AI tetap tersimpan dengan status received.
         try:
             complete_reservation(
                 db=db,
                 reservation_id=reservation.id,
-                actual_tokens=result["total_tokens"],
-                prompt_tokens=result["prompt_tokens"],
-                completion_tokens=result["completion_tokens"],
+                actual_tokens=billed_total,
+                prompt_tokens=billed_prompt,
+                completion_tokens=billed_comp,
                 skill=result["skill"],
                 model=result.get("model"),
             )
