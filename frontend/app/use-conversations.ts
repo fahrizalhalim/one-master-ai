@@ -11,6 +11,7 @@ export type ConvItem = {
 };
 
 export type ConvMessage = {
+  id?: string;
   role: string;
   skill: string;
   content: string;
@@ -132,6 +133,45 @@ export function useConversations(token: string | null) {
     [token, activeId, headers]
   );
 
+  const deleteAllConversations = useCallback(async () => {
+    if (!token || conversations.length === 0) return;
+
+    const ids = conversations.map((x) => x.id);
+    await Promise.all(
+      ids.map((id) =>
+        fetch(`${API_URL}/api/v1/conversations/${id}`, {
+          method: "DELETE",
+          headers: headers(),
+        }).catch(() => null)
+      )
+    );
+
+    if (tokenRef.current !== token) return;
+
+    setConversations([]);
+    setActiveId(null);
+  }, [token, conversations, headers]);
+
+  const fetchMessagesAfter = useCallback(
+    async (id: string, afterIso?: string): Promise<ConvMessage[] | null> => {
+      if (!token) return null;
+      try {
+        const qs = afterIso ? `?after=${encodeURIComponent(afterIso)}` : "";
+        const res = await fetch(`${API_URL}/api/v1/conversations/${id}${qs}`, {
+          headers: headers(),
+          cache: "no-store",
+        });
+        if (!res.ok || tokenRef.current !== token) return null;
+        const detail = await res.json();
+        if (tokenRef.current !== token) return null;
+        return Array.isArray(detail.messages) ? detail.messages : [];
+      } catch {
+        return null;
+      }
+    },
+    [token, headers]
+  );
+
   return {
     conversations: loadedForToken === token ? conversations : [],
     conversationsLoaded: Boolean(token) && loadedForToken === token,
@@ -139,7 +179,9 @@ export function useConversations(token: string | null) {
     setActiveId,
     refresh,
     loadConversation,
+    fetchMessagesAfter,
     newConversation,
     deleteConversation,
+    deleteAllConversations,
   };
 }

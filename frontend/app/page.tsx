@@ -78,6 +78,7 @@ type StorageInfo = {
 function StoragePanel({ token }: { token: string }) {
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [expanded, setExpanded] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -132,14 +133,16 @@ function StoragePanel({ token }: { token: string }) {
 
   return (
     <div className="rounded-2xl border border-gray-800 bg-neutral-950/60 p-3">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <p className="text-xs font-semibold text-gray-300">
-          Penyimpanan Dokumen
-        </p>
-        <span className="text-xs text-gray-400">Storage</span>
-      </div>
-
-      {loading ? (
+      <button type="button" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded} className="flex w-full items-center justify-between gap-2 text-left">
+        <p className="text-xs font-semibold text-gray-300">Penyimpanan Dokumen</p>
+        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-400 transition-colors hover:text-white">
+          <span>{expanded ? "Tutup" : "Detail"}</span>
+          <span className="text-[10px]">{expanded ? "▴" : "▾"}</span>
+        </span>
+      </button>
+      {expanded && (
+        <div className="mt-2 border-t border-gray-800/80 pt-2">
+          {loading ? (
         <p className="text-xs text-gray-500">Memuat informasi penyimpanan…</p>
       ) : !storage ? (
         <p className="text-xs text-gray-500">
@@ -204,6 +207,8 @@ function StoragePanel({ token }: { token: string }) {
           )}
         </>
       )}
+        </div>
+      )}
     </div>
   );
 }
@@ -217,8 +222,9 @@ export default function Home() {
     activeId,
     refresh,
     loadConversation,
+    fetchMessagesAfter,
     newConversation,
-    deleteConversation,
+    deleteConversation, deleteAllConversations,
   } = useConversations(token);
 
   const [showPasswordModal, setShowPasswordModal] = useState(false);
@@ -230,6 +236,47 @@ export default function Home() {
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSuccess, setPwSuccess] = useState<string | null>(null);
   const [showAllSlash, setShowAllSlash] = useState(false);
+  const [showPackageInfoModal, setShowPackageInfoModal] = useState(false);
+  const [publicPackages, setPublicPackages] = useState<Array<{
+    code: string;
+    name: string;
+    description: string;
+    amount_idr: number;
+    token_amount: number;
+    daily_token_limit: number;
+    duration_days: number;
+    memory_limit: number;
+    max_rag_files: number;
+    max_upload_mb: number;
+    max_automations: number;
+    telegram_access: boolean;
+    badge_label: string;
+    features_summary: string;
+    max_users: number | null;
+    active_users: number;
+    available_slots: number | null;
+    is_full: boolean;
+  }>>([]);
+  const [loadingPackages, setLoadingPackages] = useState(false);
+
+  const openPackageInfoModal = useCallback(async () => {
+    setShowPackageInfoModal(true);
+    setLoadingPackages(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/topup/packages`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setPublicPackages(Array.isArray(data.packages) ? data.packages : []);
+      }
+    } catch {
+      // Abaikan gangguan jaringan sementara; tampilan tetap menampilkan info akun aktif.
+    } finally {
+      setLoadingPackages(false);
+    }
+  }, [token]);
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
@@ -337,6 +384,54 @@ export default function Home() {
     if (!loading && !token) router.replace("/login");
   }, [loading, token, router]);
 
+  // Sinkronisasi pesan baru dari Telegram / automasi ke percakapan aktif
+  useEffect(() => {
+    if (!token || !activeId || busy) return;
+    let cancelled = false;
+
+    const tick = async () => {
+      if (cancelled || typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const incoming = await fetchMessagesAfter(activeId);
+      if (cancelled || !incoming) return;
+
+      setMessages((prev) => {
+        if (incoming.length === prev.length) {
+          const sameTail =
+            prev.length === 0 ||
+            (prev[prev.length - 1]?.content === incoming[incoming.length - 1]?.content &&
+              prev[prev.length - 1]?.role === incoming[incoming.length - 1]?.role);
+          if (sameTail) return prev;
+        }
+        if (incoming.length < prev.length) return prev;
+
+        const existingKeys = new Set(prev.map((m) => `${m.role}::${m.content}`));
+        const appended = incoming
+          .filter((m) => !existingKeys.has(`${m.role}::${m.content}`))
+          .map((m) => ({
+            role: m.role as "user" | "assistant",
+            content: m.content,
+            skill: m.skill || undefined,
+          }));
+
+        if (appended.length > 0) {
+          void loadQuota();
+          void refresh();
+          return [...prev, ...appended];
+        }
+        return prev;
+      });
+    };
+
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 3500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [token, activeId, busy, fetchMessagesAfter, loadQuota, refresh]);
+
   // Auto-scroll ke bawah saat pesan baru
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -375,6 +470,11 @@ export default function Home() {
 
   async function removeConversation(id: string) {
     await deleteConversation(id);
+    setMessages([]);
+  }
+
+  async function removeAllConversations() {
+    await deleteAllConversations();
     setMessages([]);
   }
 
@@ -429,11 +529,33 @@ export default function Home() {
       const errorMessage =
         err instanceof Error ? err.message : "tidak diketahui";
 
-      const tokenExhausted =
-        /kuota paket harian tidak mencukupi|saldo top.?up tidak cukup|saldo top.?up tidak mencukupi|token tidak mencukupi/i.test(errorMessage);
+      const neverToppedUp =
+        user?.role !== "admin" &&
+        (isNewUnpaidUser || /belum memiliki paket aktif/i.test(errorMessage));
 
-      if (user?.role !== "admin" && tokenExhausted) {
-        router.push("/topup");
+      if (neverToppedUp) {
+        setMessages((m) => [
+          ...m,
+          {
+            role: "assistant",
+            content:
+              "🪙 **Akun Anda belum memiliki paket aktif maupun saldo token.**\n\nSilakan lakukan **Top Up** terlebih dahulu untuk mengaktifkan kuota harian, saldo token, dan seluruh fitur workspace ONE MASTER AI.\n\n👉 [Pilih Paket & Top Up Sekarang](/topup)",
+          },
+        ]);
+        return;
+      }
+
+      const isDailyLimitErr =
+        /sisa batas harian tidak mencukupi|batas pemakaian token harian tidak mencukupi|kuota paket harian tidak mencukupi/i.test(errorMessage);
+
+      if (user?.role !== "admin" && isDailyLimitErr) {
+        setMessages((m) => [
+          ...m,
+          {
+            role: "assistant",
+            content: `⚠️ **Batas Kuota Harian Tercapai**\n\n${errorMessage}\n\nKuota harian Anda akan direset otomatis pukul **00.00 WIT**, atau Anda dapat melakukan [Top Up / perpanjang paket](/topup) untuk memperbarui kuota.`,
+          },
+        ]);
         return;
       }
 
@@ -453,9 +575,39 @@ export default function Home() {
     }
   }
 
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [tokenCardExpanded, setTokenCardExpanded] = useState(false);
+  const [infoMenuOpen, setInfoMenuOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("omai_theme");
+      const active = saved === "light" || saved === "dark"
+        ? saved
+        : document.documentElement.dataset.theme === "light"
+          ? "light"
+          : "dark";
+      setTheme(active);
+      document.documentElement.dataset.theme = active;
+    } catch {
+      document.documentElement.dataset.theme = "dark";
+    }
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem("omai_theme", next);
+      } catch {}
+      document.documentElement.dataset.theme = next;
+      return next;
+    });
+  }, []);
+
   if (loading || !token || !user) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-black text-gray-400">
+      <main className="flex min-h-[100dvh] items-center justify-center bg-black text-gray-400">
         Memuat…
       </main>
     );
@@ -485,18 +637,11 @@ export default function Home() {
           className="w-full resize-none bg-transparent px-1 text-sm leading-relaxed text-white placeholder-gray-400 outline-none sm:text-[15px]"
         />
         <div className="mt-2.5 flex items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5 [&_button]:!h-9 [&_button]:!rounded-full [&_button]:!border-gray-800 [&_button]:!bg-neutral-900/80 [&_button]:!px-3 [&_button]:!text-xs [&_button:hover]:!border-gray-700 [&_button:hover]:!bg-neutral-800">
+          <div className="omai-tool-btn-wrap flex flex-wrap items-center gap-1.5">
             <UploadButton token={token} attached={attached} onAttached={(f) => setAttached(f)} onClear={() => setAttached(null)} />
-            <div className="relative inline-flex items-center">
-              <select value={templateId} onChange={(e) => setTemplateId(e.target.value)} aria-label="Template" className="h-9 cursor-pointer appearance-none rounded-full border border-transparent bg-transparent pl-3 pr-7 text-xs font-medium text-gray-300 outline-none transition-colors hover:border-gray-800 hover:bg-neutral-900 hover:text-white">
-                <option value="" className="bg-neutral-950 text-gray-200">Template Default</option>
-                {TEMPLATE_PRESETS.map((tpl) => (<option key={tpl.id} value={tpl.id} className="bg-neutral-950 text-gray-200">{tpl.label}</option>))}
-              </select>
-              <span className="pointer-events-none absolute right-2.5 text-[10px] text-gray-400">▾</span>
-            </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <div className="[&_button]:!h-9 [&_button]:!rounded-full [&_button]:!border-gray-800 [&_button]:!bg-neutral-900/80 [&_button]:!px-3 [&_button]:!text-xs [&_button:hover]:!border-gray-700 [&_button:hover]:!bg-neutral-800">
+            <div className="omai-tool-btn-wrap">
               <VoiceRecordButton token={token} attached={attached} onAttached={(f) => setAttached(f)} disabled={busy} />
             </div>
             <button type="submit" title="Kirim" aria-label="Kirim" disabled={busy || (!input.trim() && !attached)} className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-white text-sm font-bold text-black transition-colors hover:bg-gray-200 disabled:cursor-not-allowed disabled:bg-neutral-800 disabled:text-gray-500">↑</button>
@@ -515,30 +660,40 @@ export default function Home() {
   const heroContext = attached
     ? {
         badge: `📎 ${attached.filename}`,
-        title: "Siap mengolah file Anda",
+        titlePrefix: "Siap ",
+        titleFocus: "mengolah file",
+        titleSuffix: " Anda",
         subtitle: "Pilih aksi cepat di bawah atau tulis instruksi analisis yang Anda inginkan.",
       }
     : activeTpl
     ? {
         badge: activeTpl.label,
-        title: "Siap menyusun dokumen terstruktur",
+        titlePrefix: "Siap menyusun ",
+        titleFocus: "dokumen terstruktur",
+        titleSuffix: "",
         subtitle: "Tuliskan topik, kerangka, atau detail isi dokumen yang ingin dibuat.",
       }
     : user.role === "admin"
     ? {
         badge: `${timeGreeting}${displayName ? `, ${displayName}` : ""}`,
-        title: "Apa yang ingin kita rancang hari ini?",
+        titlePrefix: "Apa yang ingin kita ",
+        titleFocus: "rancang",
+        titleSuffix: " hari ini?",
         subtitle: "Mulai diskusi, kelola otomatisasi sistem, atau olah dokumen workspace Anda.",
       }
     : conversations.length === 0
     ? {
         badge: `${timeGreeting}${displayName ? `, ${displayName}` : ""}`,
-        title: "Ide apa yang ingin kita wujudkan hari ini?",
+        titlePrefix: "Ide apa yang ingin kita ",
+        titleFocus: "wujudkan",
+        titleSuffix: " hari ini?",
         subtitle: "Tanyakan apa saja, lampirkan file untuk dianalisis, atau buat dokumen siap pakai.",
       }
     : {
         badge: `${timeGreeting}${displayName ? `, ${displayName}` : ""}`,
-        title: "Apa fokus kita hari ini?",
+        titlePrefix: "Apa ",
+        titleFocus: "fokus",
+        titleSuffix: " kita hari ini?",
         subtitle: "Lanjutkan riset, susun dokumen otomatis, atau eksplorasi file di workspace Anda.",
       };
 
@@ -560,18 +715,31 @@ export default function Home() {
           <div className="space-y-2.5 border-b border-gray-800/80 p-3.5">
             <div className="flex items-center gap-2">
               <button type="button" onClick={startNew} className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border border-gray-700 bg-neutral-950 px-3.5 text-xs font-semibold text-white transition-colors hover:border-gray-600 hover:bg-neutral-900">
-                <span>+</span><span>Percakapan Baru</span>
+                <span>+</span><span>Chat Baru</span>
               </button>
               <button type="button" onClick={closeSidebar} title="Tutup sidebar" className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-gray-800 bg-neutral-950 text-xs text-gray-400 transition-colors hover:border-gray-700 hover:bg-neutral-900 hover:text-white">✕</button>
             </div>
-            <div className="flex flex-col gap-1.5 rounded-2xl border border-gray-800/80 bg-neutral-950/70 p-2">
+            <div className="space-y-1.5 border-t border-gray-800/80 pt-2.5">
               <TelegramSyncBadge token={token} activeConversationId={activeId} />
               <RagPersonaSidebarPanel token={token} />
             </div>
           </div>
           <div className="flex-1 space-y-3 overflow-y-auto p-3 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-gray-800">
             <div className="space-y-1">
-              <p className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-gray-500">Riwayat Chat</p>
+              <div className="flex items-center justify-between px-2 pb-1">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">Riwayat Chat</p>
+                {conversations.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void removeAllConversations()}
+                    title="Hapus semua riwayat chat"
+                    style={{ fontSize: "11px", lineHeight: "16px" }}
+                    className="p-0 text-[11px] font-semibold uppercase tracking-wider text-gray-500 transition-colors hover:text-red-400"
+                  >
+                    Hapus Semua
+                  </button>
+                )}
+              </div>
               {conversations.length === 0 ? (
                 <p className="px-2 py-2 text-xs text-gray-500">Belum ada percakapan.</p>
               ) : (
@@ -585,6 +753,9 @@ export default function Home() {
             </div>
           </div>
           <div className="space-y-2.5 border-t border-gray-800/80 p-3">
+            <div className="px-1">
+              <PackageStatus user={user} />
+            </div>
             <div className="flex items-center gap-2 px-1 text-xs text-gray-400">
               <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
               <span className="truncate font-medium text-gray-300" title={user.full_name ? `${user.full_name} (${user.email || ""})` : user.email || ""}>
@@ -592,11 +763,16 @@ export default function Home() {
               </span>
             </div>
             <div className="rounded-2xl border border-gray-800 bg-neutral-950/60 p-3">
-              <div className="mb-1.5 flex items-center justify-between gap-2">
+              <button type="button" onClick={() => setTokenCardExpanded((v) => !v)} aria-expanded={tokenCardExpanded} className="flex w-full items-center justify-between gap-2 text-left">
                 <p className="text-xs font-semibold text-gray-300">Paket & Saldo Token</p>
-                <span className="text-[11px] text-gray-400">{quota?.unlimited || user.role === "admin" ? "Tanpa batas" : "Token"}</span>
-              </div>
-              {quota?.unlimited || user.role === "admin" ? (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-400 transition-colors hover:text-white">
+                  <span>{tokenCardExpanded ? "Tutup" : "Detail"}</span>
+                  <span className="text-[10px]">{tokenCardExpanded ? "▴" : "▾"}</span>
+                </span>
+              </button>
+              {tokenCardExpanded && (
+                <div className="mt-2 border-t border-gray-800/80 pt-2">
+                  {quota?.unlimited || user.role === "admin" ? (
                 <div className="space-y-1 text-xs">
                   <div className="flex justify-between"><span className="text-gray-400">Kuota harian</span><span className="font-semibold text-emerald-400">Tanpa batas</span></div>
                   <div className="flex justify-between"><span className="text-gray-400">Saldo top-up</span><span className="font-semibold text-emerald-400">Tanpa batas</span></div>
@@ -609,6 +785,8 @@ export default function Home() {
                 </div>
               ) : (
                 <p className="text-xs text-gray-500">Memuat info paket…</p>
+              )}
+                </div>
               )}
             </div>
             <StoragePanel token={token} />
@@ -662,7 +840,6 @@ export default function Home() {
             >
               ☰
             </button>
-            <PackageStatus user={user} />
           </div>
 
           <div className="flex items-center gap-2 text-xs text-gray-400">
@@ -688,15 +865,80 @@ export default function Home() {
                     <svg className="h-3.5 w-3.5 shrink-0 text-emerald-400 transition-transform group-hover:scale-105" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5"/></svg>
                     <span className="hidden text-gray-400 sm:inline">Saldo</span>
                     <span className="font-semibold tabular-nums text-emerald-300">{(quota.topup_balance ?? 0).toLocaleString("id-ID")}</span>
-                    <span className="text-[10px] font-medium text-emerald-500/80">token</span>
+                    
                   </Link>
                 ))}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setInfoMenuOpen((v) => !v)}
+                  title="Info & Pengaturan Tema"
+                  aria-label="Info & Pengaturan Tema"
+                  aria-expanded={infoMenuOpen}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-gray-800 bg-neutral-950 text-gray-200 transition-colors hover:border-gray-700 hover:bg-gray-900 hover:text-white"
+                >
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M12 16v-4" />
+                    <path d="M12 8h.01" />
+                  </svg>
+                </button>
+
+                {infoMenuOpen && (
+                  <>
+                    <div
+                      aria-hidden="true"
+                      onClick={() => setInfoMenuOpen(false)}
+                      className="fixed inset-0 z-40"
+                    />
+                    <div className="absolute right-0 z-50 mt-2 w-48 origin-top-right rounded-xl border border-gray-800 bg-neutral-950 p-1.5 shadow-xl">
+                      {user && user.role !== "admin" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInfoMenuOpen(false);
+                            openPackageInfoModal();
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-gray-200 transition-colors hover:bg-neutral-900 hover:text-white"
+                        >
+                          <svg className="h-3.5 w-3.5 shrink-0 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <circle cx="12" cy="12" r="10" />
+                            <path d="M12 16v-4" />
+                            <path d="M12 8h.01" />
+                          </svg>
+                          <span>Info</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          toggleTheme();
+                          setInfoMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-gray-200 transition-colors hover:bg-neutral-900 hover:text-white"
+                      >
+                        {theme === "dark" ? (
+                          <>
+                            <svg className="h-3.5 w-3.5 shrink-0 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                            <span>Tema Terang</span>
+                          </>
+                        ) : (
+                          <>
+                            <svg className="h-3.5 w-3.5 shrink-0 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                            <span>Tema Gelap</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
           </div>
         </header>
 
         {messages.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-12">
-            <div className="w-full max-w-3xl">
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-start overflow-y-auto px-4 pt-3 pb-16 sm:pt-4 sm:pb-12">
+            <div className="my-auto w-full max-w-3xl">
               {isNewUnpaidUser ? (
                 <NewUserOnboarding timeGreeting={timeGreeting} displayName={displayName} profession={user.profession} onStartChat={() => chatInputRef.current?.focus()} />
               ) : (
@@ -705,7 +947,7 @@ export default function Home() {
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
                     <span className="truncate">{heroContext.badge}</span>
                   </div>
-                  <h2 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">{heroContext.title}</h2>
+                  <h2 style={{ fontFamily: "var(--font-plus-jakarta), var(--font-geist-sans), sans-serif" }} className="mx-auto max-w-2xl text-[1.85rem] leading-[1.18] tracking-[-0.025em] sm:text-[2.45rem]"><span className="font-light text-zinc-400">{heroContext.titlePrefix}</span><span className="font-semibold text-white">{heroContext.titleFocus}</span><span className="font-light text-zinc-400">{heroContext.titleSuffix}</span></h2>
                   <p className="mx-auto mt-2 max-w-xl text-xs leading-relaxed text-gray-400 sm:text-sm">{heroContext.subtitle}</p>
                 </div>
               )}
@@ -897,6 +1139,221 @@ export default function Home() {
           </div>
         </div>
       )}
+
+      {showPackageInfoModal && user && user.role !== "admin" && (() => {
+        const currentPkg =
+          publicPackages.find((p) => p.code === user.package_code) || null;
+        const activePkgName =
+          user.package_name ||
+          currentPkg?.name ||
+          (user.package_code ? user.package_code : "Paket Gratis / Dasar");
+        const activeBadge =
+          PACKAGE_DISPLAY[user.package_code || ""]?.icon || "📦";
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/80 p-3 sm:p-5"
+            onClick={() => setShowPackageInfoModal(false)}
+          >
+            <div
+              className="my-auto w-full max-w-3xl rounded-2xl border border-gray-800 bg-neutral-950 p-5 text-gray-100 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-gray-800 pb-3.5">
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    ℹ️ Informasi Paket & Kuota Fasilitas
+                  </h2>
+                  <p className="mt-0.5 text-xs text-gray-400">
+                    Rincian status paket aktif Anda beserta perbandingan kuota seluruh paket standar.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPackageInfoModal(false)}
+                  className="rounded-lg border border-gray-800 px-2.5 py-1 text-xs text-gray-300 hover:bg-gray-900"
+                >
+                  ✕ Tutup
+                </button>
+              </div>
+
+              {/* Ringkasan Paket Aktif User */}
+              <div className="mt-4 rounded-xl border border-emerald-500/25 bg-emerald-950/15 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xl leading-none">{activeBadge}</span>
+                    <div>
+                      <p className="text-xs text-gray-400">Paket Aktif Anda Saat Ini</p>
+                      <p className="text-sm font-bold text-white">
+                        {activePkgName}
+                        {user.package_days_remaining != null && user.package_is_default === false && (
+                          <span className="ml-2 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                            {user.package_days_remaining} hari tersisa
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[11px] text-gray-400">Saldo Token Tersedia</p>
+                    <p className="text-sm font-bold tabular-nums text-emerald-300">
+                      {(quota?.topup_balance ?? 0).toLocaleString("id-ID")} token
+                    </p>
+                  </div>
+                </div>
+
+                {currentPkg && (
+                  <div className="mt-3 grid grid-cols-2 gap-2 border-t border-emerald-500/20 pt-3 text-[11px] sm:grid-cols-3">
+                    <div className="rounded-lg bg-black/50 px-2.5 py-2">
+                      <span className="text-gray-400">Batas Token Harian</span>
+                      <p className="mt-0.5 font-semibold text-white">
+                        {currentPkg.daily_token_limit.toLocaleString("id-ID")} tok/hari
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-black/50 px-2.5 py-2">
+                      <span className="text-gray-400">Memori Permanen</span>
+                      <p className="mt-0.5 font-semibold text-white">
+                        {currentPkg.memory_limit} memori
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-black/50 px-2.5 py-2">
+                      <span className="text-gray-400">Dokumen RAG</span>
+                      <p className="mt-0.5 font-semibold text-white">
+                        Maks. {currentPkg.max_rag_files} file
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-black/50 px-2.5 py-2">
+                      <span className="text-gray-400">Ukuran Upload</span>
+                      <p className="mt-0.5 font-semibold text-white">
+                        Maks. {currentPkg.max_upload_mb} MB/file
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-black/50 px-2.5 py-2">
+                      <span className="text-gray-400">Otomasi Terjadwal</span>
+                      <p className="mt-0.5 font-semibold text-white">
+                        {currentPkg.max_automations > 0
+                          ? `Maks. ${currentPkg.max_automations} tugas`
+                          : "Tidak tersedia"}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-black/50 px-2.5 py-2">
+                      <span className="text-gray-400">Bot Telegram</span>
+                      <p className="mt-0.5 font-semibold text-white">
+                        {currentPkg.telegram_access ? "Aktif" : "Tidak aktif"}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Daftar Seluruh Paket Standar */}
+              <div className="mt-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+                    Daftar Paket Standar Tersedia
+                  </h3>
+                  {loadingPackages && (
+                    <span className="text-[11px] text-gray-500">Memuat data paket...</span>
+                  )}
+                </div>
+
+                {publicPackages.length === 0 && !loadingPackages ? (
+                  <p className="rounded-xl border border-gray-800 bg-black/50 p-3 text-xs text-gray-400">
+                    Data paket belum tersedia. Silakan buka halaman Top Up untuk melihat penawaran terbaru.
+                  </p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {publicPackages.map((pkg) => {
+                      const isCurrent = pkg.code === user.package_code && user.package_is_default === false;
+                      const icon = PACKAGE_DISPLAY[pkg.code]?.icon || "📦";
+                      const extraNotes = pkg.features_summary
+                        ? pkg.features_summary
+                            .split(String.fromCharCode(10))
+                            .flatMap((line) => line.split(";"))
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                        : [];
+
+                      return (
+                        <div
+                          key={pkg.code}
+                          className={`flex flex-col justify-between rounded-xl border p-3.5 ${
+                            isCurrent
+                              ? "border-emerald-500/50 bg-emerald-950/10"
+                              : "border-gray-800 bg-black/60"
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-base leading-none">{icon}</span>
+                                  <span className="text-sm font-bold text-white">{pkg.name}</span>
+                                  {pkg.badge_label && (
+                                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                                      {pkg.badge_label}
+                                    </span>
+                                  )}
+                                  {isCurrent && (
+                                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                      Aktif
+                                    </span>
+                                  )}
+                                </div>
+                                {pkg.description && (
+                                  <p className="mt-1 text-[11px] text-gray-400">{pkg.description}</p>
+                                )}
+                              </div>
+                              <div className="text-right shrink-0">
+                                <p className="text-sm font-bold text-white">
+                                  Rp {pkg.amount_idr.toLocaleString("id-ID")}
+                                </p>
+                                <p className="text-[10px] text-gray-400">
+                                  / {pkg.duration_days} hari
+                                </p>
+                              </div>
+                            </div>
+
+                            <ul className="mt-3 space-y-1 border-t border-gray-800/80 pt-2.5 text-[11px] text-gray-300">
+                              <li>• Total Token Top Up: <strong>{pkg.token_amount.toLocaleString("id-ID")} token</strong></li>
+                              <li>• Batas Pemakaian Harian: <strong>{pkg.daily_token_limit.toLocaleString("id-ID")} token/hari</strong></li>
+                              <li>• Memori Permanen: <strong>{pkg.memory_limit} item</strong> · RAG: <strong>{pkg.max_rag_files} file</strong></li>
+                              <li>• Ukuran Upload Maksimal: <strong>{pkg.max_upload_mb} MB/file</strong></li>
+                              <li>
+                                • Otomasi: <strong>{pkg.max_automations > 0 ? `${pkg.max_automations} tugas` : "Tidak termasuk"}</strong> · Bot Telegram: <strong>{pkg.telegram_access ? "Ya" : "Tidak"}</strong>
+                              </li>
+                              {extraNotes.map((line, idx) => (
+                                <li key={idx} className="text-gray-400">• {line}</li>
+                              ))}
+                            </ul>
+                          </div>
+
+                          <div className="mt-3 flex items-center justify-between border-t border-gray-800/80 pt-2.5 text-[11px]">
+                            <span className="text-gray-400">
+                              {pkg.available_slots != null
+                                ? pkg.is_full
+                                  ? "Kuota penuh"
+                                  : `Sisa slot: ${pkg.available_slots}`
+                                : "Slot terbuka"}
+                            </span>
+                            <Link
+                              href="/topup"
+                              onClick={() => setShowPackageInfoModal(false)}
+                              className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-1 font-semibold text-emerald-300 hover:bg-emerald-900/40"
+                            >
+                              {isCurrent ? "Perpanjang / Top Up" : "Pilih Paket →"}
+                            </Link>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </main>
   );
 }

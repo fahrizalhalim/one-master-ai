@@ -119,15 +119,19 @@ def _format_insufficient_token_telegram_html(
         if bal < 0
         else f"{bal:,} token".replace(",", ".")
     )
+    is_never_topup = "belum memiliki paket aktif" in detail_low
     is_daily_limit = (
-        "batas harian" in detail_low or "batas pemakaian token harian" in detail_low
-    ) and "saldo top up" not in detail_low
-
-    header = (
-        "⚠️ <b>Batas Pemakaian Token Harian Tercapai</b>"
-        if is_daily_limit
-        else "⚠️ <b>Saldo Token Tidak Cukup</b>"
+        not is_never_topup
+        and ("batas harian" in detail_low or "batas pemakaian token harian" in detail_low)
+        and "saldo top up" not in detail_low
     )
+
+    if is_never_topup:
+        header = "🪙 <b>Aktifkan Paket & Saldo Token</b>"
+    elif is_daily_limit:
+        header = "⚠️ <b>Batas Pemakaian Token Harian Tercapai</b>"
+    else:
+        header = "⚠️ <b>Saldo Token Tidak Cukup</b>"
     reason_line = (
         html.escape(detail_raw)
         if detail_raw
@@ -208,11 +212,20 @@ def _hash_code(code: str) -> str:
 
 
 def _automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
-    """Pilih unggahan terbaru milik user hanya saat pesan jelas merujuk file."""
+    """Pilih unggahan terbaru milik user hanya saat pesan jelas merujuk file lama."""
+    msg_str = str(message or "")
+    # Jika user meminta membuat dokumen/surat baru tanpa rujukan eksplisit ke unggahan lama, jangan tarik gambar/file lama
+    is_new_creation = bool(
+        re.search(r"^\s*(?:tolong\s+|coba\s+)?(?:buat(?:kan)?|bikin|susun|siapkan|tulis(?:kan|lah)?)\b", msg_str, flags=re.IGNORECASE)
+        and not re.search(r"\b(diunggah|terunggah|unggahan|upload|lampiran|tadi|sebelumnya|di atas|tersebut|ini)\b", msg_str, flags=re.IGNORECASE)
+    )
+    if is_new_creation:
+        return None
+
     reference = re.search(
-        r"\b(draft|draf|dokumen|berkas|file|lampiran|unggahan|upload|"
-        r"diunggah|terunggah|gambar|foto|image|photo|screenshot|tangkapan|ilustrasi|diagram|grafik|bagan|review|reviu|ulas(?:an)?|koreksi|periksa|cek|analisis|analisa|ringkas(?:an)?|rangkum(?:an)?|baca|bedah|evaluasi|revisi|perbaiki|parafrase|terjemah(?:kan)?|skripsi|proposal|tesis|disertasi|makalah|naskah|jurnal|laporan)\b",
-        str(message or ""),
+        r"\b(berkas|file|lampiran|unggahan|upload|"
+        r"diunggah|terunggah|gambar|foto|image|photo|screenshot|tangkapan|review|reviu|ulas(?:an)?|koreksi|periksa|cek|analisis|analisa|ringkas(?:an)?|rangkum(?:an)?|baca|bedah|evaluasi|revisi|perbaiki|parafrase|terjemah(?:kan)?)\b",
+        msg_str,
         flags=re.IGNORECASE,
     )
     if not reference:
@@ -442,102 +455,6 @@ def _is_telegram_pure_export(msg: str) -> bool:
         t,
         flags=re.IGNORECASE,
     ))
-
-def _detect_document_request(message: str) -> tuple[str, str] | None:
-    """Deteksi permintaan pembuatan dokumen dan format output."""
-    value = _normalize_export_typos(message).strip()
-    if not value:
-        return None
-
-    intent = re.search(
-        r"\b(buat(?:kan)?|bikin|susun|siapkan|hasilkan|jadikan(?:kan)?|"
-        r"jadi(?:kan)?|ekspor|export|convert|konversi|ubah(?:kan)?|"
-        r"simpan(?:kan)?|review|reviu|ulas|analisis|analisa|ringkas|rangkum|koreksi|evaluasi|bedah|rekap|tulis(?:kan)?|"
-        r"tambah(?:kan)?|sisip(?:kan)?|lengkapi|perbaiki|revisi|update|perbarui|masukkan|sertakan)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-    document = re.search(
-        r"\b(dokumen|laporan|surat|proposal|makalah|"
-        r"artikel|notulen|resume|cv|daftar|tabel|"
-        r"presentasi|slide|spreadsheet|brosur|file|berkas)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-    # Format keluaran eksplisit (pdf/word/excel/ppt) + konteks "chat di atas"
-    # juga sah sebagai permintaan dokumen, meski tanpa kata benda dokumen.
-    # (kasus nyata: "Buat isi chat di atas menjadi pdf" sempat tidak terdeteksi
-    # sehingga AI menjawab tidak bisa membuat file.)
-    format_only = re.search(
-        r"\b(chat di atas|isi chat|jawaban (?:di )?atas|hasil (?:di )?atas|"
-        r"dokumen (?:di )?atas|file (?:di )?atas|makalah (?:di )?atas|laporan (?:di )?atas|proposal (?:di )?atas|"
-        r"percakapan (?:di )?atas|balasan (?:di )?atas)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-
-    explicit_format = re.search(
-        r"\b(pdf|docx|word|doc|xlsx|excel|xls|pptx|powerpoint|power\s*point|ppt|markdown|md|txt|jpeg|jpg|png)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-
-    pure_export = bool(explicit_format) and _is_pure_export_command(value)
-    if not pure_export and (not intent or not (document or format_only or explicit_format)):
-        return None
-
-    # Pertanyaan CARA (bukan permintaan): "cara membuat pdf", "bagaimana
-    # convert ke excel" — pengguna ingin panduan, bukan file.
-    if re.match(r"^\s*(cara|bagaimana|tutorial|langkah)", value, flags=re.IGNORECASE):
-        return None
-
-    formats = [
-        (r"\bpdf\b", "pdf"),
-        (r"\b(docx|word)\b", "docx"),
-        (r"\bdoc\b", "doc"),
-        (r"\b(xlsx|excel)\b", "xlsx"),
-        (r"\bxls\b", "xls"),
-        (r"\b(pptx|ppt|powerpoint|power\s*point)\b", "pptx"),
-        (r"\bmarkdown\b|\bmd\b", "md"),
-        (r"\btxt\b|\btext\b", "txt"),
-        (r"\bjpeg\b", "jpeg"),
-        (r"\bjpg\b", "jpg"),
-        (r"\bpng\b", "png"),
-        (r"\b(presentasi|slide|salindia)\b", "pptx"),
-        (r"\bspreadsheet\b", "xlsx"),
-    ]
-
-    selected_format = "docx"
-    for pattern, file_format in formats:
-        if re.search(pattern, value, flags=re.IGNORECASE):
-            selected_format = file_format
-            break
-
-    explicit_title = re.search(
-        r"\bjudul\s*:\s*(.+)",
-        value,
-        flags=re.IGNORECASE,
-    )
-
-    from app.services.document_title_helper import extract_title_from_prompt
-
-    prompt_topic = None if pure_export else extract_title_from_prompt(value)
-    if explicit_title:
-        title = explicit_title.group(1).strip().splitlines()[0][:100]
-    elif prompt_topic:
-        title = prompt_topic
-    elif document:
-        title_match = document.group(1)
-        title = title_match.capitalize()
-
-        if title.lower() in {"dokumen", "file", "berkas"}:
-            title = "Dokumen_AI"
-    else:
-        # Format-only tanpa kata benda dokumen (mis. "isi chat di atas").
-        title = "Jawaban_Chat"
-
-    return selected_format, title
-
 
 def _workspace_menu_markup() -> dict:
     return {
@@ -1572,11 +1489,29 @@ def _get_profession_prompt_templates(profession_raw: str | None) -> tuple[str, l
         k in low
         for k in ("dosen", "guru", "pengajar", "akademisi", "pendidik", "lecturer", "peneliti", "kaprodi", "dekan")
     )
-    is_student = any(k in low for k in ("mahasiswa", "mahasiswi", "pelajar", "student"))
+    is_student = any(k in low for k in ("mahasiswa", "mahasiswi", "pelajar", "student", "pascasarjana", "magister", "doktor", "promovendus"))
+
+    from app.services.web_chat_commands import _get_specialized_profession_prompts
+
+    specialized = _get_specialized_profession_prompts(raw)
+    if specialized is not None:
+        return specialized
 
     if is_lecturer and not is_student:
         label = raw or "Dosen Teknik Informatika"
         items: list[tuple[str, str]] = [
+            (
+                "📑 Proposal Hibah Penelitian BIMA (DOCX)",
+                "Susun kerangka dan draf proposal penelitian hibah BIMA skema [PDP/Fundamental/Terapan] berjudul [Judul Penelitian] (TKT [Awal] ke [Target]) lengkap dengan pendahuluan, kebaruan, peta jalan, metode, dan jadwal dalam format DOCX.",
+            ),
+            (
+                "💰 RAB Penelitian BIMA Berumus (XLSX)",
+                "Buatkan Rencana Anggaran Biaya (RAB) penelitian skema [Nama Skema] plafon [Rp50 juta/Rp150 juta] sesuai komponen panduan BIMA (bahan, pengumpulan data, analisis, sewa alat, pelaporan/luaran) dalam file XLSX berumus.",
+            ),
+            (
+                "📝 Aplikasi Ujian UTS/UAS (GAS + Sheet)",
+                "[prompt] Buatkan aplikasi ujian [UTS/UAS] online mata kuliah [Nama MK] menggunakan Google Apps Script (Code.gs dan Index.html) dengan database Google Sheets (Peserta, Bank_Soal, Hasil_Ujian), login NIM & password, navigasi soal satu per satu, timer [Durasi] menit auto-submit, hitung nilai otomatis di server, serta [Jumlah] soal berbasis CPMK & Taksonomi Bloom. [/prompt]",
+            ),
             (
                 "📐 RPS Berbasis OBE",
                 "Susun RPS OBE mata kuliah [Nama MK] ([SKS] SKS) lengkap dengan CPL, CPMK, Sub-CPMK, bobot asesmen, dan rencana 16 minggu.",
@@ -1622,6 +1557,26 @@ def _get_profession_prompt_templates(profession_raw: str | None) -> tuple[str, l
 
     label = raw or "Mahasiswa Teknik Informatika"
     items = [
+        (
+            "📑 Proposal Skripsi / Tesis / Disertasi (DOCX)",
+            "Buatkan draf proposal [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] bidang [Program Studi] lengkap dengan Bab I Pendahuluan, Bab II Tinjauan Pustaka, dan Bab III Metodologi Penelitian dalam format DOCX.",
+        ),
+        (
+            "📘 Penyusunan Bab Naskah Akademik (DOCX)",
+            "Susunkan draf [Bab I/Bab II/Bab III/Bab IV/Bab V] [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] dengan pendekatan [Kuantitatif/Kualitatif/R&D] dalam format DOCX.",
+        ),
+        (
+            "📊 Matriks Keselarasan Penelitian (XLSX)",
+            "Buatkan matriks keselarasan penelitian [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] dalam file XLSX berisi kolom Rumusan Masalah, Tujuan, Hipotesis, Variabel/Indikator, Instrumen, dan Teknik Analisis.",
+        ),
+        (
+            "🎤 Slide Seminar Proposal / Sidang (PPTX)",
+            "Susunkan slide presentasi [Seminar Proposal/Seminar Hasil/Sidang Akhir] untuk [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] sebanyak [12] slide dalam format PPTX.",
+        ),
+        (
+            "🔍 Audit Bab & Simulasi Pertanyaan Penguji",
+            "Periksa keselarasan logika dan metodologi pada draf [Bab/Proposal] berikut, tampilkan tabel perbaikan, serta berikan 10 pertanyaan kritis penguji sidang: [Tempel draf]",
+        ),
         (
             "📚 Ringkas Materi & Soal",
             "Ringkas materi kuliah [Topik/Bab] menjadi poin inti, analogi sederhana, dan 5 soal latihan beserta pembahasannya.",
@@ -1713,7 +1668,11 @@ def _get_automation_prompt_templates(profession_raw: str | None = None) -> list[
                 "🗂️ Backup Catatan Kuliah",
                 "Setiap akhir pekan, rangkum catatan/log penting dari [Folder/Sheet] menjadi ringkasan mingguan dan kirim ke Telegram.",
             ),
-            (
+            ("🧪 Susun Lembar Evaluasi & Soal Uji AI (XLSX)", "Susunkan lembar evaluasi dan 8 soal uji (Normal, Data kurang, Jebakan fakta, Melewati batas, Instruksi terselubung, Salah skill, Format file) untuk menguji skill [Nama Skill/Chatbot] lengkap dengan ekspektasi jawaban, rubrik skor 0–2, dan rumus rekap kelulusan dalam format XLSX."),
+                ("🤖 Rancang Alur Otomatisasi & Agen AI (DOCX)", "Rancang arsitektur otomatisasi untuk proses [Nama Pekerjaan Berulang] menggunakan [n8n/Google Sheets/Telegram] lengkap dengan tabel Langkah | Pelaku | Masukan | Keluaran | Pemeriksaan | Penanganan Gagal, pengaman Human-in-the-Loop, dan skenario pengujian dalam format DOCX."),
+                ("✨ Perbaiki & Optimasi Prompt", "Audit dan perbaiki prompt berikut menggunakan 6 unsur prompt efektif (Tujuan, Konteks, Bahan berpemisah, Batasan, Format, Contoh), tampilkan masalah prompt asli, versi perbaikan siap salin, dan alasan perubahannya: [Tempel prompt asli]"),
+                ("🔎 Verifikasi Fakta & Audit Referensi (DOCX)", "Periksa kebenaran klaim, angka, dan referensi ilmiah/peraturan pada teks berikut dengan memisahkan fakta dan opini, menyusun tabel Klaim | Status | Bukti | Sumber & Tanggal | Catatan, serta menandai bagian yang belum dapat diverifikasi: [Tempel teks]"),
+                (
                 "🔔 Pengingat Deadline Tridarma",
                 "Cek tenggat [BKD/RPS/Hibah/Seminar] dari kalender atau sheet setiap [Senin 07.30 WIT] dan kirim pengingat ke Telegram.",
             ),
@@ -2871,7 +2830,7 @@ async def _deliver_saved_reply_locked(
             # Jika pengiriman teks gagal, webhook retry masih dapat mencoba
             # kembali pembuatan/pengiriman jawaban.
             failure_notice = (
-                "\\n\\n⚠️ Dokumen belum berhasil dibuat atau disimpan. "
+                "\n\n⚠️ Dokumen belum berhasil dibuat atau disimpan. "
                 "Jawaban AI tetap tersedia di atas. Silakan coba kembali "
                 "atau hubungi Admin jika masalah berlanjut."
             )
@@ -4270,6 +4229,7 @@ async def central_telegram_webhook(
                 and linked_user.is_active
                 and linked_user.status == "active"
             ):
+                existing_link.conversation_id = None
                 update.user_id = linked_user.id
                 update.status = "completed"
                 update.error_code = None
@@ -4404,6 +4364,8 @@ async def central_telegram_webhook(
         return {"ok": True, "qa_forwarded": True}
 
     # Semua operasi file dilakukan setelah akun tertaut dan status user tervalidasi.
+    uploaded_media_file_id: str | None = None
+    uploaded_media_file_name: str | None = None
     document = message.get("document")
     if isinstance(document, dict):
         update.user_id = user.id
@@ -4422,13 +4384,24 @@ async def central_telegram_webhook(
             review_note = ""
             if _is_reviewable_naskah(file_name):
                 try:
+                    from app.services.thesis_template_policy import is_ti_ummu_thesis_context
+                    is_ti_ummu = is_ti_ummu_thesis_context(
+                        organization=user.organization or "",
+                        profession=user.profession or "",
+                        filename=file_name,
+                    )
+                    tpl_spec = (
+                        "Template Skripsi Informatika UMMU 2026"
+                        if is_ti_ummu
+                        else "pedoman/template yang diberikan pengguna (atau jika tidak ada, gunakan Template Skripsi Baku Nasional Terbaru & Populer dengan sitasi APA 7th Edition / IEEE — BUKAN aturan UMMU)"
+                    )
                     review_message = (
                         f"Lakukan review lengkap file '{file_name}' menggunakan "
-                        "Template Skripsi Informatika UMMU 2026: (1) struktur & "
+                        f"{tpl_spec}: (1) struktur & "
                         "kesesuaian template, (2) ejaan judul halaman sampul kata "
                         "per kata, (3) keselarasan rumusan-tujuan-kesimpulan, "
-                        "(4) kajian terdahulu min. 5 dengan tahun, (5) sitasi vs "
-                        "daftar pustaka APA, (6) novelty/gap, (7) validitas "
+                        "(4) kajian terdahulu dan relevansi referensi, (5) sitasi vs "
+                        "daftar pustaka, (6) novelty/gap, (7) validitas "
                         "pengujian, (8) pra-integritas: duplikasi internal, "
                         "indikasi gaya AI, kredensial, (9) checklist perbaikan "
                         "bernomor, (10) poin yang sudah bagus. Akhiri dengan "
@@ -4644,6 +4617,11 @@ async def central_telegram_webhook(
             reply = await upload_telegram_document(db, user, photo_document)
             caption_cmd = str(message.get("caption") or "").strip()
             if caption_cmd and not caption_cmd.startswith("/"):
+                from app.services.multimodal_sync_service import (
+                    extract_uploaded_file_id_from_reply,
+                )
+                uploaded_media_file_id = extract_uploaded_file_id_from_reply(reply)
+                uploaded_media_file_name = str(photo_document.get("file_name") or "telegram_photo.jpg")
                 await _send_message(chat_id, reply)
                 text = caption_cmd
                 command = ""
@@ -4706,6 +4684,11 @@ async def central_telegram_webhook(
             reply = await upload_telegram_document(db, user, audio_or_voice_doc)
             caption_cmd = str(message.get("caption") or "").strip()
             if caption_cmd and not caption_cmd.startswith("/"):
+                from app.services.multimodal_sync_service import (
+                    extract_uploaded_file_id_from_reply,
+                )
+                uploaded_media_file_id = extract_uploaded_file_id_from_reply(reply)
+                uploaded_media_file_name = str(audio_or_voice_doc.get("file_name") or "telegram_audio")
                 await _send_message(chat_id, reply)
                 text = caption_cmd
                 command = ""
@@ -5003,18 +4986,34 @@ async def central_telegram_webhook(
             b_txt = f"-{abs(bal):,} (Utang)".replace(",", ".") if bal < 0 else f"{bal:,}".replace(",", ".")
             h_txt = f"{dr:,} / {dl:,}".replace(",", ".") if dl is not None else "Tanpa batas"
             pi = build_user_info(db, user)
-            pc = (pi.package_code or "starter").lower()
-            ic = {"starter":"🎓","basic":"🎓","regular":"⚡","pro":"⚡","professional":"🏆","premium":"🏆","business":"👑"}.get(pc,"🎓")
-            dy = f"{pi.package_days_remaining} hari tersisa" if pi.package_days_remaining is not None else "Paket Default"
-            pl = db.query(SubscriptionPlan).filter(SubscriptionPlan.code == pc).first()
-            pt = f"{int(pl.token_amount or 0):,}".replace(",", ".") if pl else "0"
+            has_active_pkg = bool(pi.package_code) and (pi.package_is_default is False)
+            pc = (pi.package_code or "").lower() if has_active_pkg else ""
+            pl = db.query(SubscriptionPlan).filter(SubscriptionPlan.code == pc).first() if pc else None
+            if has_active_pkg and pl is not None:
+                ic = {"starter":"🎓","basic":"🎓","regular":"⚡","pro":"⚡","professional":"🏆","premium":"🏆","business":"👑"}.get(pc,"🎓")
+                dy = f"{pi.package_days_remaining} hari tersisa" if pi.package_days_remaining is not None else "Aktif"
+                pkg_title = pl.name or pi.package_name or pc.title()
+                pkg_line = f"{ic} Paket {pkg_title} / {dy}"
+                pt = f"{int(pl.token_amount or 0):,}".replace(",", ".")
+                mem_lim = int(getattr(pl, "memory_limit", 0) or 0)
+                rag_lim = int(getattr(pl, "max_rag_files", 0) or 0)
+                up_mb = int(getattr(pl, "max_upload_mb", 0) or 0)
+                auto_lim = int(getattr(pl, "max_automations", 0) or 0)
+            else:
+                pkg_line = "🆓 Belum Ada Paket Aktif (Belum Top Up)"
+                pt = "0"
+                mem_lim = 0
+                rag_lim = 0
+                up_mb = 0
+                auto_lim = 0
             lines = [
                 "🪙 INFO AKUN & KUOTA",
                 f"👤 {display_name} ({user.email})",
-                f"{ic} Paket {pi.package_name or 'Starter'} / {dy}",
+                pkg_line,
                 f"💬 Token Chat Terakhir: {last_tok_str}",
                 f"💰 Saldo Token: {b_txt} / {pt}",
                 f"📊 Sisa Harian: {h_txt}",
+                f"📦 Kuota Paket: {mem_lim} memori · {rag_lim} dok RAG (maks. {up_mb} MB) · {auto_lim} automasi",
                 "",
                 "💡 Top Up & rincian paket tersedia di web app. Klik https://gamalama-mht.my.id",
             ]
@@ -5060,11 +5059,11 @@ async def central_telegram_webhook(
             f"Bergabung sejak: {joined_at}",
             "",
             "📦 INFORMASI PAKET",
-            f"Paket: {profile.package_name}",
+            f"Paket: {profile.package_name or 'Belum Berlangganan'}",
         ]
 
         if profile.package_is_default:
-            lines.append("Jenis paket: Paket dasar (default)")
+            lines.append("Jenis paket: Belum berlangganan (kuota 0 — silakan Top Up)")
         else:
             lines.append("Jenis paket: Langganan aktif")
 
@@ -5302,6 +5301,8 @@ async def central_telegram_webhook(
         return {"ok": True, "processed": False, "reason": "message_too_long"}
 
     update.user_id = user.id
+
+    from app.services.web_chat_commands import _detect_document_request
 
     document_request = _detect_document_request(text.strip())
     if document_request is None and link.conversation_id and _REEXPORT_NO_EXT_RE.match(text.strip()):
@@ -5579,7 +5580,7 @@ async def central_telegram_webhook(
 
     effective_message = text.strip()
     base_doc_to_merge: str | None = None
-    if document_request is not None and not _is_telegram_pure_export(effective_message):
+    if document_request is not None and not uploaded_media_file_id and not _is_telegram_pure_export(effective_message):
         is_doc_revision = bool(re.search(
             r"\b(?:hasil|dokumen|file|berkas|word|docx|pdf|makalah|laporan|proposal|skripsi|naskah|draft|draf|jawaban|chat)\b.{0,30}\b(?:di\s*atas|tadi|sebelumnya|tersebut)\b|\b(?:tadi|sebelumnya)\b",
             effective_message,
@@ -5702,18 +5703,30 @@ async def central_telegram_webhook(
             f"[PERINTAH / PERTANYAAN PENGGUNA]\n{effective_message}"
         )
 
+    if uploaded_media_file_id:
+        media_label = uploaded_media_file_name or uploaded_media_file_id
+        effective_message = (
+            f"[FILE / GAMBAR BARU YANG BARU SAJA DIUNGGAH PENGGUNA BERSAMA PESAN INI: {media_label} (ID: {uploaded_media_file_id})]\n"
+            f"INSTRUKSI PENTING: Fokus dan proses isi file/gambar yang baru saja diunggah di atas sebagai sumber utama untuk menjawab permintaan berikut, bukan riwayat chat sebelumnya.\n\n"
+            f"{effective_message}"
+        )
+
     explicit_upload_ref = bool(re.search(
         r"\b(?:upload|unggah|kirim(?:kan)?|lampir(?:kan)?|gustifana)\b",
         text.strip(),
         flags=re.IGNORECASE,
     ))
     attached_file_id = (
-        replied_file_id
-        if replied_file_id
+        uploaded_media_file_id
+        if uploaded_media_file_id
         else (
-            None
-            if (base_doc_to_merge and not explicit_upload_ref)
-            else _automatic_upload_context_file_id(user.id, text.strip())
+            replied_file_id
+            if replied_file_id
+            else (
+                None
+                if (base_doc_to_merge and not explicit_upload_ref)
+                else _automatic_upload_context_file_id(user.id, text.strip())
+            )
         )
     )
 
