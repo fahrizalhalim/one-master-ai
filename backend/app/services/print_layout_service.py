@@ -32,8 +32,16 @@ def _strip_orphan_bold(text: str) -> str:
             val = val.replace("**", "")
     return val.strip()
 
-def _clean_txt(t: str) -> str:
+def _strip_html_tags(t: str) -> str:
     v = str(t or "")
+    v = re.sub(r"<br\s*/?>", "\n", v, flags=re.I)
+    v = re.sub(r"</p>\s*<p[^>]*>", "\n\n", v, flags=re.I)
+    v = re.sub(r"</?(?:p|div|span|b|strong|i|em|u|ul|ol|li|table|tr|td|th|thead|tbody)[^>]*>", " ", v, flags=re.I)
+    v = v.replace(" ", " ").replace("&", "&").replace("<", "<").replace(">", ">")
+    return v
+
+def _clean_txt(t: str) -> str:
+    v = _strip_html_tags(t)
     for a, b in _GLYPH_MAP.items():
         v = v.replace(a, b)
     v = _BAD_GLYPH.sub("", v)
@@ -42,6 +50,13 @@ def _clean_txt(t: str) -> str:
     v = re.sub(r"[ \t]{2,}", " ", v)
     v = re.sub(r"\s+([,.;:!?])", lambda m: m.group(1), v)
     return _strip_orphan_bold(v)
+
+def _clean_cell_text(val: str) -> str:
+    txt = _clean_txt(str(val or ""))
+    txt = re.sub(r"\*\*([^*]+)\*\*", r"\1", txt)
+    txt = re.sub(r"\*([^*\n]+)\*", r"\1", txt)
+    txt = re.sub(r"`([^`]+)`", r"\1", txt)
+    return txt.strip()
 
 def _clean_item(raw: str) -> tuple[bool, str]:
     sub = bool(re.match(r"^(?:\s{2,}|\t+)", raw))
@@ -266,6 +281,114 @@ def parse_rich_blocks(text: str) -> list[tuple]:
         blocks.append(("p", " ".join(para)))
     return blocks
 
+
+
+def _is_formal_letter(title: str, body_text: str) -> bool:
+    sample = f"{title}\n{str(body_text or '')[:1200]}".lower()
+    if re.search(r"\b(surat\s+(?:permintaan|permohonan|tugas|keputusan|edaran|undangan|keterangan|pengantar|pemberitahuan|dinas|resmi)|nota\s+dinas)\b", sample):
+        return True
+    if "kepada yth" in sample and ("perihal" in sample or "nomor" in sample):
+        return True
+    return False
+
+def _clean_formal_letter_body(title: str, body_text: str) -> str:
+    """Buang sapaan pembuka chat, subjudul meta, dan tips/penutup AI dari naskah surat resmi."""
+    text = _strip_html_tags(body_text)
+    if not _is_formal_letter(title, text):
+        return text
+
+    lines = text.splitlines()
+    # 1. Cari awal naskah surat (Kop Surat atau identitas surat)
+    start_idx = 0
+    for idx, raw in enumerate(lines[:25]):
+        st = raw.strip().lstrip("#* ").strip()
+        if re.match(
+            r"^(?:PEMERINTAH\b|KEMENTERIAN\b|BADAN\b|DINAS\b|SEKRETARIAT\b|UNIVERSITAS\b|FAKULTAS\b|"
+            r"YAYASAN\b|PT\.?\s+|CV\.?\s+|KOP\s+SURAT|Nomor\s*:|Perihal\s*:|Kepada\s+Yth)",
+            st,
+            re.I,
+        ):
+            start_idx = idx
+            break
+    lines = lines[start_idx:]
+
+    # 2. Potong bagian meta/tips/obrolan penutup di akhir surat
+    end_idx = len(lines)
+    for idx, raw in enumerate(lines):
+        st = raw.strip().lstrip("#* ").strip()
+        if idx > 5 and re.match(
+            r"^(?:Tips\s+Penyesuaian|Catatan\s+Penting|Panduan\s+Pengisian|"
+            r"Cara\s+Menggunakan\s+Template|Contoh\s+Format\s+PDF|Semoga\s+(?:surat|template)\s+ini|"
+            r"Jika\s+ada\s+bagian\s+yang\s+perlu\s+disesuaikan|Apabila\s+ada\s+data\s+spesifik|"
+            r"Selamat\s+bekerja!?$)",
+            st,
+            re.I,
+        ):
+            end_idx = idx
+            break
+    raw_sub = lines[:end_idx]
+
+    # 3. Bersihkan heading kerangka seperti "### 2. Nomor, Lampiran, Perihal" atau "1. Kop Surat"
+    #    dan ekstrak isi dari tabel kerangka "| 1 | **Pembuka** | \"...\" |" jika LLM masih membuatnya
+    normalized_lines = []
+    for raw in raw_sub:
+        st = raw.strip()
+        # Buang heading section kerangka
+        if re.match(
+            r"^#{1,4}\s*(?:\d+\.\s*)?(?:Kop\s+Surat|Nomor,\s*Lampiran,\s*Perihal|Alamat\s+Tujuan|Isi\s+Surat|Penutup\s*&\s*Tanda\s+Tangan)\b",
+            st,
+            re.I,
+        ):
+            continue
+        # Buang header/separator tabel kerangka No | Paragraf | Isi
+        if re.match(r"^\|?\s*No\s*\|\s*Paragraf\s*\|", st, re.I) or re.fullmatch(r"[|:\-\s]{3,}", st):
+            continue
+        # Jika baris berupa "| 1 | **Pembuka** | \"isi paragraf...\" |", ambil isi paragrafnya saja
+        m_draft_row = re.match(r'^\|?\s*\d+\s*\|\s*\*{0,2}[^|]+\*{0,2}\s*\|\s*"?(.+?)"?\s*\|?$', st)
+        if m_draft_row:
+            extracted = m_draft_row.group(1).strip().strip('"')
+            normalized_lines.append(extracted)
+            normalized_lines.append("")
+            continue
+        normalized_lines.append(raw)
+
+    cleaned = "\n".join(normalized_lines).strip()
+
+    # 3. Normalisasi baris tabel yang terpotong agar tetap valid atau rapi sebagai daftar
+    fixed_lines = []
+    for ln in cleaned.splitlines():
+        st = ln.strip()
+        if re.fullmatch(r"[|:\-\s]{3,}", st) and "|" in st:
+            # Pastikan separator tabel punya jumlah kolom yang wajar
+            fixed_lines.append(st)
+        else:
+            fixed_lines.append(ln)
+    out_lines = []
+    for ln in fixed_lines:
+        st = ln.strip()
+        if (
+            st
+            and len(st) <= 85
+            and not st.startswith(("#", "-", "*", ">", "|", "```"))
+            and not re.match(r"^\d+[.)]\s+", st)
+            and not st.endswith((".", "!", "?"))
+        ):
+            out_lines.append(ln.rstrip() + "  ")
+        else:
+            out_lines.append(ln)
+    return "\n".join(out_lines).strip()
+
+def detect_paper_size(title: str, body_text: str) -> tuple[str, float, float]:
+    """Kembalikan (nama_kertas, lebar_cm, tinggi_cm). Default A4 (21.0 x 29.7 cm)."""
+    sample = f"{title}\n{str(body_text or '')[:1500]}".lower()
+    if re.search(r"\b(?:f4|folio|215\s*x\s*330|21[.,]5\s*x\s*33)\b", sample):
+        return ("F4", 21.5, 33.0)
+    if re.search(r"\b(?:legal|216\s*x\s*356|21[.,]6\s*x\s*35[.,]6)\b", sample):
+        return ("Legal", 21.59, 35.56)
+    if re.search(r"\b(?:letter|kuarto|quarto|216\s*x\s*279)\b", sample):
+        return ("Letter", 21.59, 27.94)
+    return ("A4", 21.0, 29.7)
+
 def detect_orientation(title: str, body_text: str, blocks: list[tuple], for_xlsx: bool = False) -> str:
     t = _norm(title)
     if any(k in t for k in ("landscape", "lanskap", "matriks", "rekap", "jadwal")):
@@ -303,7 +426,7 @@ def _shade_cell(cell, hex_color: str) -> None:
     cell._tc.get_or_add_tcPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color}"/>'))
 
 def _add_page_footer(footer, muted) -> None:
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Pt
@@ -411,24 +534,31 @@ def _style_docx_table(tbl, rows: list[list[str]], pri_hex: str, alt_hex: str, br
 
 
 def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
+    if is_formal_letter(title, body_text):
+        build_formal_letter_docx(title, body_text, path)
+        return
+    after_ol = False
     from docx import Document
     from docx.enum.section import WD_ORIENT
     from docx.enum.table import WD_TABLE_ALIGNMENT
     from docx.shared import Cm, Pt, RGBColor
 
     tpl, clean_body = resolve_template(title, body_text)
+    is_letter = _is_formal_letter(title, clean_body)
+    clean_body = _clean_formal_letter_body(title, clean_body)
     blocks = _strip_dup_title(title, parse_rich_blocks(clean_body))
     orient = detect_orientation(title, clean_body, blocks)
+    _, pw_cm, ph_cm = detect_paper_size(title, clean_body)
     doc = Document()
     sec = doc.sections[0]
     if orient == "landscape":
         sec.orientation = WD_ORIENT.LANDSCAPE
-        sec.page_width, sec.page_height = Cm(29.7), Cm(21.0)
+        sec.page_width, sec.page_height = Cm(ph_cm), Cm(pw_cm)
         sec.top_margin, sec.bottom_margin = Cm(1.8), Cm(1.8)
         sec.left_margin, sec.right_margin = Cm(2.0), Cm(2.0)
     else:
         sec.orientation = WD_ORIENT.PORTRAIT
-        sec.page_width, sec.page_height = Cm(21.0), Cm(29.7)
+        sec.page_width, sec.page_height = Cm(pw_cm), Cm(ph_cm)
         sec.top_margin, sec.bottom_margin = Cm(2.2), Cm(2.2)
         sec.left_margin, sec.right_margin = Cm(2.5), Cm(2.2)
 
@@ -446,15 +576,16 @@ def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
 
     from docx.oxml import parse_xml
     from docx.oxml.ns import nsdecls
-    hp = doc.add_paragraph(); hp.paragraph_format.space_after = Pt(3)
-    hr = hp.add_run(title); hr.bold = True; hr.font.size = Pt(17); hr.font.color.rgb = navy
-    mp = doc.add_paragraph(); mp.paragraph_format.space_after = Pt(6)
-    if tpl["banner_style"] in ("tinted_card", "left_stripe"):
-        hp._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{tint_hex}"/>'))
-        mp._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{tint_hex}"/>'))
-        mp._p.get_or_add_pPr().append(parse_xml(f'<w:pBdr {nsdecls("w")}><w:left w:val="single" w:sz="24" w:space="8" w:color="{acc_hex}"/></w:pBdr>'))
-    else:
-        mp._p.get_or_add_pPr().append(parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="12" w:space="4" w:color="{acc_hex}"/></w:pBdr>'))
+    if not is_letter:
+        hp = doc.add_paragraph(); hp.paragraph_format.space_after = Pt(3)
+        hr = hp.add_run(title); hr.bold = True; hr.font.size = Pt(17); hr.font.color.rgb = navy
+        mp = doc.add_paragraph(); mp.paragraph_format.space_after = Pt(6)
+        if tpl["banner_style"] in ("tinted_card", "left_stripe"):
+            hp._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{tint_hex}"/>'))
+            mp._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{tint_hex}"/>'))
+            mp._p.get_or_add_pPr().append(parse_xml(f'<w:pBdr {nsdecls("w")}><w:left w:val="single" w:sz="24" w:space="8" w:color="{acc_hex}"/></w:pBdr>'))
+        else:
+            mp._p.get_or_add_pPr().append(parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="12" w:space="4" w:color="{acc_hex}"/></w:pBdr>'))
 
     for kind, content in blocks:
         if kind == "rule":
@@ -516,12 +647,11 @@ def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
             p = doc.add_paragraph(); r = p.add_run(content)
             r.font.name = "Courier New"; r.font.size = Pt(9)
         elif kind == "ul":
-            ul_style = st_l_sub if after_ol else st_l
             for entry in content:
                 sub, item = entry if isinstance(entry, tuple) else (False, entry)
                 p = doc.add_paragraph(style="List Bullet")
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p.paragraph_format.widow_control = True
-                if sub: p.paragraph_format.left_indent = Cm(1.25)
+                if sub or after_ol: p.paragraph_format.left_indent = Cm(1.25)
                 p.paragraph_format.space_after = Pt(3); _docx_runs(p, _clean_txt(item))
         elif kind == "ol":
             after_ol = True
@@ -657,19 +787,21 @@ def _ensure_pdf_unicode_fonts() -> tuple[dict[str, tuple[str, str]], str]:
 
 
 def _pdf_markup(text: str) -> str:
-    s = str(text or "")
-    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = _strip_html_tags(text)
     s = re.sub(r"\$\s*=\s*\\Sigma\s*\$", "= Σ", s)
     s = re.sub(r"\$([^$\n]{1,40})\$", lambda m: m.group(1).replace("\\times", "×").replace("\\Sigma", "Σ").replace("\\ge", "≥").replace("\\le", "≤").replace(">=", "≥").replace("<=", "≤"), s)
     s = s.replace(">=", "≥").replace("<=", "≤")
     from xml.sax.saxutils import escape
     _, mono_font = _ensure_pdf_unicode_fonts()
-    s = escape(_pdf_sanitize_unicode(_clean_txt(text)))
+    s = escape(_pdf_sanitize_unicode(_clean_txt(s))).replace("\n", "<br/>")
     s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
     s = re.sub(r"\*([^*\n]+)\*", r"<i>\1</i>", s)
     s = re.sub(r"`([^`]+)`", rf'<font name="{mono_font}">\1</font>', s)
     return s
 def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
+    if is_formal_letter(title, body_text):
+        build_formal_letter_pdf(title, body_text, path)
+        return
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
     from reportlab.lib.pagesizes import A4, landscape, portrait
@@ -678,9 +810,13 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
     from reportlab.platypus import KeepTogether, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
 
     tpl, clean_body = resolve_template(title, body_text)
+    is_letter = _is_formal_letter(title, clean_body)
+    clean_body = _clean_formal_letter_body(title, clean_body)
     blocks = _strip_dup_title(title, parse_rich_blocks(clean_body))
     orient = detect_orientation(title, clean_body, blocks)
-    pagesize = landscape(A4) if orient == "landscape" else portrait(A4)
+    _, pw_cm, ph_cm = detect_paper_size(title, clean_body)
+    base_size = (pw_cm * cm, ph_cm * cm)
+    pagesize = landscape(base_size) if orient == "landscape" else portrait(base_size)
     mx = 1.8 * cm if orient == "landscape" else 2.2 * cm
     doc = SimpleDocTemplate(
         str(path), pagesize=pagesize, leftMargin=mx, rightMargin=mx,
@@ -706,7 +842,9 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
     st_cell = ParagraphStyle("PCell", parent=base["Normal"], fontName=p_font, fontSize=8.5, leading=11.8, alignment=TA_JUSTIFY)
     st_hdr = ParagraphStyle("PHdr", parent=st_cell, fontName=p_bold, textColor=colors.white)
 
-    if tpl["banner_style"] in ("tinted_card", "left_stripe"):
+    if is_letter:
+        story = []
+    elif tpl["banner_style"] in ("tinted_card", "left_stripe"):
         hdr_tbl = Table([[Paragraph(_pdf_markup(title), st_t)]], colWidths=[max(200.0, doc.width - 14.0)])
         hdr_tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),c_tint),("LINEBEFORE",(0,0),(0,-1),4.0,c_acc),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8),("LEFTPADDING",(0,0),(-1,-1),12),("RIGHTPADDING",(0,0),(-1,-1),10)]))
         story = [hdr_tbl, Spacer(1, 10)]
@@ -753,7 +891,7 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
                 story.append(Paragraph(f"{'-' if sub else '•'}  {_pdf_markup(x)}", st_l_sub if sub else st_l))
         elif kind == "ol":
             start_num, ol_items = content if isinstance(content, tuple) else (1, content)
-            story.extend(Paragraph(f"{idx}.  {_pdf_markup(x)}", st_l) for idx, x in enumerate(ol_items, start_num))
+            story.extend(Paragraph(f"{idx}.&nbsp;&nbsp;{_pdf_markup(x)}", st_l) for idx, x in enumerate(ol_items, start_num))
         elif kind == "table" and content:
             tmeta = _analyze_table(content)
             w = tmeta["widths"]
@@ -888,3 +1026,290 @@ def _format_plain_markdown(text: str) -> str:
         cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
         out_lines.append(cleaned)
     return "\n".join(out_lines).strip()
+
+
+# === FORMAL LETTER RENDERER (TATA NASKAH DINAS) ===
+_FL_TITLE_RE = re.compile(r"\b(surat\s+(?:permintaan|permohonan|tugas|keputusan|edaran|undangan|keterangan|pengantar|pemberitahuan|dinas|resmi|kuasa|pernyataan|balasan|penawaran)|nota\s+dinas)\b", re.I)
+_FL_META_RE = re.compile(r"^\*{0,2}(Nomor|No\.?|Sifat|Lampiran|Lamp\.?|Perihal|Hal)\*{0,2}\s*:\s*(.*)$", re.I)
+_FL_DATE_RE = re.compile(r"^(?:\[?(?:Kota|Tempat|Kabupaten|Kota/Kabupaten)[^\]]*\]?|[A-Z][a-zA-Z.\s]{2,28}),\s*(?:\[?Tanggal[^\]]*\]?|\d{1,2}\s+[A-Za-z]+\s+\d{4})$", re.I)
+_FL_SIGN_RE = re.compile(r"^(?:Hormat\s+kami|Salam\s+hormat|Mengetahui|Yang\s+bermohon|Pemohon|Wassalamu|Kepala\s+|Dekan\s+|Direktur\s+|Ketua\s+|Sekretaris\s+|a\.n\.\s+|an\.\s+)", re.I)
+_FL_INTRO_RE = re.compile(r"^(?:Halo\b|Hai\b|Berikut\b|Tentu\b|Baik\b|Silakan\b|Di\s+bawah\s+ini\b|Contoh\s+Surat\b|Template\s+Surat\b|Draf\s+Surat\b|Draft\s+Surat\b)", re.I)
+_FL_OUTRO_RE = re.compile(r"^(?:Tips\s+Penyesuaian|Catatan\s+Penting|Catatan\s+Penggunaan|Panduan\s+Pengisian|Cara\s+Menggunakan|Contoh\s+Format\s+PDF|Checklist\s+Pra|Semoga\s+(?:surat|template|draf)|Jika\s+ada\s+bagian|Apabila\s+ada\s+data|Selamat\s+bekerja)", re.I)
+_FL_NUM_RE = re.compile(r"^\d+[.)]\s*")
+
+def is_formal_letter(title: str, body_text: str) -> bool:
+    s = f"{title}\n{str(body_text or '')[:1500]}"
+    if _FL_TITLE_RE.search(s): return True
+    lo = s.lower()
+    return ("kepada yth" in lo or "\nyth." in lo) and any(k in lo for k in ("nomor:", "nomor :", "perihal:", "dengan hormat"))
+
+def _fl_md(t: str) -> str:
+    s = re.sub(r"^#{1,6}\s+", "", str(t or "").strip())
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", s)
+    return re.sub(r"\s{2,}", " ", re.sub(r"`([^`]+)`", r"\1", s)).strip()
+
+def _fl_rl(t: str, bold: bool = False, ul: bool = False) -> str:
+    from xml.sax.saxutils import escape as _esc
+    s = _esc(str(t or "").strip())
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    if ul: s = f"<u>{s}</u>"
+    if bold and not (s.startswith("<b>") and s.endswith("</b>")): s = f"<b>{s}</b>"
+    return s
+
+def _fl_clean(body_text: str) -> str:
+    v = re.sub(r"<!--\s*template\s*:[^>]*-->", "", str(body_text or ""), flags=re.I)
+    v = re.sub(r"<br\s*/?>", "\n", v, flags=re.I)
+    v = re.sub(r"</p>\s*<p[^>]*>", "\n\n", v, flags=re.I)
+    v = re.sub(r"</?(?:p|div|span|b|strong|i|em|u|ul|ol|li|table|tr|td|th|thead|tbody)[^>]*>", " ", v, flags=re.I)
+    v = v.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("\r\n", "\n")
+    raw = v.splitlines()
+    st_i = 0
+    while st_i < len(raw):
+        st, pl = raw[st_i].strip(), _fl_md(raw[st_i])
+        if not st or re.fullmatch(r"[-*_=─━]{3,}", st) or _FL_INTRO_RE.match(pl) or (st.startswith("# ") and _FL_TITLE_RE.search(pl)):
+            st_i += 1; continue
+        break
+    lines = raw[st_i:]
+    en_i = next((i for i, l in enumerate(lines) if i > 5 and _FL_OUTRO_RE.match(_fl_md(l))), len(lines))
+    out = []
+    for l in lines[:en_i]:
+        st = l.strip()
+        if re.match(r"^#{1,4}\s*(?:\d+\.\s*)?(?:Kop\s+Surat|Nomor,\s*Lampiran|Alamat\s+Tujuan|Isi\s+Surat|Penutup\s*&?\s*Tanda)", st, re.I): continue
+        if re.match(r"^\|?\s*No\s*\|\s*Paragraf\s*\|", st, re.I) or ("|" in st and re.fullmatch(r"[|:\-\s]{3,}", st)): continue
+        mr = re.match(r'^\|?\s*\d+\s*\|\s*\*{0,2}[^|]+\*{0,2}\s*\|\s*"?(.+?)"?\s*\|?$', st)
+        if mr: out.extend([mr.group(1).strip().strip('"'), ""]); continue
+        out.append(l)
+    return "\n".join(out).strip()
+
+def _fl_blocks(blines: list[str]) -> list[tuple]:
+    blks, i, n, in_l = [], 0, len(blines), False
+    while i < n:
+        st = blines[i].strip()
+        if not st or re.fullmatch(r"[-*_=─━]{3,}", st): in_l = False; i += 1; continue
+        if re.match(r"^(\d+)[.)]\s+(.+)$", st):
+            its = []
+            while i < n:
+                m = re.match(r"^(\d+)[.)]\s+(.+)$", blines[i].strip())
+                if not m: break
+                its.append((m.group(1), m.group(2).strip())); i += 1
+            blks.append(("ol", its)); in_l = False; continue
+        is_b = bool(re.match(r"^[-*•▪▸►–]\s+", st))
+        is_imp = in_l and len(st) <= 220 and not re.match(r"^(?:Demikian|Atas\s+perhatian|Laporan\s+dapat|Kami\s+memahami|Sehubungan)", st, re.I) and (st.endswith((";", "; atau", "; dan")) or (blks and blks[-1][0] == "ul"))
+        if is_b or is_imp:
+            its = []
+            while i < n:
+                cur = blines[i].strip()
+                if not cur: break
+                if re.match(r"^[-*•▪▸►–]\s+", cur): its.append(re.sub(r"^[-*•▪▸►–]\s+", "", cur).strip()); i += 1
+                elif in_l and len(cur) <= 220 and not re.match(r"^(?:Demikian|Atas\s+perhatian|Laporan\s+dapat|Kami\s+memahami|Sehubungan|\d+[.)]\s)", cur, re.I) and (cur.endswith((";", "; atau", "; dan")) or its):
+                    its.append(cur); i += 1
+                    if cur.endswith(".") and not cur.endswith("dst."): in_l = False; break
+                else: break
+            if its:
+                if blks and blks[-1][0] == "ul": blks[-1][1].extend(its)
+                else: blks.append(("ul", its))
+            continue
+        pts = [st]; i += 1
+        while i < n:
+            nx = blines[i].strip()
+            if not nx or re.fullmatch(r"[-*_=─━]{3,}", nx) or re.match(r"^(?:\d+[.)]\s+|[-*•▪▸►–]\s+)", nx) or pts[-1].endswith(":"): break
+            if re.match(r"^(?:Dasar\s+hukum|Adapun|Laporan\s+dapat|Kami\s+memahami|Demikian|Penyampaian)", nx, re.I): break
+            pts.append(nx); i += 1
+        j = " ".join(pts); blks.append(("p", j)); in_l = j.rstrip().endswith(":")
+    return blks
+
+def _fl_parse(clean_text: str) -> dict:
+    lines = clean_text.splitlines(); n = len(lines)
+    ms = next((i for i, l in enumerate(lines) if _FL_META_RE.match(l.strip()) or re.match(r"^(?:Kepada\s+Yth|Yth\.)", _fl_md(l), re.I)), None)
+    kop, top_d, cur = [], "", 0
+    if ms is not None:
+        for l in lines[:ms]:
+            st = _fl_md(l)
+            if not st or re.fullmatch(r"[-*_=─━]{3,}", st): continue
+            if _FL_DATE_RE.match(st) and kop: top_d = st
+            else: kop.append(st)
+        cur = ms
+    if not kop: kop = ["[NAMA INSTANSI / PEMERINTAH DAERAH / UNIVERSITAS]", "[NAMA PERANGKAT DAERAH / DINAS / FAKULTAS]", "[Alamat Lengkap Instansi | Telepon: ... | Email: ...]"]
+    meta = []
+    while cur < n:
+        st, pl = lines[cur].strip(), _fl_md(lines[cur])
+        if not st or re.fullmatch(r"[-*_=─━]{3,}", st): cur += 1; continue
+        if _FL_DATE_RE.match(pl) and not top_d: top_d = pl; cur += 1; continue
+        m = _FL_META_RE.match(st)
+        if m:
+            k = {"no": "Nomor", "lamp": "Lampiran", "hal": "Perihal"}.get(m.group(1).strip().rstrip(".").lower(), m.group(1).strip().rstrip(".").capitalize())
+            meta.append((k, _fl_md(m.group(2)))); cur += 1; continue
+        break
+    rec = []
+    while cur < n:
+        st = _fl_md(lines[cur])
+        if not st:
+            if rec: cur += 1; break
+            cur += 1; continue
+        if re.match(r"^(?:Dengan\s+hormat|Assalamu)", st, re.I) or (not rec and not re.match(r"^(?:Kepada\s+Yth|Yth\.)", st, re.I)): break
+        my = re.match(r"^(Kepada\s+Yth\.?|Yth\.?)\s+(.+)$", st, re.I)
+        rec.extend([my.group(1), my.group(2).strip()] if my else [st]); cur += 1
+        if re.match(r"^(?:di\s+Tempat|di\s+\[?Tempat\]?|Tempat)$", st, re.I) or len(rec) >= 6: break
+    if len(rec) >= 2 and rec[-2].strip().lower() == "di":
+        loc = rec.pop(); rec[-1] = f"di {loc}"
+    while cur < n and not lines[cur].strip(): cur += 1
+    sal = ""
+    if cur < n and re.match(r"^(?:Dengan\s+hormat|Assalamu)", _fl_md(lines[cur]), re.I): sal = _fl_md(lines[cur]); cur += 1
+    rest = lines[cur:]
+    ti = next((i for i, l in enumerate(rest) if re.match(r"^Tembusan\s*:?$", _fl_md(l), re.I)), None)
+    temb = [_fl_md(x) for x in rest[ti + 1:] if _fl_md(x)] if ti is not None else []
+    pt = rest[:ti] if ti is not None else rest
+    ci = max((i for i, l in enumerate(pt) if re.search(r"\b(?:Demikian\b|terima\s+kasih\.?)\b", _fl_md(l), re.I)), default=-1)
+    si = next((i for i in range(ci + 1 if ci >= 0 else max(0, len(pt) - 10), len(pt)) if _fl_md(pt[i]) and (_FL_SIGN_RE.match(_fl_md(pt[i])) or _FL_DATE_RE.match(_fl_md(pt[i])))), None)
+    b_raw, s_raw = (pt[:si], [_fl_md(x) for x in pt[si:] if _fl_md(x)]) if si is not None else (pt, [])
+    sd, su, sn, sl = "", [], "", []
+    for l in s_raw:
+        if re.search(r"\(tanda\s+tangan|stempel|materai", l, re.I): continue
+        if _FL_DATE_RE.match(l) and not sd: sd = l; continue
+        if re.match(r"^(?:Hormat\s+kami|Salam\s+hormat|Mengetahui|Wassalamu|a\.n\.|an\.)", l, re.I): su.append(l); continue
+        if re.match(r"^(?:NIP|NIDN|NRP|NIK|Jabatan)\b", l, re.I): sl.append(l); continue
+        if not sn and ("nama lengkap" in l.lower() or re.search(r",\s*(?:S\.|M\.|Dr\.|Prof\.|\[Gelar\])", l) or (su and not re.match(r"^(?:Kepala|Dekan|Direktur|Ketua|Staf|Dosen|Sekretaris)\b", l, re.I))): sn = l; continue
+        (su if not sn else sl).append(l)
+    if not sd and not top_d: sd = "[Kota], [Tanggal Surat]"
+    elif top_d and sd: sd = ""
+    if not su and (sn or sl): su = ["Hormat kami,"]
+    return {"kop": kop, "top_d": top_d, "meta": meta, "rec": rec, "sal": sal, "blks": _fl_blocks(b_raw), "sig": {"d": sd, "u": su, "n": sn, "l": sl}, "temb": temb}
+
+def build_formal_letter_pdf(title: str, body_text: str, path: Path) -> None:
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
+    from reportlab.lib.pagesizes import portrait
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import HRFlowable, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    ct = _fl_clean(body_text); d = _fl_parse(ct)
+    _, pw, ph = detect_paper_size(title, body_text)
+    ps = portrait((pw * cm, ph * cm))
+    f_r, f_b = _ensure_pdf_unicode_fonts()[0].get("Times-Roman", ("Times-Roman", "Times-Bold"))
+    bul = "•" if f_r != "Times-Roman" else "-"
+    dn = len(ct) > 1850
+    fs, ld, sp_p, sg = (9.3, 12.0, 3.2, 1.1 * cm) if dn else (10.3, 13.5, 4.5, 1.35 * cm)
+    doc = SimpleDocTemplate(str(path), pagesize=ps, leftMargin=2.2 * cm, rightMargin=2.0 * cm, topMargin=1.35 * cm, bottomMargin=1.35 * cm, title=title)
+    bs, ink, mut = getSampleStyleSheet(), colors.HexColor("#111827"), colors.HexColor("#374151")
+    sk1 = ParagraphStyle("LK1", parent=bs["Normal"], fontName=f_b, fontSize=12.5, leading=15, alignment=TA_CENTER, textColor=ink, spaceAfter=1)
+    sk2 = ParagraphStyle("LK2", parent=bs["Normal"], fontName=f_b, fontSize=11.5, leading=14, alignment=TA_CENTER, textColor=ink, spaceAfter=1.5)
+    sks = ParagraphStyle("LKS", parent=bs["Normal"], fontName=f_r, fontSize=9.0, leading=11.5, alignment=TA_CENTER, textColor=mut, spaceAfter=1)
+    sdt = ParagraphStyle("LDt", parent=bs["Normal"], fontName=f_r, fontSize=fs, leading=ld, alignment=TA_RIGHT, textColor=ink, spaceAfter=4)
+    sm = ParagraphStyle("LM", parent=bs["Normal"], fontName=f_r, fontSize=fs, leading=ld - 0.5, alignment=TA_LEFT, textColor=ink, spaceAfter=0)
+    sl = ParagraphStyle("LL", parent=sm, spaceAfter=1.2)
+    sb = ParagraphStyle("LB", parent=bs["Normal"], fontName=f_r, fontSize=fs, leading=ld, alignment=TA_JUSTIFY, textColor=ink, spaceAfter=sp_p)
+    sli = ParagraphStyle("LLi", parent=sb, leftIndent=18, firstLineIndent=-13, spaceAfter=1.6)
+    sth = ParagraphStyle("LTh", parent=bs["Normal"], fontName=f_b, fontSize=9.0, leading=11.5, alignment=TA_LEFT, textColor=ink, spaceAfter=1)
+    stb = ParagraphStyle("LTb", parent=bs["Normal"], fontName=f_r, fontSize=8.8, leading=11.0, alignment=TA_LEFT, textColor=ink, leftIndent=10, spaceAfter=0.8)
+    st = []
+    for i, kl in enumerate(d["kop"]):
+        ia = bool(re.search(r"\b(jalan|jl\.|telp|telepon|fax|email|website|kode\s+pos|alamat)\b", kl, re.I)) or i >= 2
+        st.append(Paragraph(_fl_rl(kl if ia else kl.upper(), bold=not ia), sks if ia else (sk1 if i == 0 else sk2)))
+    st.extend([Spacer(1, 3), HRFlowable(width="100%", thickness=2.0, color=ink, spaceBefore=0, spaceAfter=1.5), HRFlowable(width="100%", thickness=0.6, color=ink, spaceBefore=0, spaceAfter=7)])
+    if d["top_d"]: st.append(Paragraph(_fl_rl(d["top_d"]), sdt))
+    if d["meta"]:
+        tr = [[Paragraph(_fl_rl(k), sm), Paragraph(":", sm), Paragraph(_fl_rl(v, bold=(k.lower() == "perihal")), sm)] for k, v in d["meta"]]
+        mt = Table(tr, colWidths=[2.1 * cm, 0.35 * cm, max(6.0 * cm, doc.width - 2.45 * cm)])
+        mt.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), 0.6), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.0)]))
+        st.extend([mt, Spacer(1, 5)])
+    for rl in d["rec"]: st.append(Paragraph(_fl_rl(rl), sl))
+    if d["rec"]: st.append(Spacer(1, 4))
+    if d["sal"]: st.extend([Paragraph(_fl_rl(d["sal"]), sl), Spacer(1, 3)])
+    for k, c in d["blks"]:
+        if k == "p": st.append(Paragraph(_fl_rl(c), sb))
+        elif k == "ol": st.extend([Paragraph(f"{nm}.&nbsp;&nbsp;{_fl_rl(it)}", sli) for nm, it in c] + [Spacer(1, 2)])
+        elif k == "ul": st.extend([Paragraph(f"{bul}&nbsp;&nbsp;{_fl_rl(it)}", sli) for it in c] + [Spacer(1, 2)])
+    sig = d["sig"]
+    if any(sig.values()):
+        se = ([Paragraph(_fl_rl(sig["d"]), sl)] if sig["d"] else []) + [Paragraph(_fl_rl(u), sl) for u in sig["u"]] + [Spacer(1, sg)]
+        if sig["n"]: se.append(Paragraph(_fl_rl(sig["n"], bold=True, ul=True), sl))
+        se.extend([Paragraph(_fl_rl(lo), sl) for lo in sig["l"]])
+        stbl = Table([["", se]], colWidths=[doc.width * 0.54, doc.width * 0.46])
+        stbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+        st.append(KeepTogether([Spacer(1, 5), stbl]))
+    if d["temb"]:
+        te = [Spacer(1, 5), Paragraph("<u>Tembusan:</u>", sth)]
+        for i, tb in enumerate(d["temb"], 1):
+            te.append(Paragraph(f"{i}. {_fl_rl(_FL_NUM_RE.sub('', tb))}", stb))
+        st.append(KeepTogether(te))
+    def _lp(cv, dobj):
+        cv.saveState(); cv.setFont(f_r, 8.5); cv.setFillColor(colors.HexColor("#6B7280")); cv.drawRightString(ps[0] - 2.0 * cm, 0.9 * cm, f"Halaman {dobj.page}"); cv.restoreState()
+    doc.build(st, onLaterPages=_lp)
+
+def build_formal_letter_docx(title: str, body_text: str, path: Path) -> None:
+    from docx import Document
+    from docx.enum.section import WD_ORIENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    from docx.shared import Cm, Pt, RGBColor
+    ct = _fl_clean(body_text); d = _fl_parse(ct)
+    _, pw, ph = detect_paper_size(title, body_text)
+    doc = Document(); sec = doc.sections[0]
+    sec.orientation, sec.page_width, sec.page_height = WD_ORIENT.PORTRAIT, Cm(pw), Cm(ph)
+    sec.top_margin, sec.bottom_margin, sec.left_margin, sec.right_margin = Cm(1.5), Cm(1.5), Cm(2.2), Cm(2.0)
+    nm = doc.styles["Normal"]; nm.font.name, nm.font.size = "Times New Roman", Pt(10.5)
+    nm.paragraph_format.line_spacing, nm.paragraph_format.space_after = 1.15, Pt(4.5)
+    ink = RGBColor(17, 24, 39)
+    def _nb(t): t._tbl.tblPr.append(parse_xml(f'<w:tblBorders {nsdecls("w")}><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders>'))
+    for i, kl in enumerate(d["kop"]):
+        p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER; p.paragraph_format.space_after = Pt(1)
+        ia = bool(re.search(r"\b(jalan|jl\.|telp|telepon|fax|email|website|kode\s+pos|alamat)\b", kl, re.I)) or i >= 2
+        r = p.add_run(kl if ia else kl.upper()); r.font.name, r.font.color.rgb, r.font.size, r.bold = "Times New Roman", ink, Pt(9.5 if ia else (13 if i == 0 else 12)), not ia
+    pl = doc.add_paragraph(); pl.paragraph_format.space_before, pl.paragraph_format.space_after = Pt(2), Pt(7)
+    pl._p.get_or_add_pPr().append(parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="double" w:sz="12" w:space="2" w:color="111827"/></w:pBdr>'))
+    if d["top_d"]:
+        pd = doc.add_paragraph(); pd.alignment = WD_ALIGN_PARAGRAPH.RIGHT; pd.paragraph_format.space_after = Pt(4)
+        r = pd.add_run(d["top_d"]); r.font.name, r.font.size = "Times New Roman", Pt(10.5)
+    if d["meta"]:
+        tbl = doc.add_table(rows=len(d["meta"]), cols=3); _nb(tbl); tbl.autofit = False
+        ws = [Cm(2.2), Cm(0.4), Cm(max(6.0, pw - 6.8))]
+        for ri, (k, v) in enumerate(d["meta"]):
+            for ci, tx in enumerate((k, ":", v)):
+                cell = tbl.cell(ri, ci); cell.width = ws[ci]; p0 = cell.paragraphs[0]; p0.paragraph_format.space_after = Pt(1.2)
+                r = p0.add_run(tx); r.font.name, r.font.size, r.bold = "Times New Roman", Pt(10.5), (ci == 2 and k.lower() == "perihal")
+        doc.add_paragraph().paragraph_format.space_after = Pt(3)
+    for rl in d["rec"]:
+        p = doc.add_paragraph(); p.paragraph_format.space_after = Pt(1.2)
+        r = p.add_run(rl); r.font.name, r.font.size = "Times New Roman", Pt(10.5)
+    if d["rec"]: doc.add_paragraph().paragraph_format.space_after = Pt(2)
+    if d["sal"]:
+        p = doc.add_paragraph(); p.paragraph_format.space_after = Pt(3.5)
+        r = p.add_run(d["sal"]); r.font.name, r.font.size = "Times New Roman", Pt(10.5)
+    for k, c in d["blks"]:
+        if k == "p":
+            p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p.paragraph_format.space_after = Pt(4.2)
+            _docx_runs(p, c, size=10.5)
+            for r in p.runs: r.font.name = "Times New Roman"
+        elif k in ("ol", "ul"):
+            for it in c:
+                tx = f"{it[0]}.\t{it[1]}" if k == "ol" else f"•\t{it}"
+                p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                p.paragraph_format.left_indent, p.paragraph_format.first_line_indent = Cm(0.85), Cm(-0.45); p.paragraph_format.tab_stops.add_tab_stop(Cm(0.85), WD_TAB_ALIGNMENT.LEFT); p.paragraph_format.space_after = Pt(2.2)
+                _docx_runs(p, tx, size=10.5)
+                for r in p.runs: r.font.name = "Times New Roman"
+    sig = d["sig"]
+    if any(sig.values()):
+        doc.add_paragraph().paragraph_format.space_after = Pt(5)
+        stbl = doc.add_table(rows=1, cols=2); _nb(stbl); stbl.autofit = False
+        stbl.cell(0, 0).width, rc = Cm((pw - 4.2) * 0.54), stbl.cell(0, 1); rc.width = Cm((pw - 4.2) * 0.46)
+        first = [True]
+        def _sl(tx, b=False, u=False, sb=0):
+            p = rc.paragraphs[0] if first[0] else rc.add_paragraph(); first[0] = False
+            p.paragraph_format.space_before, p.paragraph_format.space_after = Pt(sb), Pt(1.2)
+            r = p.add_run(tx); r.font.name, r.font.size, r.bold, r.underline = "Times New Roman", Pt(10.5), b, u
+        if sig["d"]: _sl(sig["d"])
+        for u in sig["u"]: _sl(u)
+        if sig["n"]: _sl(sig["n"], b=True, u=True, sb=34)
+        for lo in sig["l"]: _sl(lo)
+    if d["temb"]:
+        pt = doc.add_paragraph(); pt.paragraph_format.space_before, pt.paragraph_format.space_after = Pt(7), Pt(1.2)
+        rt = pt.add_run("Tembusan:"); rt.bold, rt.underline, rt.font.name, rt.font.size = True, True, "Times New Roman", Pt(9.5)
+        for i, tb in enumerate(d["temb"], 1):
+            p = doc.add_paragraph(); p.paragraph_format.left_indent, p.paragraph_format.space_after = Cm(0.4), Pt(1)
+            r = p.add_run(f"{i}. {_FL_NUM_RE.sub('', tb)}"); r.font.name, r.font.size = "Times New Roman", Pt(9.5)
+    doc.save(str(path))
+

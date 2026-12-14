@@ -35,6 +35,13 @@ class SubscriptionPlan(Base):
     )
     daily_token_limit: Mapped[int] = mapped_column(BigInteger, nullable=False)
     duration_days: Mapped[int] = mapped_column(Integer, default=30)
+    memory_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    max_rag_files: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    max_upload_mb: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    max_automations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    telegram_access: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    badge_label: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    features_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     max_users: Mapped[int | None] = mapped_column(
         BigInteger, nullable=True, default=None
     )

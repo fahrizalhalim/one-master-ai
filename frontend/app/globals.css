@@ -62,3 +62,293 @@ a {
     font-size: 16px;
   }
 }
+
+/* === OMAI LIGHT / DARK SKIN OVERRIDES === */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #000000;
+  --foreground: #ededed;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #dcd6ca;
+  --foreground: #1f1e1b;
+}
+
+html[data-theme="light"] body {
+  background: #dcd6ca;
+  color: #1f1e1b;
+}
+
+html[data-theme="light"] .bg-black {
+  background-color: #dcd6ca !important;
+}
+
+html[data-theme="light"] .bg-black\/85,
+html[data-theme="light"] .bg-black\/80 {
+  background-color: rgba(31, 30, 27, 0.5) !important;
+}
+
+html[data-theme="light"] [class*="bg-black/"]:not(.bg-black\/80):not(.bg-black\/85) {
+  background-color: #d3ccc0 !important;
+}
+
+html[data-theme="light"] aside.bg-black,
+html[data-theme="light"] header.bg-black,
+html[data-theme="light"] [class*="bg-neutral-950"],
+html[data-theme="light"] [class*="bg-gray-950"],
+html[data-theme="light"] [class*="bg-zinc-950"],
+html[data-theme="light"] .bg-white {
+  background-color: #e5e0d5 !important;
+}
+
+html[data-theme="light"] [class*="bg-neutral-900"],
+html[data-theme="light"] [class*="bg-gray-900"],
+html[data-theme="light"] [class*="bg-zinc-900"],
+html[data-theme="light"] .hover\:bg-neutral-900:hover,
+html[data-theme="light"] .hover\:bg-neutral-950:hover,
+html[data-theme="light"] .hover\:bg-gray-900:hover {
+  background-color: #d8d1c5 !important;
+}
+
+html[data-theme="light"] [class*="bg-neutral-800"],
+html[data-theme="light"] [class*="bg-zinc-800"],
+html[data-theme="light"] [class*="bg-gray-800"],
+html[data-theme="light"] [class*="bg-neutral-700"],
+html[data-theme="light"] [class*="bg-zinc-700"],
+html[data-theme="light"] [class*="bg-gray-700"] {
+  background-color: #cfc7b9 !important;
+  color: #1f1e1b !important;
+}
+
+html[data-theme="light"] .hover\:bg-neutral-800:hover,
+html[data-theme="light"] .hover\:bg-zinc-800:hover,
+html[data-theme="light"] .hover\:bg-gray-800:hover,
+html[data-theme="light"] .hover\:bg-neutral-700:hover,
+html[data-theme="light"] .hover\:bg-zinc-700:hover,
+html[data-theme="light"] .hover\:bg-gray-700:hover {
+  background-color: #c3baa9 !important;
+}
+
+html[data-theme="light"] form button[type="submit"]:not(:disabled) {
+  background-color: #1f6f54 !important;
+  border-color: #195b45 !important;
+  color: #f5f3ee !important;
+}
+
+html[data-theme="light"] form button[type="submit"]:not(:disabled):hover {
+  background-color: #195b45 !important;
+}
+
+html[data-theme="light"] form button[type="submit"]:disabled {
+  background-color: #cfc7b9 !important;
+  border-color: #b5ac9c !important;
+  color: #5c574e !important;
+  opacity: 1 !important;
+}
+
+html[data-theme="light"] [class*="border-gray-800"],
+html[data-theme="light"] [class*="border-zinc-800"],
+html[data-theme="light"] [class*="border-neutral-800"] {
+  border-color: #beb6a8 !important;
+}
+
+html[data-theme="light"] [class*="border-gray-700"],
+html[data-theme="light"] [class*="border-zinc-700"],
+html[data-theme="light"] [class*="border-neutral-700"],
+html[data-theme="light"] .hover\:border-gray-700:hover,
+html[data-theme="light"] .hover\:border-gray-600:hover,
+html[data-theme="light"] .focus-within\:border-gray-700:focus-within,
+html[data-theme="light"] .focus\:border-gray-600:focus {
+  border-color: #aba293 !important;
+}
+
+html[data-theme="light"] .text-white,
+html[data-theme="light"] .hover\:text-white:hover {
+  color: #1f1e1b !important;
+}
+
+html[data-theme="light"] .bg-blue-600,
+html[data-theme="light"] .bg-blue-600 .text-white,
+html[data-theme="light"] .bg-emerald-600,
+html[data-theme="light"] .bg-red-600,
+html[data-theme="light"] .bg-red-600 .text-white {
+  color: #f5f3ee !important;
+}
+
+html[data-theme="light"] .text-gray-100,
+html[data-theme="light"] .text-gray-200,
+html[data-theme="light"] .hover\:text-gray-200:hover {
+  color: #262420 !important;
+}
+
+html[data-theme="light"] .text-gray-300 {
+  color: #3a3731 !important;
+}
+
+html[data-theme="light"] .text-gray-400,
+html[data-theme="light"] .text-zinc-400 {
+  color: #524e46 !important;
+}
+
+html[data-theme="light"] .text-gray-500,
+html[data-theme="light"] .text-zinc-500 {
+  color: #69645a !important;
+}
+
+html[data-theme="light"] .text-emerald-300,
+html[data-theme="light"] .text-emerald-400,
+html[data-theme="light"] .text-emerald-200 {
+  color: #065f46 !important;
+}
+
+html[data-theme="light"] [class*="bg-emerald-950"] {
+  background-color: #cfe0d7 !important;
+}
+
+html[data-theme="light"] [class*="border-emerald-"] {
+  border-color: #9ec2b0 !important;
+}
+
+html[data-theme="light"] [class*="bg-red-950"] {
+  background-color: #e6d1ce !important;
+}
+
+html[data-theme="light"] [class*="border-red-"] {
+  border-color: #cca9a4 !important;
+}
+
+html[data-theme="light"] .text-red-300,
+html[data-theme="light"] .text-red-400 {
+  color: #991b1b !important;
+}
+
+html[data-theme="light"] pre,
+html[data-theme="light"] code {
+  background-color: #d3ccc0 !important;
+  color: #1f1e1b !important;
+  border-color: #b5ad9f !important;
+}
+
+/* === OMAI COMPOSER TOOL BUTTONS === */
+.omai-tool-btn-wrap button[aria-label="Lampirkan file"],
+.omai-tool-btn-wrap button[aria-label*="rekam" i] {
+  height: 2.25rem;
+  width: 2.25rem;
+  padding: 0;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.omai-tool-btn-wrap button[aria-label="Lampirkan file"],
+.omai-tool-btn-wrap button[aria-label*="rekam" i]:not(.animate-pulse) {
+  border-color: #1f2937;
+  background-color: rgba(23, 23, 23, 0.8);
+  color: #e5e7eb;
+}
+
+.omai-tool-btn-wrap button[aria-label="Lampirkan file"]:hover:not(:disabled),
+.omai-tool-btn-wrap button[aria-label*="rekam" i]:not(.animate-pulse):hover:not(:disabled) {
+  border-color: #374151;
+  background-color: #262626;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .omai-tool-btn-wrap button[aria-label="Lampirkan file"],
+html[data-theme="light"] .omai-tool-btn-wrap button[aria-label*="rekam" i]:not(.animate-pulse) {
+  border-color: #beb6a8 !important;
+  background-color: #d8d1c5 !important;
+  color: #262420 !important;
+}
+
+html[data-theme="light"] .omai-tool-btn-wrap button[aria-label="Lampirkan file"]:hover:not(:disabled),
+html[data-theme="light"] .omai-tool-btn-wrap button[aria-label*="rekam" i]:not(.animate-pulse):hover:not(:disabled) {
+  border-color: #aba293 !important;
+  background-color: #ccc4b6 !important;
+  color: #1f1e1b !important;
+}
+
+html[data-theme="light"] .omai-tool-btn-wrap button.animate-pulse {
+  border-color: #dc2626 !important;
+  background-color: #e6d1ce !important;
+  color: #991b1b !important;
+}
+
+html[data-theme="light"] form button[type="submit"]:disabled {
+  background-color: #d8d1c5 !important;
+  border: 1px solid #beb6a8 !important;
+  color: #69645a !important;
+}
+/* === OMAI MOBILE UNIVERSAL HARDENING (iOS Safari, Chrome, Samsung, Firefox) === */
+html {
+  min-height: 100dvh;
+  scroll-behavior: smooth;
+}
+
+body {
+  min-height: 100dvh;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+
+@layer base {
+  main,
+  section,
+  article,
+  header,
+  footer,
+  aside {
+    max-width: 100%;
+  }
+}
+
+pre,
+code {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+table {
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  html,
+  body {
+    font-size: 15px;
+    line-height: 1.5;
+  }
+
+  p,
+  li,
+  td,
+  th,
+  span,
+  div {
+    overflow-wrap: anywhere;
+  }
+
+  pre,
+  pre * {
+    overflow-wrap: normal !important;
+    word-wrap: normal !important;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    min-height: 36px;
+  }
+
+  .omai-tool-btn-wrap button[aria-label="Lampirkan file"],
+  .omai-tool-btn-wrap button[aria-label*="rekam" i] {
+    height: 2.5rem;
+    width: 2.5rem;
+    min-height: 2.5rem;
+  }
+}

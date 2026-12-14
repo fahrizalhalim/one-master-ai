@@ -32,7 +32,9 @@ export default function LoginPage() {
   const router = useRouter();
 
   const [mode, setMode] = useState<"login" | "register">("login");
+  const [identifier, setIdentifier] = useState("");
   const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [profession, setProfession] = useState("");
@@ -57,13 +59,14 @@ export default function LoginPage() {
     try {
       const err =
         mode === "login"
-          ? await login(email, password)
+          ? await login(identifier, password)
           : await register({
               email,
               password,
               full_name: fullName,
               profession: profession || "umum",
               organization,
+              phone: phone.trim() || undefined,
             });
 
       if (err) {
@@ -75,7 +78,7 @@ export default function LoginPage() {
     } catch {
       setError(
         mode === "login"
-          ? "Email atau password tidak valid."
+          ? "Email / No. HP atau password tidak valid."
           : "Tidak dapat terhubung ke server."
       );
     } finally {
@@ -96,7 +99,7 @@ export default function LoginPage() {
         className="pointer-events-none absolute top-1/2 left-1/2 h-[420px] w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[radial-gradient(circle,rgba(16,185,129,0.10)_0%,rgba(6,182,212,0.06)_45%,transparent_72%)] blur-2xl"
       />
 
-      <section className="relative z-10 w-full max-w-[430px] rounded-2xl border border-gray-800/90 bg-neutral-950/95 px-6 pt-6 pb-6 shadow-[0_24px_60px_rgba(0,0,0,0.85)] sm:px-8 sm:pt-7 sm:pb-7">
+      <section style={{ width: "100%", maxWidth: "430px" }} className="relative z-10 mx-auto w-full max-w-[430px] rounded-2xl border border-gray-800/90 bg-neutral-950/95 px-6 pt-6 pb-6 shadow-[0_24px_60px_rgba(0,0,0,0.85)] sm:px-8 sm:pt-7 sm:pb-7">
         {/* Logo dengan pendar lembut menyatu */}
         <div className="relative mx-auto mb-5 flex h-24 w-full max-w-[300px] items-center justify-center sm:h-28">
           <div
@@ -188,17 +191,41 @@ export default function LoginPage() {
                 onChange={setOrganization}
                 placeholder="Nama instansi/perusahaan (opsional)"
               />
+
+              <Field
+                label="No. HP (opsional)"
+                type="tel"
+                value={phone}
+                onChange={setPhone}
+                placeholder="08xxxxxxxxxx (bisa dipakai saat login)"
+              />
             </>
           )}
 
-          <Field
-            label="Email"
-            type="email"
-            value={email}
-            onChange={setEmail}
-            placeholder="nama@contoh.com"
-            required
-          />
+          {mode === "login" ? (
+            <Field
+              label="Email / No. HP"
+              type="text"
+              value={identifier}
+              onChange={setIdentifier}
+              placeholder="nama@gmail.com / 08xxxxxxxxxx"
+              required
+            />
+          ) : (
+            <div>
+              <Field
+                label="Email"
+                type="email"
+                value={email}
+                onChange={setEmail}
+                placeholder="nama@gmail.com"
+                required
+              />
+              <p className="mt-1 text-[11px] text-gray-400">
+                Disarankan menggunakan <span className="font-medium text-emerald-300">Gmail</span> (opsional).
+              </p>
+            </div>
+          )}
 
           <label className="block">
             <span className="mb-1.5 block text-xs font-medium text-gray-300">

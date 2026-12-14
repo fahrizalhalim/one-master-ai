@@ -2,6 +2,10 @@
 
 import logging
 import mimetypes
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 import httpx
 from app.core.config import GROQ_API_KEY, GROQ_BASE_URL
 
@@ -10,6 +14,29 @@ logger = logging.getLogger(__name__)
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac"}
 AUDIO_MAX_BYTES = 25 * 1024 * 1024  # Batas maksimal Groq Whisper free tier (25 MB)
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+
+
+def _compress_audio_if_needed(audio_bytes: bytes, filename: str) -> tuple[bytes, str]:
+    """Padatkan audio > 8 MB menjadi mono 16 kHz agar unggahan ke Whisper cepat dan stabil."""
+    if len(audio_bytes) <= 8 * 1024 * 1024 or not shutil.which("ffmpeg"):
+        return audio_bytes, filename
+    suffix = Path(filename).suffix.lower() or ".mp3"
+    try:
+        with tempfile.TemporaryDirectory(prefix="omai-aud-") as td:
+            src = Path(td) / f"in{suffix}"
+            dst = Path(td) / "out.mp3"
+            src.write_bytes(audio_bytes)
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(src), "-ac", "1", "-ar", "16000", "-b:a", "32k", str(dst)],
+                capture_output=True,
+                timeout=60,
+                check=True,
+            )
+            if dst.is_file() and dst.stat().st_size > 0:
+                return dst.read_bytes(), f"{Path(filename).stem}.mp3"
+    except Exception as exc:
+        logger.warning("Kompresi ffmpeg dilewati untuk %s: %s", filename, exc)
+    return audio_bytes, filename
 
 
 def transcribe_audio_bytes(audio_bytes: bytes, filename: str) -> str:
@@ -21,6 +48,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, filename: str) -> str:
     if len(audio_bytes) > AUDIO_MAX_BYTES:
         raise RuntimeError("Ukuran file audio melebihi batas 25 MB.")
 
+    audio_bytes, filename = _compress_audio_if_needed(audio_bytes, filename)
     mime_type = mimetypes.guess_type(filename)[0] or "audio/mpeg"
     url = f"{GROQ_BASE_URL.rstrip('/')}/audio/transcriptions"
 

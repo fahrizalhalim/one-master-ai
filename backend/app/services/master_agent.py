@@ -21,7 +21,7 @@ GENERAL_SKILL_FALLBACK = "general"
 client = OpenAI(
     api_key=OPENAI_API_KEY or "not-set",
     base_url=OPENAI_BASE_URL,
-    timeout=90.0,
+    timeout=240.0,
     max_retries=0,
 )
 
@@ -116,9 +116,19 @@ EDUCATOR_ONLY_SUBSKILLS = {"dosen", "rps_obe", "bkd_sister", "pkm_dosen", "bimbi
 STUDENT_ONLY_SUBSKILLS = {"mahasiswa", "tutor_mahasiswa", "tugas_kuliah", "laporan_praktikum"}
 
 
-def load_skill_instruction(skill: str, user_message: str = "", profession: str = "umum") -> str:
+def load_skill_instruction(
+    skill: str,
+    user_message: str = "",
+    profession: str = "umum",
+    organization: str = "",
+    persona_block: str = "",
+    file_text: str = "",
+) -> str:
     skill_dir = SKILLS_DIR / skill
     if not skill_dir.is_dir():
+        direct_md = SKILLS_DIR / f"{skill}.md"
+        if direct_md.is_file():
+            return direct_md.read_text(encoding="utf-8")
         return ""
     md_files = sorted(skill_dir.glob("*.md"))
     if not md_files:
@@ -152,7 +162,23 @@ def load_skill_instruction(skill: str, user_message: str = "", profession: str =
         kw = set(re.split(r"[_\-]", f.stem)) | set(re.findall(r"[a-z]{3,}", "\n".join(c.splitlines()[:4]).lower()))
         return sum(1 for k in (kw - stop) if len(k) >= 3 and k in text)
     best_s, best_f = max(((score(f), f) for f in md_files), key=lambda x: x[0])
-    return (default_file if best_s == 0 else best_f).read_text(encoding="utf-8")
+    raw_instruction = (default_file if best_s == 0 else best_f).read_text(encoding="utf-8")
+    from app.services.thesis_template_policy import (
+        build_thesis_template_policy_block,
+        is_thesis_related_context,
+    )
+    if skill in {"academic", "research", "general"} and is_thesis_related_context(user_message, file_text[:1200]):
+        policy_block = build_thesis_template_policy_block(
+            organization=organization,
+            profession=profession,
+            persona_block=persona_block,
+            user_message=user_message,
+            file_text=file_text,
+        )
+        return f"{raw_instruction}\n\n{policy_block}".strip()
+
+
+    return raw_instruction
 
 
 
@@ -356,6 +382,22 @@ def _ask_legacy(
             "provider_route": "vision",
         }
 
+    def _classify_sumopod_exc(exc: Exception) -> str:
+        sc = getattr(exc, "status_code", None)
+        cname = type(exc).__name__.lower()
+        elow = str(exc).lower()
+        if "timeout" in cname or "timed out" in elow or "timeout" in elow:
+            return "timeout"
+        if "connection" in cname or "connect" in elow or "reset" in elow or "eof" in elow:
+            return "connection_error"
+        if sc == 413 or "payload too large" in elow or "request entity too large" in elow:
+            return "payload_too_large"
+        if any(k in elow for k in ("context_length", "maximum context", "too many tokens", "prompt is too long")):
+            return "context_length_exceeded"
+        if sc:
+            return str(sc)
+        return type(exc).__name__
+
     active_model, clean_prompt, is_pro_tier = _select_sumopod_model(prompt)
     active_route = "pro_tier2" if is_pro_tier else provider_route
     chat_messages = _build_cached_chat_messages(clean_prompt, active_model)
@@ -388,40 +430,14 @@ def _ask_legacy(
             if cancel_event.is_set():
                 part = "".join(chunks)
                 raise ProviderCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), "aisumopod", active_model) from exc
-            raise ProviderCallError("Provider Ai.sumopod Chat Completions API gagal.", safe_to_refund=_provider_error_is_definitive(exc), reason=f"legacy_chat_stream_error_{getattr(exc, 'status_code', None) or 'unknown'}") from exc
+            raise ProviderCallError("Provider Ai.sumopod Chat Completions API gagal.", safe_to_refund=_provider_error_is_definitive(exc), reason=f"legacy_chat_stream_error_{_classify_sumopod_exc(exc)}") from exc
         ans = "".join(chunks).strip()
         if not ans:
             raise ProviderCallError("Ai.sumopod memberikan respons tanpa jawaban yang dapat dibaca.", safe_to_refund=False, reason="legacy_chat_stream_without_answer")
         return {"text": ans, "prompt_tokens": pt_act if pt_act else est_pt, "completion_tokens": ct_act if ct_act else max(1, (len(ans) + 2) // 3), "provider": "aisumopod", "model": active_model, "provider_route": active_route}
 
-    try:
-        raw_resp = client.responses.with_raw_response.create(
-            model=active_model,
-            input=clean_prompt,
-            max_output_tokens=output_limit,
-        )
-        record_sumopod_headers(raw_resp.headers, active_model)
-        response = raw_resp.parse()
-        api_type = "responses"
-
-    except Exception as exc:
-        status_code = getattr(exc, "status_code", None)
-        error_text = str(exc).lower()
-
-        unsupported_endpoint = (
-            status_code in (404, 405, 501)
-            or "not supported" in error_text
-            or "unknown endpoint" in error_text
-            or "unsupported endpoint" in error_text
-        )
-
-        if not unsupported_endpoint:
-            raise ProviderCallError(
-                "Provider Ai.sumopod Responses API gagal.",
-                safe_to_refund=_provider_error_is_definitive(exc),
-                reason=f"legacy_responses_error_{status_code or 'unknown'}",
-            ) from exc
-
+    prefer_chat_direct = ("--- AWAL DOKUMEN ---" in clean_prompt) or (len(clean_prompt) >= 6000)
+    if prefer_chat_direct:
         try:
             raw_resp = client.chat.completions.with_raw_response.create(
                 model=active_model,
@@ -431,14 +447,61 @@ def _ask_legacy(
             record_sumopod_headers(raw_resp.headers, active_model)
             response = raw_resp.parse()
             api_type = "chat_completions"
-
-        except Exception as fallback_exc:
-            fallback_status = getattr(fallback_exc, "status_code", None)
+        except Exception as direct_exc:
+            err_tag = _classify_sumopod_exc(direct_exc)
             raise ProviderCallError(
                 "Provider Ai.sumopod Chat Completions API gagal.",
-                safe_to_refund=_provider_error_is_definitive(fallback_exc),
-                reason=f"legacy_chat_error_{fallback_status or type(fallback_exc).__name__}",
-            ) from fallback_exc
+                safe_to_refund=_provider_error_is_definitive(direct_exc),
+                reason=f"legacy_chat_error_{err_tag}",
+            ) from direct_exc
+    else:
+        try:
+            raw_resp = client.responses.with_raw_response.create(
+                model=active_model,
+                input=clean_prompt,
+                max_output_tokens=output_limit,
+            )
+            record_sumopod_headers(raw_resp.headers, active_model)
+            response = raw_resp.parse()
+            api_type = "responses"
+
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            error_text = str(exc).lower()
+            err_tag = _classify_sumopod_exc(exc)
+
+            retry_via_chat = (
+                status_code in (404, 405, 501, 502, 503, 504)
+                or err_tag in ("timeout", "connection_error")
+                or "not supported" in error_text
+                or "unknown endpoint" in error_text
+                or "unsupported endpoint" in error_text
+            )
+
+            if not retry_via_chat:
+                raise ProviderCallError(
+                    "Provider Ai.sumopod Responses API gagal.",
+                    safe_to_refund=_provider_error_is_definitive(exc),
+                    reason=f"legacy_responses_error_{err_tag}",
+                ) from exc
+
+            try:
+                raw_resp = client.chat.completions.with_raw_response.create(
+                    model=active_model,
+                    messages=chat_messages,
+                    max_tokens=output_limit,
+                )
+                record_sumopod_headers(raw_resp.headers, active_model)
+                response = raw_resp.parse()
+                api_type = "chat_completions"
+
+            except Exception as fallback_exc:
+                fb_tag = _classify_sumopod_exc(fallback_exc)
+                raise ProviderCallError(
+                    "Provider Ai.sumopod Chat Completions API gagal.",
+                    safe_to_refund=_provider_error_is_definitive(fallback_exc),
+                    reason=f"legacy_chat_error_{fb_tag}",
+                ) from fallback_exc
 
     if api_type == "responses":
         usage = _validated_usage(
@@ -580,6 +643,17 @@ def ask_ai(
                 raise
             return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url)
 
+    def _compact_prompt_for_free_failover(raw_p: str, max_chars: int = 26000) -> str:
+        if len(raw_p) <= max_chars:
+            return raw_p
+        head_len = int(max_chars * 0.62)
+        tail_len = max_chars - head_len - 220
+        return (
+            raw_p[:head_len]
+            + "\n\n[... Sebagian isi dokumen panjang dipangkas otomatis agar sesuai kapasitas model cadangan ...]\n\n"
+            + raw_p[-max(1200, tail_len):]
+        )
+
     if prefer_sumopod or model_id in ("aisumopod", "sumopod", "paid"):
         route_tag = "primary" if prefer_sumopod else "manual"
         sumopod_fail_reason = "cooldown"
@@ -599,13 +673,21 @@ def ask_ai(
                     raise ProviderCancelledError(0, 0, "aisumopod", OPENAI_MODEL) from sp_err
                 sumopod_fail_reason = sp_err.reason or "sumopod_error"
                 is_bill = is_sumopod_quota_or_balance_error(sp_err)
+                reason_low = sumopod_fail_reason.lower()
+                is_per_request_limit = (
+                    not is_bill
+                    and any(k in reason_low for k in ("timeout", "context_length", "payload_too_large", "_400", "_413"))
+                )
                 print(f"[master_agent] Sumopod gagal ({sumopod_fail_reason}), auto-failover ke cadangan...", flush=True)
-                mark_sumopod_unavailable(sumopod_fail_reason, is_billing=is_bill)
+                if not is_per_request_limit:
+                    mark_sumopod_unavailable(sumopod_fail_reason, is_billing=is_bill)
+
+        failover_prompt = _compact_prompt_for_free_failover(prompt, max_chars=26000)
 
         # Jalur Auto-Failover saat Sumopod bermasalah/cooldown: OpenRouter (:free) -> Groq
         try:
             res = ask_openrouter_primary(
-                prompt,
+                failover_prompt,
                 max_output_tokens=output_limit,
                 image_data_url=image_data_url,
                 cancel_event=cancel_event,
@@ -618,7 +700,7 @@ def ask_ai(
             if not image_data_url:
                 try:
                     res = ask_groq_buffer(
-                        prompt,
+                        failover_prompt,
                         max_output_tokens=output_limit,
                         cancel_event=cancel_event,
                     )
@@ -653,7 +735,8 @@ def ask_ai(
         and (8 <= len(effective_cache_query) <= 2000)
     )
     if cacheable:
-        cached_hit = lookup_semantic_cache(effective_cache_query)
+        is_surat_prompt = bool(re.search(r"\b(surat|nota\s+dinas|undangan|sk\b)\b", str(effective_cache_query or ""), flags=re.I))
+        cached_hit = None if is_surat_prompt else lookup_semantic_cache(effective_cache_query)
         if cached_hit is not None:
             return cached_hit
 
@@ -717,6 +800,7 @@ def prepare_master_prompt(
     user_role: str = "user",
     document_mode: bool = False,
     persona_block: str = "",
+    organization: str = "",
 ) -> dict:
     """Siapkan prompt lengkap sebelum reservasi token."""
     skill = route_skill(user_message, profession=profession)
@@ -756,21 +840,47 @@ def prepare_master_prompt(
             "  3. Evaluasi Kejelasan Penyampaian & Poin Tindak Lanjut / Jawaban atas pertanyaan di dalam audio.\n"            "- DILARANG menggunakan emoji atau simbol dekoratif agar hasil cetakan PDF/DOCX bersih tanpa kotak hitam.\\n"            "- Setiap poin `- ` WAJIB ditulis pada baris baru (jangan menggabungkan `- ` di tengah kalimat), gunakan heading Markdown (`## 1. ...`), daftar bernomor (`1. ...`), dan blok kutipan (`> ...`), serta tulis seluruh bagian evaluasi hingga tuntas tanpa terpotong."
         )
     else:
-        skill_instruction = load_skill_instruction(skill, user_message, profession=profession)
+        skill_instruction = load_skill_instruction(
+            skill,
+            user_message,
+            profession=profession,
+            organization=organization,
+            persona_block=persona_block,
+            file_text=file_text,
+        )
 
     if document_mode and skill != "document_template":
         from app.services.template_registry import suggest_template_for_request
 
         recommended_tpl = suggest_template_for_request(prompt_text=user_message)
-        tpl_hint = (
-            "\n\nPedoman Variasi Template & Tipografi Dokumen (Berlaku Semua Ekstensi File):\n"
-            f"- Rekomendasi template otomatis sesuai topik permintaan ini adalah `{recommended_tpl}` "
-            "(kecuali pengguna menyebut template lain dari: executive_navy, academic_classic, emerald_modern, "
-            "crimson_editorial, tech_cyan, atau royal_plum).\n"
-            "- Tulis tepat pada baris pertama output: <!-- template: NAMA_TEMPLATE --> lalu mulai dengan `# Judul Dokumen` yang bersih.\n"
-            "- Susun paragraf utuh dan mengalir (otomatis dirender rata kiri-kanan / justify), gunakan heading hierarkis (`##`, `###`), "
-            "tabel Markdown valid (`| --- |`), daftar bernomor/bullet di baris baru, blok kode berpagar ```, serta tanpa emoji."
+        is_surat_req = bool(
+            re.search(
+                r"\b(surat\s+(?:permintaan|permohonan|tugas|keputusan|edaran|undangan|keterangan|pengantar|pemberitahuan|dinas|resmi)|nota\s+dinas|surat)\b",
+                user_message or "",
+                flags=re.IGNORECASE,
+            )
         )
+        if is_surat_req:
+            tpl_hint = (
+                "\n\nATURAN MUTLAK SURAT RESMI & DOKUMEN KEDINASAN (BERLAKU WEB & TELEGRAM):\n"
+                "- Tulis tepat pada baris pertama output: <!-- template: executive_navy -->\n"
+                "- LANGSUNG tuliskan naskah surat resmi yang UTUH dan SIAP CETAK. DILARANG KERAS bertanya meminta data terlebih dahulu, "
+                "DILARANG menulis sapaan pembuka (`Halo...`, `Berikut ini...`), DILARANG memakai blok kutipan `>`, DILARANG membuat tabel kerangka draft, "
+                "dan DILARANG menulis tips/catatan penutup di akhir surat.\n"
+                "- Gunakan placeholder kurung siku bersih seperti `[Nama Kabupaten/Kota]`, `[Nomor Surat]`, `[Tanggal]`, `[Nama Lengkap]`, `[NIP]` untuk data yang belum disebutkan pengguna.\n"
+                "- Susun berurutan: Kop Surat Instansi, Tempat & Tanggal, Nomor/Sifat/Lampiran/Perihal, Kepada Yth., Paragraf Pembuka, Dasar Hukum (daftar bernomor), "
+                "Rincian Permintaan/Isi (daftar poin bersih, bukan tabel), Jadwal & Cara Penyampaian, Paragraf Penutup, serta Blok Tanda Tangan & Tembusan."
+            )
+        else:
+            tpl_hint = (
+                "\n\nPedoman Variasi Template & Tipografi Dokumen (Berlaku Semua Ekstensi File):\n"
+                f"- Rekomendasi template otomatis sesuai topik permintaan ini adalah `{recommended_tpl}` "
+                "(kecuali pengguna menyebut template lain dari: executive_navy, academic_classic, emerald_modern, "
+                "crimson_editorial, tech_cyan, atau royal_plum).\n"
+                "- Tulis tepat pada baris pertama output: <!-- template: NAMA_TEMPLATE --> lalu mulai dengan `# Judul Dokumen` yang bersih.\n"
+                "- Susun paragraf utuh dan mengalir (otomatis dirender rata kiri-kanan / justify), gunakan heading hierarkis (`##`, `###`), "
+                "tabel Markdown valid (`| --- |`), daftar bernomor/bullet di baris baru, blok kode berpagar ```, serta tanpa emoji."
+            )
         skill_instruction = (skill_instruction + tpl_hint).strip()
 
     skill_block = ""
@@ -782,7 +892,7 @@ def prepare_master_prompt(
     history_block = ""
     if history_text:
         history_block = (
-            f"Riwayat percakapan (terbaru di akhir):\n"
+            f"Riwayat percakapan AKTIF saat ini (terbaru di akhir — WAJIB dijadikan sumber utama topik/mata kuliah/materi bila permintaan terbaru merupakan lanjutan):\n"
             f"{history_text}\n"
         )
 
@@ -794,7 +904,28 @@ def prepare_master_prompt(
 
     document_instruction = ""
     if document_mode:
-        document_instruction = """- Anda sedang membuat DOKUMEN LENGKAP yang akan langsung dikirim sebagai file ke pengguna.
+        is_letter_doc = bool(
+            re.search(
+                r"\b(surat\s+(?:permintaan|permohonan|tugas|keputusan|edaran|undangan|keterangan|pengantar|pemberitahuan|dinas|resmi)|nota\s+dinas|surat)\b",
+                f"{user_message or ''}\n{(history_text or '')[-600:]}",
+                flags=re.IGNORECASE,
+            )
+        )
+        if is_letter_doc:
+            document_instruction = """- Anda sedang membuat FILE SURAT RESMI UTUH yang akan langsung dikirim sebagai dokumen ke pengguna.
+- WAJIB menggunakan format penanda persis berikut tanpa teks di luar penanda:
+<<<TELEGRAM_REPLY>>>
+Berikut draf surat resmi yang telah disusun rapi dalam format siap cetak. Silakan lengkapi bagian bertanda kurung siku sebelum dicetak atau ditandatangani.
+<<<DOCUMENT_CONTENT>>>
+[Naskah surat resmi lengkap siap cetak]
+<<<END_DOCUMENT>>>
+- DI DALAM <<<DOCUMENT_CONTENT>>>:
+  1. WAJIB awali dengan 3 baris KOP SURAT INSTANSI (Baris 1: [NAMA INSTANSI / PEMERINTAH / UNIVERSITAS], Baris 2: [NAMA DINAS / UNIT / FAKULTAS], Baris 3: [Alamat Lengkap | Telepon | Email]), diikuti baris kosong lalu `Nomor:` (jangan menulis `# Judul Dokumen`, sapaan `Halo...`, atau kode Python). Pastikan SETIAP poin rincian diawali tanda `- ` dan nomor dasar hukum diawali `1. `, `2. `, dst. LANGSUNG mulai dengan KOP SURAT INSTANSI (jangan menulis `# Judul Dokumen`, jangan menulis sapaan `Halo...`, dan jangan menulis kode Python atau tutorial cara membuat PDF).
+  2. Susun berurutan: Kop Surat, Tempat & Tanggal Surat, Blok Identitas (`Nomor`, `Sifat`, `Lampiran`, `Perihal`), Alamat Tujuan (`Kepada Yth. ... di Tempat`), Paragraf Pembuka, Dasar Hukum (daftar bernomor), Rincian Permintaan/Isi (daftar poin bersih, JANGAN tabel), Jadwal & Cara Penyampaian, Paragraf Penutup, serta Blok Tanda Tangan & Tembusan.
+  3. Gunakan placeholder kurung siku bersih seperti `[Nama Instansi]`, `[Nomor Surat]`, `[Tanggal]`, `[Nama Pejabat]`, `[NIP]` untuk data yang belum diisi.
+  4. DILARANG menulis checklist pra-kirim, catatan penggunaan, atau pertanyaan di dalam <<<DOCUMENT_CONTENT>>>."""
+        else:
+            document_instruction = """- Anda sedang membuat DOKUMEN LENGKAP yang akan langsung dikirim sebagai file ke pengguna.
 - WAJIB LANGSUNG MENULIS ISI DOKUMEN LENGKAP SEKARANG JUGA. DILARANG mengajukan pertanyaan klarifikasi, DILARANG meminta persetujuan outline terlebih dahulu, dan DILARANG menunda penulisan isi dokumen meskipun sub-skill menyarankan bertanya dulu. Jika ada detail opsional (studi kasus, gaya sitasi, atau jumlah halaman), tentukan standar akademik terbaik secara mandiri dan langsung tulis naskah lengkapnya.
 - Awali bagian isi dokumen dengan judul utama spesifik sesuai topik permintaan menggunakan heading Markdown `# Judul Dokumen`.
 - WAJIB MENULIS NASKAH LENGKAP BERISI URAIAN PARAGRAF SUBSTANTIF PADA SETIAP BAB DAN SUBBAB (minimal 2-3 paragraf analitis per subbab). DILARANG berhenti pada kerangka/outline atau daftar isi saja.
@@ -802,7 +933,7 @@ def prepare_master_prompt(
 - Hasilkan balasan singkat (1-2 kalimat) di bagian reply dan isi dokumen yang utuh, terstruktur, serta mendalam di dalam <<<DOCUMENT_CONTENT>>>.
 - Jangan mengatakan bahwa Anda tidak dapat membuat atau mengirim file, dan jangan menambahkan catatan proses internal.
 - Jangan mengarang sumber, kutipan, angka, data, atau daftar pustaka.
-- Jika membuat presentasi/slide (PPTX/PPT), susun per slide dengan format `## Slide 1: Judul Slide`, maksimal 5 poin ringkas, dan 1 baris `Visual: [2-4 kata kunci gambar bahasa Inggris]`.
+- Jika membuat presentasi/slide (PPTX/PPT), susun per slide dengan format `## Slide 1: Judul Slide` dengan kedalaman materi tingkat perkuliahan/akademik yang komprehensif (bukan poin ringkas 1 kalimat). Setiap slide isi WAJIB memiliki: (a) 2 kalimat pengantar konseptual (lead) berisi definisi teoretis dan konteksnya; (b) 4–5 poin beruraian analitis (`- **Judul Konsep**: Penjelasan mekanisme/teori 2–3 kalimat utuh beserta contoh penerapan nyata di kampus/industri`), atau variasikan dengan kartu sub-kelompok (`**Aspek A:**`), daftar bernomor (`1.`), tabel perbandingan Markdown (`| Aspek | ... |`), dan bedah studi kasus terapan; (c) 1 baris `Catatan Dosen: ...` di akhir slide materi inti sebagai intisari pedagogis atau pemantik diskusi. DILARANG menulis `Visual:` dengan kata kunci bahasa Inggris atau memberi diagram pada semua slide; hanya pada 4–6 slide konseptual (siklus, piramida, komponen, evolusi, alur), tambahkan 1 baris `Diagram: [siklus|piramida|komponen|evolusi|alur] | Node 1: peran singkat -> Node 2: peran singkat -> Node 3: peran singkat -> Node 4: peran singkat`. Jangan beri diagram pada slide Sampul, Agenda, Capaian Pembelajaran, Ringkasan, Kuis/Tugas, maupun Penutup, dan JANGAN tulis catatan penyusunan di akhir deck.
 - Jika pengguna meminta gambar diagram, bagan, ERD, flowchart, UML, atau arsitektur di dalam dokumen: JANGAN pernah menolak atau mengatakan tidak bisa membuat gambar. Wajib sertakan blok kode diagram ```mermaid (contoh: ```mermaid\nerDiagram\n...```) langsung di dalam <<<DOCUMENT_CONTENT>>> pada bab/bagian yang sesuai — sistem generator otomatis merender blok ```mermaid menjadi gambar PNG dan menyisipkannya ke file DOCX/PDF.
 - Jika prompt memuat bagian [DOKUMEN SEBELUMNYA YANG HARUS DIREVISI/DILENGKAPI], pertahankan seluruh struktur dan isi dokumen sebelumnya secara utuh lalu sisipkan penambahan/revisi yang diminta langsung ke dalam <<<DOCUMENT_CONTENT>>>.
 - Gunakan format penanda berikut secara persis tanpa teks di luar penanda:
@@ -839,12 +970,12 @@ Aturan sudut pandang profesi pengguna (WAJIB DIPATUHI):
 {file_block}
 Aturan umum:
 - Jawab secara profesional, sistematis, akurat dan sesuai konteks pekerjaan.
-- Jika data tidak tersedia, jelaskan data apa yang masih dibutuhkan.
+- Jika data tidak tersedia pada pertanyaan analisis/umum, jelaskan data apa yang masih dibutuhkan. PENGECUALIAN WAJIB UNTUK SURAT/DOKUMEN: Jika pengguna meminta membuat surat resmi atau dokumen dinas, DILARANG berhenti bertanya daftar data dan DILARANG menulis kode Python (reportlab/fpdf/docx); langsung tulis naskah surat resmi lengkap siap cetak menggunakan placeholder kurung siku bersih seperti [Nama Instansi], [Nomor Surat], [Tanggal], [Nama Pejabat], [NIP].
 - Gunakan bahasa Indonesia.
 
 Aturan memahami percakapan dan konteks:
 - Baca riwayat percakapan untuk memahami maksud pesan terbaru, bukan sekadar mengulang atau merangkum riwayat.
-- Pesan terbaru pengguna adalah permintaan utama. Riwayat hanya menjadi konteks pendukung jika memang relevan.
+- Pesan terbaru pengguna adalah permintaan utama. Jika riwayat percakapan aktif baru saja membahas topik/mata kuliah/dokumen tertentu (misalnya RPS mata kuliah atau rancangan proyek) dan pesan terbaru meminta turunan atau lanjutannya (misalnya "buatkan 15 slide (pptx) pertemuan 1" atau "jadikan dokumen"), WAJIB gunakan topik dan materi dari percakapan aktif tersebut, bukan topik dari sesi lain.
 - Kenali jawaban singkat seperti nama benda, pilihan, angka, ukuran, atau satuan sebagai kemungkinan jawaban atas pertanyaan asisten sebelumnya.
 - Cocokkan jawaban singkat dengan pertanyaan sebelumnya yang paling relevan, bukan otomatis menganggapnya sebagai topik baru.
 - Perhatikan variasi ejaan, salah ketik, singkatan, dan istilah yang maknanya sama jika konteks mendukungnya.
@@ -1020,6 +1151,56 @@ def master_agent(
     document_content = None
     if document_mode:
         answer, document_content = _parse_document_response(answer)
+        is_letter_req = bool(
+            re.search(
+                r"\b(surat\s+(?:permintaan|permohonan|tugas|keputusan|edaran|undangan|keterangan|pengantar|pemberitahuan|dinas|resmi)|nota\s+dinas|surat)\b",
+                str(user_message or ""),
+                flags=re.IGNORECASE,
+            )
+        )
+        has_python_code = bool(re.search(r"```python|from\s+reportlab|SimpleDocTemplate\(", str(answer or "") + str(document_content or "")))
+        if is_letter_req and (not document_content or has_python_code):
+            clean_letter_prompt = (
+                "Buatlah naskah SURAT RESMI INDONESIA yang utuh, bersih, dan siap cetak sesuai permintaan berikut:\n"
+                f"Permintaan: {user_message}\n\n"
+                "ATURAN MUTLAK:\n"
+                "1. DILARANG menulis kode Python, skrip reportlab, tutorial, sapaan pembuka (Halo...), catatan penggunaan, atau checklist.\n"
+                "2. Langsung mulai dari KOP SURAT INSTANSI, lalu Tempat & Tanggal Surat, Blok Identitas (Nomor, Sifat, Lampiran, Perihal), "
+                "Alamat Tujuan (Kepada Yth. ... di Tempat), Paragraf Pembuka, Dasar Hukum (daftar bernomor), Rincian Permintaan/Isi (daftar poin bersih, bukan tabel), "
+                "Jadwal & Cara Penyampaian, Paragraf Penutup, Blok Tanda Tangan Pejabat, dan Tembusan.\n"
+                "3. Gunakan placeholder kurung siku bersih seperti [Nama Instansi], [Nomor Surat], [Tanggal], [Nama Pejabat], [NIP] untuk data yang belum disebutkan.\n"
+                "4. Keluarkan dengan format persis:\n"
+                "<<<TELEGRAM_REPLY>>>\n"
+                "Berikut dokumen surat resmi yang telah disusun rapi dalam format siap cetak.\n"
+                "<<<DOCUMENT_CONTENT>>>\n"
+                "[Naskah surat resmi utuh]\n"
+                "<<<END_DOCUMENT>>>"
+            )
+            try:
+                retry_res = ask_ai(
+                    clean_letter_prompt,
+                    model_id=model_id,
+                    max_output_tokens=min(max_output_tokens, 8000),
+                    prefer_sumopod=use_sumopod,
+                    cancel_event=cancel_event,
+                )
+                total_pt += int(retry_res.get("prompt_tokens", 0))
+                total_ct += int(retry_res.get("completion_tokens", 0))
+                retry_txt = retry_res.get("text") or ""
+                r_ans, r_doc = _parse_document_response(retry_txt)
+                if r_doc:
+                    answer, document_content = r_ans, r_doc
+                else:
+                    clean_body = re.sub(r"<<<TELEGRAM_REPLY>>>.*?<<<DOCUMENT_CONTENT>>>", "", retry_txt, flags=re.S)
+                    clean_body = clean_body.replace("<<<DOCUMENT_CONTENT>>>", "").replace("<<<END_DOCUMENT>>>", "").strip()
+                    if clean_body and "```python" not in clean_body:
+                        answer = "Berikut dokumen surat resmi yang telah disusun rapi dalam format siap cetak."
+                        document_content = clean_body
+            except Exception:
+                pass
+        elif not document_content and answer and "```python" not in answer:
+            document_content = answer.strip()
+            answer = "Berikut dokumen yang telah disusun rapi dalam format siap cetak."
 
     return {
         "skill": skill,

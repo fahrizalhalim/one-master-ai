@@ -19,7 +19,7 @@ _GEN_S = {
     "penjelasan lengkap", "saran pemilihan", "rekomendasi pemilihan", "panduan pemilihan",
     "tips pemilihan", "langkah berikutnya", "langkah selanjutnya", "next steps",
     "tindak lanjut", "poin penting", "poin utama", "sorotan utama", "key takeaways",
-    "tabel ringkasan", "perbandingan singkat",
+    "tabel ringkasan", "perbandingan singkat", "kop instansi", "kop surat", "kop instansi lembaga", "kop instansi lembaga usaha",
 }
 _GEN_S_PREFIXES = (
     "ringkasan ", "detail per ", "detail pembahasan", "saran pemilihan",
@@ -58,7 +58,7 @@ def sanitize_title(raw, max_len=70):
     t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
     t = re.sub(r"^[\s#>*`•▪▫‣⁃\-–—]+", "", t)
     t = re.sub(r"^(?:\d{1,2}|[IVX]{1,4})[.)]\s+", "", t)
-    t = re.sub(r"[*_`~]+", "", t)
+    t = re.sub(r"[*`~]+", "", t)
     t = re.sub(r"\s*:\s*", " - ", t)
     t = re.sub(r'[\\/*?"<>|\r\n\t]+', " ", t)
     t = re.sub(r"[^\w\s\-.,()&+%]", " ", t, flags=re.U)
@@ -235,6 +235,30 @@ def is_revision_command(prompt: str) -> bool:
     return bool(re.match(r"^(?:tolong|mohon|coba|bantu|silakan)?\s*(?:ulang(?:i)?|tambah(?:kan)?|sisip(?:kan)?|lengkapi|perbaiki|revisi|update|perbarui|masukkan|sertakan|ubah|ganti|hapus)\b", s, flags=re.I))
 
 
+def extract_explicit_filename_or_title(prompt: str) -> str | None:
+    """Ambil nama file atau judul eksplisit yang diminta pengguna di prompt/chat."""
+    if not prompt or not prompt.strip():
+        return None
+    s = re.sub(r"\s+", " ", str(prompt).strip())
+
+    patterns = [
+        r"(?:judul|nama\s+(?:file|berkas|dokumen)|filename)\s*[:=]\s*[\"'“”]?([^\n\"'“”]+)[\"'“”]?",
+        r"(?:dengan\s+nama(?:\s+file|\s+berkas|\s+dokumen)?|beri\s+nama|namai|simpan\s+(?:sebagai|dengan\s+nama))\s+[\"'“”]?([^\n\"'“”,.;]+)[\"'“”]?",
+        r"\b([A-Za-z0-9][A-Za-z0-9 _.-]{1,80})\.(?:docx|doc)\b",
+    ]
+    for pat in patterns:
+        m = re.search(pat, s, flags=re.IGNORECASE)
+        if not m:
+            continue
+        raw_name = m.group(1).strip()
+        raw_name = re.sub(r"\.(?:docx|doc|pdf|xlsx|pptx|txt|md)$", "", raw_name, flags=re.IGNORECASE).strip()
+        raw_name = re.sub(r"\s+(?:dalam|ke|jadi|menjadi|format|ekstensi)\s+(?:file\s+)?(?:docx|doc|word)\b.*$", "", raw_name, flags=re.IGNORECASE).strip()
+        cleaned = sanitize_title(raw_name, max_len=65)
+        if len(cleaned) >= 3 and not is_generic_title(cleaned) and not _is_generic_section(cleaned):
+            return cleaned
+    return None
+
+
 def extract_title_from_prompt(prompt: str) -> str | None:
     if not prompt or not prompt.strip() or is_revision_command(prompt):
         return None
@@ -243,6 +267,10 @@ def extract_title_from_prompt(prompt: str) -> str | None:
     s = re.sub(r"^(?:berikan|kasih|carikan|tampilkan|sebutkan|jelaskan|uraikan|paparkan|jabarkan|analisis|analisa|bandingkan|rekomendasikan|sarankan|rangkumkan|ringkaskan|buat(?:kan)?|bikin(?:kan)?|susun(?:kan)?|siapkan|hasilkan|tulis(?:kan)?|cetak(?:kan)?|jadikan)\s+(?:saya|kami|aku|kita)?\s*", "", s, flags=re.I)
     s = re.sub(r"^(?:draft\s*lengkap|draf\s*lengkap|draft|draf|contoh|template|format|isi|teks|naskah|berkas|file|dokumen)\s+(?=(?:makalah|laporan|proposal|surat|artikel|modul|resume|cv|presentasi|slide|notulen|tugas|skripsi)\b)", "", s, flags=re.I)
     s = re.sub(r"\s+(?:lengkap\s+dengan|beserta|yang\s+meliputi|secara\s+(?:lengkap|detail|rinci))\b.*$", "", s, flags=re.I)
+    explicit_fn = extract_explicit_filename_or_title(prompt)
+    if explicit_fn:
+        return explicit_fn
+    s = re.sub(r"\s+(?:dengan\s+nama(?:\s+file|\s+berkas|\s+dokumen)?|nama\s+(?:file|berkas|dokumen)|judul)\b.*$", "", s, flags=re.I)
     s = re.sub(r"\s+(?:ke|dalam|menjadi|jadi)?\s*(?:format|bentuk)?\s*(?:file|berkas)?\s*(?:pdf|docx|word|doc|xlsx|excel|xls|pptx|ppt|powerpoint|markdown|md|txt)\s*$", "", s, flags=re.I)
     clean = sanitize_title(s, max_len=65)
     if len(clean) < 5 or is_generic_title(clean) or _is_generic_section(clean):

@@ -39,7 +39,7 @@ router = APIRouter(prefix="/api/v1", tags=["chat"])
 logger = logging.getLogger(__name__)
 
 # Jumlah pesan terakhir yang dikirim sebagai konteks ke AI
-HISTORY_LIMIT = 30
+HISTORY_LIMIT = 16
 
 @router.get("/models")
 def available_models(current_user: User = Depends(get_current_user)):
@@ -291,20 +291,64 @@ def _select_relevant_history(history: list, user_message: str) -> str:
     if not selected_turns and is_follow_up:
         selected_turns = turns[-3:]
 
-    # Sliding window default: selalu sertakan 2 giliran terakhir agar AI tidak kehilangan konteks.
+    # Sliding window default: sertakan hingga 6 giliran terakhir (12 pesan) agar konteks terjaga.
     if not selected_turns:
-        selected_turns = turns[-2:]
+        selected_turns = turns[-6:]
 
     selected = [
         message
-        for turn in selected_turns
+        for turn in selected_turns[-6:]
         for message in turn
     ]
+    while selected and getattr(selected[0], "role", "") != "user":
+        selected.pop(0)
 
-    return "\n".join(
-        f"{'User' if m.role == 'user' else 'Asisten'}: {(m.content or '')[:4000]}"
-        for m in selected
-    )
+    lines = []
+    for m in selected:
+        clean_txt = _sanitize_history_content(m.content or "", max_chars=1800)
+        if clean_txt:
+            role_label = "User" if m.role == "user" else "Asisten"
+            lines.append(f"{role_label}: {clean_txt}")
+    return "\n".join(lines)
+
+
+def _sanitize_history_content(raw_text: str, max_chars: int = 1800) -> str:
+    """Bersihkan tag internal generator dokumen dan pangkas teks riwayat agar hemat token."""
+    cleaned = re.sub(r"<<<[A-Z0-9_]+>>>", "", str(raw_text or ""))
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "... [dipangkas]"
+    return cleaned
+
+
+def _build_bounded_conversation_history(
+    history: list,
+    *,
+    has_file: bool = False,
+    document_mode: bool = False,
+) -> str:
+    """Bangun konteks riwayat percakapan aktif secara dinamis untuk WebChat dan Telegram."""
+    if not history:
+        return ""
+    if has_file:
+        max_messages = 6
+    elif document_mode:
+        max_messages = 8
+    else:
+        max_messages = 12
+
+    recent = list(history[-max_messages:])
+    while recent and getattr(recent[0], "role", "") != "user":
+        recent.pop(0)
+
+    lines = []
+    for msg in recent:
+        clean_txt = _sanitize_history_content(getattr(msg, "content", "") or "", max_chars=1800)
+        if not clean_txt:
+            continue
+        role_label = "User" if getattr(msg, "role", "") == "user" else "Asisten"
+        lines.append(f"{role_label}: {clean_txt}")
+    return "\n".join(lines)
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -314,6 +358,46 @@ def chat(
     db: Session = Depends(get_db),
 ):
     return _chat_impl(data, current_user, db)
+
+
+# === NUMBERED_OPTION_RESOLUTION_HELPER ===
+_WS_RE = re.compile(r"\s+")
+_NUM_REPLY_RE = re.compile(r"^\s*(?:opsi\s+|pilihan\s+|nomor\s+|no\.?\s*)?(\d{1,2})\s*[.)]?\s*$", flags=re.IGNORECASE)
+_ANY_NUM_LINE_RE = re.compile(r"(?m)^\s*(?:\*\*)?\d{1,2}(?:\*\*)?[.)]\s+(.+)$")
+
+def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[str, str | None]:
+    """Jika user membalas dengan angka singkat (mis. '1'), petakan ke opsi bernomor pada balasan asisten terakhir."""
+    raw = (user_message or "").strip()
+    m = _NUM_REPLY_RE.match(raw)
+    if not m:
+        return raw, None
+    idx = int(m.group(1))
+    if idx < 1 or not history:
+        return raw, None
+
+    for msg in reversed(history):
+        if getattr(msg, "role", "") != "assistant":
+            continue
+        content = getattr(msg, "content", "") or ""
+        if not content.strip():
+            continue
+        idx_line_re = re.compile(rf"(?m)^\s*(?:\*\*)?{idx}(?:\*\*)?[.)]\s+(.+)$")
+        found = idx_line_re.findall(content)
+        if found:
+            chosen = _WS_RE.sub(" ", found[0]).strip(" *`")
+            expanded = f"{raw} (Melanjutkan pilihan nomor {idx} dari jawaban sebelumnya: {chosen})"
+            return expanded, chosen
+        any_numbered = _ANY_NUM_LINE_RE.findall(content)
+        if any_numbered:
+            parts = []
+            for i, t in enumerate(any_numbered[:8]):
+                cleaned_t = _WS_RE.sub(" ", t).strip(" *`")[:100]
+                parts.append(f"{i+1}. {cleaned_t}")
+            joined = " | ".join(parts)
+            expanded = f"{raw} (Memilih nomor {idx} dari daftar opsi sebelumnya: {joined})"
+            return expanded, None
+        break
+    return raw, None
 
 
 def _chat_impl(
@@ -399,21 +483,34 @@ def _chat_impl(
     )
     history = list(reversed(history))
 
-    # Pilih konteks relevan dari riwayat aktif (lewati jika file langsung dilampirkan).
-    history_text = "" if data.file_id else _select_relevant_history(history, data.message)
+    # Baca konteks riwayat aktif secara dinamis (12 pesan umum, 8 dokumen, 6 dengan lampiran).
+    resolved_user_message, _resolved_option_text = _resolve_numbered_option_reply(history, data.message)
+    effective_user_message = resolved_user_message
+    history_text = _build_bounded_conversation_history(
+        history,
+        has_file=bool(data.file_id),
+        document_mode=bool(document_mode),
+    )
 
-    # Retrieval otomatis percakapan terdahulu berdasarkan relevansi.
-    # Pencarian tetap dibatasi pada pemilik yang sama dan mengecualikan
-    # percakapan aktif agar konteks tidak terduplikasi.
+    # Retrieval otomatis percakapan terdahulu HANYA jika percakapan aktif masih kosong
+    # atau pengguna secara eksplisit merujuk sesi/chat lain, agar topik percakapan aktif
+    # (misalnya RPS mata kuliah yang baru disusun) tidak tertukar dengan sesi lain.
+    explicit_cross_session = bool(
+        re.search(
+            r"\b(percakapan\s+(?:lain|lama|terdahulu|kemarin)|chat\s+(?:lain|lama|kemarin)|sesi\s+(?:lain|lama|sebelumnya)|pernah\s+kita\s+bahas)\b",
+            data.message or "",
+            flags=re.IGNORECASE,
+        )
+    )
     past_history_text = ""
-    if not data.file_id:
+    if not data.file_id and (len(history) == 0 or explicit_cross_session):
         try:
             past_history_text = search_past_conversations(
                 db=db,
                 user_id=str(current_user.id),
                 query=data.message,
-                limit=10,
-                max_chars=9000,
+                limit=5,
+                max_chars=4500,
                 exclude_conversation_id=str(conv.id),
             )
         except Exception:
@@ -463,7 +560,7 @@ def _chat_impl(
     # Deteksi otomatis pembuatan dokumen (semua format) & konteks unggahan terakhir untuk web chat.
     web_doc_request: tuple[str, str] | None = None
     if is_web_chat and not document_mode:
-        web_doc_request = detect_document_request(data.message)
+        web_doc_request = detect_document_request(effective_user_message)
         if web_doc_request is not None:
             document_mode = True
 
@@ -510,15 +607,22 @@ def _chat_impl(
             )
 
     # Retrieval otomatis dokumen Workspace milik pengguna.
-    # Hanya dijalankan jika tidak ada file_id yang dirujuk secara langsung.
-    if not effective_file_id:
+    # Hanya dijalankan jika percakapan masih baru atau pengguna secara eksplisit merujuk file tersimpan.
+    explicit_workspace_ref = bool(
+        re.search(
+            r"\b(workspace|hasil\s+ai|file\s+(?:lama|tersimpan)|dokumen\s+(?:lama|tersimpan)|berkas\s+(?:lama|tersimpan)|gabungkan\s+file)\b",
+            data.message or "",
+            flags=re.IGNORECASE,
+        )
+    )
+    if not effective_file_id and (len(history) == 0 or explicit_workspace_ref):
         try:
             rag_text = retrieve_rag_context(
                 user_id=str(current_user.id),
                 query=data.message,
                 max_chars=9000,
             )
-            if not rag_text:
+            if not rag_text and (len(history) == 0 or web_doc_request is None):
                 rag_text = search_past_files(
                     user_id=str(current_user.id),
                     query=data.message,
@@ -532,10 +636,32 @@ def _chat_impl(
         except Exception:
             logger.exception("Retrieval RAG dokumen gagal.")
 
-    # Siapkan prompt lengkap sebelum reservasi.
     persona_block = build_user_persona_prompt_block(str(current_user.id))
+    active_skill_labels: list[str] = []
+    try:
+        from app.services.academic_skill_router import resolve_skill_context
+
+        _fr = locals().get("file_result")
+        attached_fname = str(_fr.get("filename") or "") if isinstance(_fr, dict) else ""
+        skill_block, active_skill_labels = resolve_skill_context(
+            data.message,
+            filename=attached_fname,
+            history=history,
+            organization=current_user.organization or "",
+            profession=current_user.profession or "umum",
+            persona_block=persona_block,
+            file_text=file_block,
+        )
+        if skill_block:
+            file_block = "\n\n".join(
+                part for part in (file_block, skill_block) if part
+            )
+    except Exception:
+        logger.exception("Aktivasi academic skill router gagal.")
+
+    # Siapkan prompt lengkap sebelum reservasi.
     prepared = prepare_master_prompt(
-        user_message=data.message,
+        user_message=effective_user_message,
         profession=current_user.profession or "umum",
         full_name=current_user.full_name or "",
         history_text=history_text,
@@ -543,6 +669,7 @@ def _chat_impl(
         user_role=current_user.role or "user",
         document_mode=document_mode,
         persona_block=persona_block,
+        organization=current_user.organization or "",
     )
 
     # Estimasi prompt dipisahkan dari kapasitas output provider.
@@ -572,7 +699,7 @@ def _chat_impl(
 
     try:
         result = master_agent(
-            user_message=data.message,
+            user_message=effective_user_message,
             profession=current_user.profession or "umum",
             history_text=history_text,
             file_text=file_block,
@@ -811,6 +938,10 @@ def _chat_impl(
 
     # --- AUTO DOC ACTIONS (PARITAS BOT TELEGRAM UNTUK SEMUA FORMAT FILE) ---
     doc_actions: list[dict] | None = None
+    if active_skill_labels and isinstance(result, dict) and result.get("answer"):
+        _badge = "🧭 *Mode Spesialis Aktif: " + " & ".join(active_skill_labels) + "*\n\n"
+        if not str(result["answer"]).lstrip().startswith("🧭"):
+            result["answer"] = _badge + str(result["answer"]).lstrip()
     final_answer = result["answer"]
     if is_web_chat and web_doc_request is not None:
         doc_fmt, raw_doc_title = web_doc_request
@@ -829,7 +960,15 @@ def _chat_impl(
                     body_text = re.sub(r"^\s*<!--\s*template\s*:[^>]+-->\s*\n?", "", body_text, flags=re.I)
                     body_text = f"<!-- template: {chosen_tpl} -->\n{body_text}"
 
-                has_explicit_title = bool(re.search(r"\bjudul\s*:", data.message or "", flags=re.IGNORECASE))
+                from app.services.document_title_helper import extract_explicit_filename_or_title
+                has_explicit_title = bool(extract_explicit_filename_or_title(data.message or ""))
+                is_surat_doc = bool(
+                    re.search(
+                        r"\b(surat(?:\s+(?:dinas|tugas|perintah|undangan|edaran|keputusan|keterangan|kuasa|pengantar|permohonan|pernyataan|balasan|resmi))?|nota\s+dinas|berita\s+acara|telaahan\s+staf|skripsi|tesis|disertasi|desertasi)\b",
+                        data.message or "",
+                        flags=re.IGNORECASE,
+                    )
+                )
                 resolved_title = resolve_document_title(
                     raw_doc_title,
                     body_text,
@@ -837,7 +976,7 @@ def _chat_impl(
                     db=db,
                     pure_export_checker=is_pure_export_command,
                     conv_model=Conversation,
-                    prefer_content=not has_explicit_title,
+                    prefer_content=(not has_explicit_title and not is_surat_doc),
                 )
                 safe_base = re.sub(r"[^A-Za-z0-9\s_-]+", "", resolved_title or "Dokumen_AI").strip()
                 safe_base = re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_AI"

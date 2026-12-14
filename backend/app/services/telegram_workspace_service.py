@@ -92,7 +92,7 @@ def _clean_filename(filename: str) -> str:
     if Path(name).suffix.lower() not in ALLOWED_EXT:
         raise WorkspaceError(
             "Format belum didukung. Format diizinkan: "
-            "PDF, DOCX, DOC, TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG, MP3, WAV, M4A, OGG, WEBM, FLAC."
+            "PDF, DOCX, DOC, TXT, MD, CSV, JSON, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG, MP3, WAV, M4A, OGG, WEBM, FLAC."
         )
     return name
 

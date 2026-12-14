@@ -5,6 +5,8 @@ from threading import Lock
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+import re
+
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
@@ -57,12 +59,48 @@ def _enforce_rate_limit(key: str) -> None:
 # ---------- Schemas ----------
 
 
+
+def _normalize_phone(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = re.sub(r"[^0-9+]", "", raw.strip())
+    if cleaned.startswith("+"):
+        digits = cleaned[1:]
+    else:
+        digits = cleaned
+    if not digits.isdigit():
+        return None
+    if digits.startswith("0"):
+        digits = "62" + digits[1:]
+    elif digits.startswith("8") and len(digits) >= 8:
+        digits = "62" + digits
+    if len(digits) < 8 or len(digits) > 20:
+        return None
+    return digits
+
+
+def _phone_lookup_candidates(raw: str) -> list[str]:
+    norm = _normalize_phone(raw)
+    candidates: list[str] = []
+    digits_only = re.sub(r"\D", "", raw.strip())
+    if digits_only:
+        candidates.append(digits_only)
+    if norm and norm not in candidates:
+        candidates.append(norm)
+    if norm and norm.startswith("62"):
+        local_zero = "0" + norm[2:]
+        if local_zero not in candidates:
+            candidates.append(local_zero)
+    return candidates
+
+
 class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8, max_length=128)
     full_name: str = Field(default="", max_length=255)
     profession: str = Field(default="umum", max_length=100)
     organization: str = Field(default="", max_length=255)
+    phone: str | None = Field(default=None, max_length=32)
 
 
 class TokenResponse(BaseModel):
@@ -77,6 +115,7 @@ class UserInfo(BaseModel):
     full_name: str
     profession: str
     organization: str
+    phone: str | None = None
     role: str = "user"
     status: str = "active"
     package_code: str | None = None
@@ -168,12 +207,33 @@ def register(
             detail="Email sudah terdaftar. Silakan login.",
         )
 
+    normalized_phone: str | None = None
+    if data.phone and data.phone.strip():
+        normalized_phone = _normalize_phone(data.phone)
+        if not normalized_phone:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Format nomor HP tidak valid (gunakan 8-20 digit).",
+            )
+        phone_candidates = _phone_lookup_candidates(data.phone)
+        existing_phone = (
+            db.query(User)
+            .filter(User.phone.in_(phone_candidates))
+            .first()
+        )
+        if existing_phone:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Nomor HP sudah terdaftar. Silakan login menggunakan nomor HP atau email Anda.",
+            )
+
     user = User(
         email=data.email.lower(),
         password_hash=hash_password(data.password),
         full_name=data.full_name,
         profession=data.profession,
         organization=data.organization,
+        phone=normalized_phone,
         status="active",
         last_login_at=utc_now(),
     )
@@ -208,22 +268,30 @@ def login(
     db: Session = Depends(get_db),
 ):
     client_ip = _get_client_ip(request)
-    email = form.username.lower().strip()
+    identifier = form.username.lower().strip()
     user_agent = request.headers.get("user-agent", "-")
     _enforce_rate_limit(f"login_ip:{client_ip}")
-    _enforce_rate_limit(f"login_email:{email}")
+    _enforce_rate_limit(f"login_id:{identifier}")
 
-    user = db.query(User).filter(User.email == email).first()
+    if "@" in identifier:
+        user = db.query(User).filter(User.email == identifier).first()
+    else:
+        phone_cands = _phone_lookup_candidates(identifier)
+        if phone_cands:
+            user = db.query(User).filter(User.phone.in_(phone_cands)).first()
+        else:
+            user = db.query(User).filter(User.email == identifier).first()
+
     if user is None or not verify_password(form.password, user.password_hash):
         logger.warning(
-            "AUTH_LOGIN_FAILED ip=%s email=%s ua=%s",
+            "AUTH_LOGIN_FAILED ip=%s identifier=%s ua=%s",
             client_ip,
-            email,
+            identifier,
             user_agent,
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Email atau password salah.",
+            detail="Email / No. HP atau password salah.",
             headers={"WWW-Authenticate": "Bearer"},
         )
     if user.status == "pending":
@@ -249,7 +317,7 @@ def login(
     db.commit()
 
     if user.role == "admin":
-        logger.info("AUTH_ADMIN_LOGIN ip=%s email=%s", client_ip, email)
+        logger.info("AUTH_ADMIN_LOGIN ip=%s email=%s", client_ip, user.email)
 
     token = create_access_token({"sub": user.id, "sv": user.token_version})
     return TokenResponse(access_token=token, user=build_user_info(db, user))

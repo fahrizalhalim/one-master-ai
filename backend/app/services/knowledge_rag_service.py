@@ -17,6 +17,43 @@ KB_STATE_DIR = STORAGE_DIR / "knowledge_state"
 MAX_PINNED_RAG_FILES = 5
 MAX_MEMORY_FACTS = 25
 
+
+def _resolve_user_plan_limits(user_id: str) -> tuple[int, int]:
+    """Kembalikan (max_memory_facts, max_rag_files) berdasarkan paket langganan aktif user."""
+    try:
+        from app.models.database import SessionLocal
+        from app.models.subscription import SubscriptionPlan, UserSubscription
+        from app.models.user import User
+
+        now = datetime.now(WIT_TZ).replace(tzinfo=None)
+        db = SessionLocal()
+        try:
+            u = db.query(User).filter(User.id == str(user_id)).first()
+            if u is not None and (getattr(u, "role", "") or "").strip().lower() == "admin":
+                return 200, 30
+            row = (
+                db.query(SubscriptionPlan.memory_limit, SubscriptionPlan.max_rag_files)
+                .join(UserSubscription, UserSubscription.plan_id == SubscriptionPlan.id)
+                .filter(
+                    UserSubscription.user_id == str(user_id),
+                    UserSubscription.status == "active",
+                    UserSubscription.current_period_start <= now,
+                    UserSubscription.current_period_end > now,
+                    SubscriptionPlan.is_active.is_(True),
+                )
+                .order_by(UserSubscription.current_period_start.desc())
+                .first()
+            )
+            if row:
+                mem_lim = max(0, int(row[0] or 0))
+                rag_lim = max(0, int(row[1] or 0))
+                return mem_lim, rag_lim
+        finally:
+            db.close()
+    except Exception:
+        pass
+    return 0, 0
+
 PERSONA_PRESETS: dict[str, dict[str, str]] = {
     "akademik": {
         "label": "Akademik & Riset (Formal, Terstruktur, Sistematis)",
@@ -90,9 +127,12 @@ def _save_user_kb_state(user_id: str, state: dict[str, Any]) -> None:
 # 1. Manajemen Pin Dokumen RAG (File Saya)
 # ==============================================================================
 def get_pinned_rag_file_ids(user_id: str) -> list[str]:
+    _, max_rag = _resolve_user_plan_limits(user_id)
+    if max_rag <= 0:
+        return False, "Kuota Knowledge Base RAG Anda 0 dokumen. Silakan Top Up paket terlebih dahulu."
     state = _load_user_kb_state(user_id)
     raw = state.get("pinned_file_ids") or []
-    return [str(x).strip() for x in raw if str(x).strip()][:MAX_PINNED_RAG_FILES]
+    return [str(x).strip() for x in raw if str(x).strip()][:max_rag]
 
 
 def pin_rag_file(user_id: str, file_id: str) -> tuple[bool, str]:
@@ -108,17 +148,18 @@ def pin_rag_file(user_id: str, file_id: str) -> tuple[bool, str]:
     if ext not in {".pdf", ".docx", ".doc", ".txt", ".md", ".xlsx", ".xls", ".pptx", ".ppt"}:
         return False, "Format file ini belum dapat diindeks sebagai referensi teks RAG."
 
+    _, max_rag = _resolve_user_plan_limits(user_id)
     state = _load_user_kb_state(user_id)
     pinned = [str(x) for x in (state.get("pinned_file_ids") or []) if x]
     if fid in pinned:
         return True, f"File '{target.get('filename', fid)}' sudah aktif di Knowledge Base RAG."
-    if len(pinned) >= MAX_PINNED_RAG_FILES:
-        return False, f"Maksimal {MAX_PINNED_RAG_FILES} dokumen dapat di-pin bersamaan. Lepas salah satu terlebih dahulu."
+    if len(pinned) >= max_rag:
+        return False, f"Maksimal {max_rag} dokumen dapat di-pin bersamaan sesuai kuota paket Anda. Lepas salah satu terlebih dahulu."
 
     pinned.append(fid)
     state["pinned_file_ids"] = pinned
     _save_user_kb_state(user_id, state)
-    return True, f"📌 '{target.get('filename', fid)}' ditambahkan ke Knowledge Base RAG ({len(pinned)}/{MAX_PINNED_RAG_FILES})."
+    return True, f"📌 '{target.get('filename', fid)}' ditambahkan ke Knowledge Base RAG ({len(pinned)}/{max_rag})."
 
 
 def unpin_rag_file(user_id: str, file_id: str) -> tuple[bool, str]:
@@ -550,7 +591,10 @@ def add_user_memory_fact(user_id: str, fact_text: str) -> list[dict[str, str]]:
         "text": fact,
         "saved_at": datetime.now(WIT_TZ).strftime("%d-%m-%Y %H:%M WIT"),
     })
-    state["memories"] = memories[-MAX_MEMORY_FACTS:]
+    max_mem, _ = _resolve_user_plan_limits(user_id)
+    if max_mem <= 0:
+        return []
+    state["memories"] = memories[-max_mem:]
     _save_user_kb_state(user_id, state)
     return state["memories"]
 
@@ -627,10 +671,16 @@ def handle_knowledge_persona_command(user_id: str, message: str) -> dict[str, An
                     "Contoh: /ingat Saya dosen Teknik Informatika dan menyusun RPS berbasis OBE."
                 ),
             }
+        max_mem, _ = _resolve_user_plan_limits(user_id)
+        if max_mem <= 0:
+            return {
+                "skill": "persona_memory",
+                "answer": "⚠️ Kuota memori lintas-sesi Anda 0. Silakan Top Up paket terlebih dahulu untuk menggunakan fitur /ingat.",
+            }
         mems = add_user_memory_fact(user_id, arg)
         return {
             "skill": "persona_memory",
-            "answer": f"🧠 Tersimpan ke memori lintas-sesi ({len(mems)} catatan aktif):\n• {arg}",
+            "answer": f"🧠 Tersimpan ke memori lintas-sesi ({len(mems)}/{max_mem} catatan aktif):\n• {arg}",
         }
 
     if cmd in {"/memori", "/memory"}:
@@ -665,7 +715,8 @@ def handle_knowledge_persona_command(user_id: str, message: str) -> dict[str, An
                     "agar otomatis dijadikan referensi setiap kali Anda bertanya."
                 ),
             }
-        lines = [f"📚 KNOWLEDGE BASE RAG AKTIF ({len(pinned)}/{MAX_PINNED_RAG_FILES} dokumen)", ""]
+        _, max_rag_cnt = _resolve_user_plan_limits(user_id)
+        lines = [f"📚 KNOWLEDGE BASE RAG AKTIF ({len(pinned)}/{max_rag_cnt} dokumen)", ""]
         for i, f in enumerate(pinned, start=1):
             lines.append(f"{i}. {f.get('filename') or f.get('name')} (ID: {f.get('id')})")
         lines.append("\nKetik /rag reset untuk melepas semua pin, atau atur melalui menu 📁 File Saya.")

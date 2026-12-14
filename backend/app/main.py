@@ -12,6 +12,7 @@ from app.api.routes_automation_admin import router as automation_admin_router
 from app.api.routes_automation import router as automation_router
 from app.api.routes_topup import router as topup_router
 from app.api.routes_telegram_central import router as telegram_central_router
+from app.api.routes_telegram_admin_bot import router as telegram_admin_bot_router
 from app.api.routes_telegram import router as telegram_router
 from app.core.config import APP_NAME, APP_VERSION, API_DOCS_PUBLIC
 from app.models.conversation import Conversation, Message  # noqa: F401
@@ -141,6 +142,7 @@ app.include_router(automation_admin_router)
 app.include_router(automation_router)
 app.include_router(topup_router)
 app.include_router(telegram_central_router)
+app.include_router(telegram_admin_bot_router)
 app.include_router(telegram_router)
 
 from app.api.proxy import router as proxy_router

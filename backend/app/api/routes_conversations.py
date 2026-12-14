@@ -23,6 +23,7 @@ class ConversationItem(BaseModel):
 
 
 class MessageItem(BaseModel):
+    id: str
     role: str
     skill: str
     content: str
@@ -62,19 +63,25 @@ def list_conversations(
 @router.get("/{conversation_id}", response_model=ConversationDetail)
 def get_conversation(
     conversation_id: str,
+    after: str | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from datetime import datetime
+
     conv = db.get(Conversation, conversation_id)
     if conv is None or conv.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
 
-    msgs = (
-        db.query(Message)
-        .filter(Message.conversation_id == conv.id)
-        .order_by(Message.created_at.asc())
-        .all()
-    )
+    q = db.query(Message).filter(Message.conversation_id == conv.id)
+    if after:
+        try:
+            after_dt = datetime.fromisoformat(after.replace("Z", "+00:00")).replace(tzinfo=None)
+            q = q.filter(Message.created_at > after_dt)
+        except ValueError:
+            pass
+
+    msgs = q.order_by(Message.created_at.asc()).all()
 
     return ConversationDetail(
         id=conv.id,
@@ -83,6 +90,7 @@ def get_conversation(
         updated_at=conv.updated_at.isoformat(),
         messages=[
             MessageItem(
+                id=m.id,
                 role=m.role,
                 skill=m.skill,
                 content=m.content,

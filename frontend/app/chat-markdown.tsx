@@ -78,7 +78,7 @@ export default function ChatMarkdown({ content }: { content: string }) {
       const rows: string[][] = [];
       while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") { rows.push(splitRow(lines[i])); i++; }
       blocks.push(
-        <div key={key++} className="my-2 overflow-x-auto rounded-lg border border-gray-700">
+        <div key={key++} className="my-2 overflow-x-auto [-webkit-overflow-scrolling:touch] rounded-lg border border-gray-700">
           <table className="min-w-full border-collapse text-left text-xs">
             <thead className="bg-gray-900 text-gray-200">
               <tr>{headers.map((hd, hi) => <th key={hi} className="border-b border-gray-700 px-3 py-2 font-semibold">{renderInline(hd)}</th>)}</tr>

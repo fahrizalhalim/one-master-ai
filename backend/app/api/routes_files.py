@@ -49,7 +49,7 @@ from app.services.audio_transcription_service import (
 
 MAX_SIZE = 5 * 1024 * 1024
 ALLOWED_EXT = {
-    ".pdf", ".docx", ".doc", ".txt", ".md",
+    ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json",
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".jpg", ".jpeg", ".png",
 } | AUDIO_EXTENSIONS
@@ -83,8 +83,37 @@ def extract_text(
     if ext not in ALLOWED_EXT:
         raise HTTPException(status_code=400, detail="Tipe file tidak didukung.")
 
-    # Format lama Office dan gambar disimpan tanpa ekstraksi teks.
-    if ext in {".doc", ".xls", ".ppt", ".jpg", ".jpeg", ".png"}:
+    # Gambar diolah melalui jalur Vision multimodal.
+    if ext in {".jpg", ".jpeg", ".png"}:
+        return ""
+
+    # Konversi format Office lama (.doc, .xls, .ppt) via LibreOffice agar teksnya terbaca AI.
+    if ext in {".doc", ".xls", ".ppt"}:
+        import subprocess
+        import tempfile
+        target_map = {".doc": "docx", ".xls": "xlsx", ".ppt": "pptx"}
+        target_ext = target_map[ext]
+        try:
+            if user_dir is None:
+                raw_bytes = path.read_bytes()
+            else:
+                fd_leg = _open_workspace_regular_file(user_dir, path)
+                with os.fdopen(fd_leg, "rb") as fh_leg:
+                    raw_bytes = fh_leg.read()
+            with tempfile.TemporaryDirectory(prefix="omai-leg-") as tmpdir:
+                tmp_in = Path(tmpdir) / f"input{ext}"
+                tmp_in.write_bytes(raw_bytes)
+                subprocess.run(
+                    ["soffice", "--headless", "--convert-to", target_ext, "--outdir", tmpdir, str(tmp_in)],
+                    capture_output=True,
+                    timeout=30,
+                    check=True,
+                )
+                converted = Path(tmpdir) / f"input.{target_ext}"
+                if converted.is_file():
+                    return extract_text(converted, f".{target_ext}", user_dir=None)
+        except Exception:
+            return ""
         return ""
 
     if user_dir is None:
@@ -97,8 +126,15 @@ def extract_text(
         if ext in AUDIO_EXTENSIONS:
             return transcribe_audio_bytes(handle.read(), path.name)
 
-        if ext in {".txt", ".md"}:
-            return handle.read().decode("utf-8", errors="ignore")
+        if ext in {".txt", ".md", ".csv", ".json"}:
+            raw_txt = handle.read().decode("utf-8", errors="ignore")
+            if ext == ".json":
+                import json
+                try:
+                    return json.dumps(json.loads(raw_txt), indent=2, ensure_ascii=False)
+                except Exception:
+                    return raw_txt
+            return raw_txt
 
         if ext == ".docx":
             from docx import Document
@@ -117,13 +153,42 @@ def extract_text(
             return "\n".join(parts)
 
         if ext == ".pdf":
+            import shutil, subprocess, tempfile
             from pypdf import PdfReader
-            reader = PdfReader(handle)
-            return "\n\n".join(
+            pdf_bytes = handle.read()
+            import io
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+            extracted_pages = [
                 txt.strip()
                 for page in reader.pages
                 if (txt := (page.extract_text() or "")).strip()
-            )
+            ]
+            joined = "\n\n".join(extracted_pages)
+            if len(joined.strip()) >= 50 or not (shutil.which("pdftoppm") and shutil.which("tesseract")):
+                return joined
+            try:
+                with tempfile.TemporaryDirectory(prefix="omai-ocr-") as td:
+                    pdf_in = Path(td) / "scan.pdf"
+                    pdf_in.write_bytes(pdf_bytes)
+                    subprocess.run(
+                        ["pdftoppm", "-png", "-r", "150", "-f", "1", "-l", "15", str(pdf_in), str(Path(td) / "page")],
+                        capture_output=True,
+                        timeout=45,
+                        check=True,
+                    )
+                    ocr_parts = []
+                    for img_p in sorted(Path(td).glob("page-*.png")):
+                        res = subprocess.run(
+                            ["tesseract", str(img_p), "stdout", "-l", "ind+eng"],
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        if res.returncode == 0 and res.stdout.strip():
+                            ocr_parts.append(res.stdout.strip())
+                    return "\n\n".join(ocr_parts) if ocr_parts else joined
+            except Exception:
+                return joined
 
         if ext == ".xlsx":
             from openpyxl import load_workbook

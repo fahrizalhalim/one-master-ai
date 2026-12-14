@@ -71,10 +71,10 @@ export default function TelegramPage() {
   }
 
   const startCmd = linkUrl.includes("?start=") ? `/start ${linkUrl.split("?start=")[1]}` : "";
-  if (loading || !token || !user) return <main className="flex min-h-screen items-center justify-center bg-[#000000] text-sm text-neutral-500">Memuat…</main>;
+  if (loading || !token || !user) return <main className="flex min-h-[100dvh] items-center justify-center bg-[#000000] text-sm text-neutral-500">Memuat…</main>;
 
   return (
-    <main className="min-h-screen overflow-x-hidden bg-[#000000] px-4 py-8 text-neutral-100">
+    <main className="min-h-[100dvh] overflow-x-hidden bg-[#000000] px-4 py-8 text-neutral-100">
       <div className="mx-auto max-w-lg space-y-5">
         <div className="flex items-center justify-between">
           <a href="/" className="text-xs text-neutral-400 transition hover:text-white">← Kembali ke Chat</a>

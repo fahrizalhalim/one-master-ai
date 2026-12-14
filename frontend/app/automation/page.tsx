@@ -340,14 +340,14 @@ export default function AutomationPage() {
 
   if (loading || !token || !user || pageLoading) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-gray-950 text-gray-400">
+      <main className="flex min-h-[100dvh] items-center justify-center bg-gray-950 text-gray-400">
         Memuat Automation…
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen overflow-x-hidden bg-gray-950 px-4 py-8 text-gray-100">
+    <main className="min-h-[100dvh] overflow-x-hidden bg-gray-950 px-4 py-8 text-gray-100">
       <div className="mx-auto max-w-5xl">
         <header className="mb-8 flex flex-wrap items-center justify-between gap-3">
           <div>

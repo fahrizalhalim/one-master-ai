@@ -115,6 +115,13 @@ class _QuotaTracker:
         with self._lock:
             self._cooldown[p] = datetime.now(timezone.utc) + timedelta(seconds=sec)
 
+    def clear_cooldown(self, p: str | None = None) -> None:
+        with self._lock:
+            if p:
+                self._cooldown.pop(p, None)
+            else:
+                self._cooldown.clear()
+
     def _conn(self):
         if not psycopg or not self._dsn:
             return None
@@ -204,9 +211,16 @@ def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_dat
     ok, used = tracker.try_consume("openrouter", OPENROUTER_DAILY_LIMIT)
     if not ok:
         raise RouterFallbackError("Limit harian OpenRouter tercapai", "daily_limit")
+    safe_prompt = prompt
+    if len(safe_prompt) > 32000:
+        safe_prompt = (
+            safe_prompt[:20000]
+            + "\n\n[... Potongan tengah dokumen panjang diringkas agar sesuai batas konteks model gratis ...]\n\n"
+            + safe_prompt[-11500:]
+        )
     cands = [OR_VISION_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"] if image_data_url else [OR_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"]
     models = list(dict.fromkeys(cands))[:4]
-    msgs = [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_data_url}}]}] if image_data_url else [{"role": "user", "content": prompt}]
+    msgs = [{"role": "user", "content": [{"type": "text", "text": safe_prompt}, {"type": "image_url", "image_url": {"url": image_data_url}}]}] if image_data_url else [{"role": "user", "content": safe_prompt}]
     last_err, last_reason = None, "cooldown"
     for m in models:
         if tracker.in_cooldown(f"or:{m}"):
@@ -215,22 +229,25 @@ def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_dat
             raise RouterCancelledError(0, 0, "openrouter", m, "primary")
         try:
             if cancel_event is not None:
-                ans, pt, ct, used_model = _stream_chat(or_client, model=m, messages=msgs, kw={"max_tokens": max(1, min(int(max_output_tokens), 4096))}, prompt=prompt, provider="openrouter", route="primary", cancel_ev=cancel_event)
+                ans, pt, ct, used_model = _stream_chat(or_client, model=m, messages=msgs, kw={"max_tokens": max(1, min(int(max_output_tokens), 4096))}, prompt=safe_prompt, provider="openrouter", route="primary", cancel_ev=cancel_event)
             else:
                 resp = or_client.chat.completions.create(model=m, messages=msgs, max_tokens=max(1, min(int(max_output_tokens), 4096)))
                 ans = (getattr(resp.choices[0].message, "content", None) or "").strip() if getattr(resp, "choices", None) else ""
-                pt, ct = _parse_usage(resp, prompt, ans)
+                pt, ct = _parse_usage(resp, safe_prompt, ans)
                 used_model = getattr(resp, "model", None) or m
         except RouterCancelledError:
             raise
         except Exception as exc:
             code = getattr(exc, "status_code", None)
+            err_low = str(exc).lower()
             print(f"[llm_router] OpenRouter {m} error ({used}/{OPENROUTER_DAILY_LIMIT}): {exc}", flush=True)
             if _is_daily_err(exc):
                 tracker.mark_blocked("openrouter")
                 raise RouterFallbackError(str(exc), "daily_exhausted") from exc
-            tracker.set_cooldown(f"or:{m}", 300 if code == 429 else 45)
-            last_err, last_reason = exc, f"error_{code or 'unknown'}"
+            is_ctx_err = code == 413 or any(k in err_low for k in ("context_length", "maximum context", "too many tokens", "too large"))
+            if not is_ctx_err:
+                tracker.set_cooldown(f"or:{m}", 300 if code == 429 else 45)
+            last_err, last_reason = exc, ("context_too_large" if is_ctx_err else f"error_{code or 'unknown'}")
             continue
         if not ans:
             tracker.set_cooldown(f"or:{m}", 30)
@@ -358,3 +375,11 @@ def get_llm_router_status() -> dict:
         "groq": {"configured": bool(GROQ_API_KEY), "model": GROQ_DEFAULT_MODEL, "daily_limit": GROQ_DAILY_LIMIT, **tracker.get_usage("groq")},
         "sumopod_fallback": {"model": OPENAI_MODEL, "cooldown": tracker.in_cooldown("sumopod")},
     }
+
+
+def reset_llm_circuit_breakers() -> dict:
+    from app.services.semantic_cache import circuit_breaker
+
+    circuit_breaker.reset()
+    tracker.clear_cooldown()
+    return get_llm_router_status()

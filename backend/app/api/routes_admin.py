@@ -236,7 +236,7 @@ def settle_reservation_as_admin(
     if reservation is None:
         raise HTTPException(status_code=404, detail="Reservasi tidak ditemukan.")
 
-    if reservation.status not in {"pending", "needs_review", "completed"}:
+    if reservation.status not in {"pending", "needs_review", "completed", "cancelled"}:
         raise HTTPException(
             status_code=409,
             detail="Status reservasi tidak dapat diselesaikan melalui review.",
@@ -312,6 +312,7 @@ def settle_reservation_as_admin(
         completion_tokens=completion_tokens,
         skill=result.skill,
         allow_needs_review=True,
+        allow_cancelled=True,
     )
 
     settled_result = db.get(TokenReservationResult, reservation_id)
@@ -395,6 +396,47 @@ def cancel_reservation_as_admin(
         "reservation_id": reservation_id,
         "reservation_status": "cancelled",
         "message": "Reservasi dibatalkan dan refund Top Up diproses.",
+    }
+
+
+@router.post("/reservations/{reservation_id}/dismiss")
+def dismiss_cancelled_reservation_review(
+    reservation_id: str,
+    payload: AdminPasswordRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Arsipkan bukti hasil AI pada reservasi yang sudah dibatalkan tanpa memotong saldo ulang."""
+    verify_admin_password(admin, payload.admin_password)
+
+    reservation = db.get(TokenReservation, reservation_id)
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservasi tidak ditemukan.")
+
+    if reservation.status != "cancelled":
+        raise HTTPException(
+            status_code=409,
+            detail="Pengarsipan langsung hanya berlaku untuk reservasi berstatus cancelled.",
+        )
+
+    result = db.get(TokenReservationResult, reservation_id)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Bukti hasil AI untuk reservasi ini tidak ditemukan.",
+        )
+
+    result.status = "dismissed"
+    if result.settled_at is None:
+        result.settled_at = datetime.utcnow()
+    db.commit()
+
+    return {
+        "ok": True,
+        "reservation_id": reservation_id,
+        "reservation_status": reservation.status,
+        "result_status": "dismissed",
+        "message": "Bukti hasil AI pada reservasi yang dibatalkan berhasil ditutup dan diarsipkan.",
     }
 
 
@@ -2145,6 +2187,81 @@ def get_admin_monitoring_overview(
         raise HTTPException(status_code=403, detail="Akses khusus administrator.")
     from app.services.billing_automation_service import build_admin_monitoring_overview
     return build_admin_monitoring_overview(db)
+
+
+@router.post("/monitoring/reset-circuit-breaker")
+def admin_reset_circuit_breaker(
+    admin: User = Depends(require_admin),
+):
+    """Reset manual circuit breaker dan cooldown provider LLM."""
+    from app.services.llm_router import reset_llm_circuit_breakers
+
+    status = reset_llm_circuit_breakers()
+    return {
+        "ok": True,
+        "message": "Circuit breaker & cooldown rute LLM berhasil direset.",
+        "router_status": status,
+    }
+
+
+@router.get("/monitoring/health-check")
+def admin_monitoring_health_check(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Pemeriksaan cepat kesehatan PostgreSQL, n8n, bot Telegram, dan LLM router."""
+    import os
+    import httpx
+    from sqlalchemy import text
+    from app.services.llm_router import get_llm_router_status
+
+    db_ok = False
+    try:
+        db.execute(text("SELECT 1")).scalar()
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    n8n_ok = False
+    n8n_base = (os.getenv("N8N_BASE_URL") or "http://one-master-automation-n8n-1:5678").rstrip("/")
+    for url in (f"{n8n_base}/healthz", "http://n8n:5678/healthz"):
+        try:
+            r = httpx.get(url, timeout=2.5)
+            if r.status_code < 500:
+                n8n_ok = True
+                break
+        except Exception:
+            continue
+
+    bots_configured = sum(
+        1
+        for env_key in (
+            "TELEGRAM_CENTRAL_BOT_TOKEN",
+            "TOPUP_TELEGRAM_BOT_TOKEN",
+            "NOTIF_TELEGRAM_BOT_TOKEN",
+        )
+        if (os.getenv(env_key) or "").strip()
+    )
+
+    router_st = get_llm_router_status()
+    any_cooldown = any(
+        bool(router_st.get(k, {}).get("cooldown"))
+        for k in ("openrouter", "groq", "sumopod_fallback")
+    )
+
+    return {
+        "ok": db_ok and n8n_ok and not any_cooldown,
+        "db_ok": db_ok,
+        "n8n_ok": n8n_ok,
+        "bots_configured": bots_configured,
+        "llm_ok": not any_cooldown,
+        "message": (
+            f"DB: {'OK' if db_ok else 'GAGAL'} · "
+            f"n8n: {'OK' if n8n_ok else 'OFFLINE'} · "
+            f"Bot Telegram: {bots_configured}/3 aktif · "
+            f"LLM Router: {'Normal' if not any_cooldown else 'Cooldown Aktif'}"
+        ),
+    }
 
 
 @router.post("/notif-telegram-webhook")

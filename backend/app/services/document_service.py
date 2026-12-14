@@ -147,7 +147,8 @@ def _add_docx_runs(paragraph, text: str) -> None:
 
 
 def _safe_filename(title: str) -> str:
-    base = re.sub(r"[^\w\- ]", "", str(title or ""), flags=re.UNICODE)
+    cleaned_title = re.sub(r"^(?:tolong|mohon|coba|silakan)?\s*(?:buatlah|buatkanlah|buatkan|buat|bikin(?:kan|lah)?|susun(?:kan|lah)?|tulis(?:kan|lah)?)\s+", "", str(title or "").strip(), flags=re.I)
+    base = re.sub(r"[^\w\- ]", "", cleaned_title, flags=re.UNICODE)
     base = re.sub(r"\s+", "_", base.strip())[:60]
     return base or "dokumen"
 

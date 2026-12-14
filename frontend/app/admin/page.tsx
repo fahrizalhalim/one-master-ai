@@ -124,6 +124,13 @@ type AdminPackage = {
   token_amount: number;
   daily_token_limit: number;
   duration_days: number;
+  memory_limit: number;
+  max_rag_files: number;
+  max_upload_mb: number;
+  max_automations: number;
+  telegram_access: boolean;
+  badge_label: string;
+  features_summary: string;
   max_users: number | null;
   active_users: number;
   available_slots: number | null;
@@ -143,9 +150,91 @@ type PackageForm = {
   token_amount: string;
   daily_token_limit: string;
   duration_days: string;
+  memory_limit: string;
+  max_rag_files: string;
+  max_upload_mb: string;
+  max_automations: string;
+  telegram_access: boolean;
+  badge_label: string;
+  features_summary: string;
   max_users: string;
   sort_order: string;
   is_active: boolean;
+};
+
+const STANDARD_PACKAGE_PRESETS: Record<string, Omit<PackageForm, "is_active">> = {
+  starter: {
+    code: "starter",
+    name: "Starter",
+    badge_label: "Pemula",
+    price_idr: "17000",
+    token_amount: "75000",
+    daily_token_limit: "75000",
+    duration_days: "7",
+    memory_limit: "10",
+    max_rag_files: "3",
+    max_upload_mb: "5",
+    max_automations: "0",
+    telegram_access: true,
+    max_users: "10",
+    sort_order: "1",
+    features_summary: "WebChat & Bot Telegram, 10 Memori Permanen, 3 Dokumen RAG (maks. 5 MB)",
+    description: "Paket Starter ONE MASTER AI untuk kebutuhan harian ringan.",
+  },
+  regular: {
+    code: "regular",
+    name: "Reguler",
+    badge_label: "Populer",
+    price_idr: "25000",
+    token_amount: "100000",
+    daily_token_limit: "100000",
+    duration_days: "7",
+    memory_limit: "25",
+    max_rag_files: "5",
+    max_upload_mb: "10",
+    max_automations: "1",
+    telegram_access: true,
+    max_users: "10",
+    sort_order: "2",
+    features_summary: "WebChat & Bot Telegram, 25 Memori Permanen, 5 Dokumen RAG (maks. 10 MB), Ekspor Dokumen",
+    description: "Paket Reguler ONE MASTER AI untuk aktivitas akademik dan kerja rutin.",
+  },
+  professional: {
+    code: "professional",
+    name: "Profesional",
+    badge_label: "Pro",
+    price_idr: "50000",
+    token_amount: "200000",
+    daily_token_limit: "150000",
+    duration_days: "14",
+    memory_limit: "75",
+    max_rag_files: "15",
+    max_upload_mb: "25",
+    max_automations: "5",
+    telegram_access: true,
+    max_users: "15",
+    sort_order: "3",
+    features_summary: "Semua Skill Spesialis, 75 Memori Permanen, 15 Dokumen RAG (maks. 25 MB), 5 Jadwal Automasi",
+    description: "Paket Profesional ONE MASTER AI dengan kapasitas riset, dokumen, dan memori besar.",
+  },
+  business: {
+    code: "business",
+    name: "Bisnis",
+    badge_label: "Terlengkap",
+    price_idr: "100000",
+    token_amount: "500000",
+    daily_token_limit: "200000",
+    duration_days: "21",
+    memory_limit: "200",
+    max_rag_files: "30",
+    max_upload_mb: "50",
+    max_automations: "15",
+    telegram_access: true,
+    max_users: "25",
+    sort_order: "4",
+    features_summary: "Akses Penuh & Prioritas, 200 Memori Permanen, 30 Dokumen RAG (maks. 50 MB), 15 Jadwal Automasi",
+    description: "Paket Bisnis ONE MASTER AI untuk operasional intensif dan automasi skala penuh.",
+  },
 };
 
 type TelegramCentralReviewItem = {
@@ -203,6 +292,23 @@ export default function AdminPage() {
   const [tokenRows, setTokenRows] = useState<TokenRow[]>([]);
   const [sumopodModels, setSumopodModels] = useState<SumopodModelItem[]>([]);
   const [syncingSumopod, setSyncingSumopod] = useState(false);
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [calcTab, setCalcTab] = useState<"calibrate" | "margin">("calibrate");
+  const [calcModel, setCalcModel] = useState("deepseek-v4-pro");
+  const [calcDisplayName, setCalcDisplayName] = useState("");
+  const [calcCurrency, setCalcCurrency] = useState<"USD" | "IDR">("USD");
+  const [calcAmount, setCalcAmount] = useState("10");
+  const [calcRateIdr, setCalcRateIdr] = useState("16500");
+  const [calcPriceInPer1M, setCalcPriceInPer1M] = useState("0.28");
+  const [calcPriceOutPer1M, setCalcPriceOutPer1M] = useState("1.10");
+  const [calcInputSharePct, setCalcInputSharePct] = useState(70);
+  const [calcMode, setCalcMode] = useState<"add" | "replace">("add");
+  const [calcCreditMode, setCalcCreditMode] = useState<"add" | "replace" | "reset_zero">("add");
+  const [calcManualTokens, setCalcManualTokens] = useState("");
+  const [calcManualCreditUsd, setCalcManualCreditUsd] = useState("");
+  const [pkgSimPriceIdr, setPkgSimPriceIdr] = useState("50000");
+  const [pkgSimTokens, setPkgSimTokens] = useState("1500000");
+  const [pkgSimTier2Pct, setPkgSimTier2Pct] = useState(30);
   const [freeModels, setFreeModels] = useState<FreeStatus | null>(null);
   const [transactionHistory, setTransactionHistory] =
     useState<TokenTransactionHistoryResponse>({
@@ -542,6 +648,22 @@ if (tu.ok) {
     });
   }
 
+  function dismissCancelledReservationReview(r: ReservationReview) {
+    const confirmed = window.confirm(
+      `Tutup dan arsipkan bukti hasil AI untuk ${r.email}?\n\n` +
+      `ID reservasi: ${r.reservation_id}\n` +
+      "Reservasi ini sudah berstatus cancelled (saldo cadangan telah dikembalikan). Tidak ada pemotongan saldo ulang."
+    );
+    if (!confirmed) return;
+    requestAdminPassword({
+      title: `Konfirmasi tutup & arsipkan antrean ${r.email}`,
+      url: `${API_URL}/api/v1/admin/reservations/${r.reservation_id}/dismiss`,
+      method: "POST",
+      body: {},
+      successMessage: `Antrean review token untuk ${r.email} berhasil ditutup dan diarsipkan.`,
+    });
+  }
+
   async function syncSumopodMeter() {
     if (syncingSumopod) return;
     setSyncingSumopod(true);
@@ -563,7 +685,44 @@ if (tu.ok) {
     }
   }
 
-  function calibrateSumopodModel(m="",_l="",t=1000000,u=0){const id=(m||prompt("Model:","deepseek-v4-pro")||"").trim();if(!id)return;const rt=prompt(`Sisa TOKEN ${id} (1000000=1M):`,String(t>0?t:1000000));if(rt===null)return;const tok=Number(rt.replace(/[.,\s]/g,""));if(!Number.isInteger(tok)||tok<0)return setError("Token invalid");const ru=prompt("Kredit ($) opsional:",u>0?u.toFixed(4):"");if(ru===null)return;const body:any={model_name:id,current_tokens:tok};if(ru.trim())body.current_credit_usd=Number(ru.replace(",","."));requestAdminPassword({title:`Kalibrasi ${id}`,url:`${API_URL}/api/v1/admin/sumopod-models`,method:"POST",body,successMessage:"Kalibrasi OK"});}
+  function getPresetRatesForModel(modelName: string): { inRate: string; outRate: string } {
+    const low = modelName.toLowerCase();
+    if (low.includes("deepseek") || low.includes("pro")) {
+      return { inRate: "0.28", outRate: "1.10" };
+    }
+    if (low.includes("claude") || low.includes("haiku")) {
+      return { inRate: "0.80", outRate: "4.00" };
+    }
+    if (low.includes("gpt-4o")) {
+      return { inRate: "2.50", outRate: "10.00" };
+    }
+    return { inRate: "0.01", outRate: "0.01" };
+  }
+
+  function calibrateSumopodModel(
+    m = "",
+    label = "",
+    t = 1000000,
+    u = 0,
+    initialTab: "calibrate" | "margin" = "calibrate"
+  ) {
+    const selected =
+      sumopodModels.find((item) => item.model_name === m) || sumopodModels[0];
+    const targetName = (m || selected?.model_name || "deepseek-v4-pro").trim();
+    const rates = getPresetRatesForModel(targetName);
+    setCalcTab(initialTab);
+    setCalcModel(targetName);
+    setCalcDisplayName(label || selected?.display_name || targetName);
+    setCalcPriceInPer1M(rates.inRate);
+    setCalcPriceOutPer1M(rates.outRate);
+    setCalcCurrency("USD");
+    setCalcAmount("10");
+    setCalcMode(t > 0 ? "add" : "replace");
+    setCalcCreditMode(u < 0 ? "reset_zero" : u > 0 ? "add" : "replace");
+    setCalcManualTokens("");
+    setCalcManualCreditUsd("");
+    setCalcOpen(true);
+  }
 
   async function resetTokenBalance(r: TokenRow) {
     if (r.topup_balance < 0) {
@@ -756,12 +915,31 @@ if (tu.ok) {
       name: "",
       description: "",
       price_idr: "17000",
-      token_amount: "50000",
-      daily_token_limit: "50000",
+      token_amount: "75000",
+      daily_token_limit: "75000",
       duration_days: "7",
+      memory_limit: "10",
+      max_rag_files: "3",
+      max_upload_mb: "5",
+      max_automations: "0",
+      telegram_access: true,
+      badge_label: "",
+      features_summary: "WebChat & Bot Telegram, 10 Memori Permanen, 3 Dokumen RAG (maks. 5 MB)",
       max_users: "10",
       sort_order: String(adminPackages.length + 1),
       is_active: true,
+    });
+    setError(null);
+  }
+
+  function applyStandardPreset(presetKey: string) {
+    const preset = STANDARD_PACKAGE_PRESETS[presetKey];
+    if (!preset || !packageEditor) return;
+    setPackageEditor({
+      ...packageEditor,
+      ...preset,
+      code: editingPackageCode ? packageEditor.code : preset.code,
+      is_active: packageEditor.is_active,
     });
     setError(null);
   }
@@ -776,6 +954,13 @@ if (tu.ok) {
       token_amount: String(pkg.token_amount),
       daily_token_limit: String(pkg.daily_token_limit),
       duration_days: String(pkg.duration_days),
+      memory_limit: String(pkg.memory_limit ?? 10),
+      max_rag_files: String(pkg.max_rag_files ?? 5),
+      max_upload_mb: String(pkg.max_upload_mb ?? 10),
+      max_automations: String(pkg.max_automations ?? 0),
+      telegram_access: pkg.telegram_access ?? true,
+      badge_label: pkg.badge_label || "",
+      features_summary: pkg.features_summary || "",
       max_users: pkg.max_users === null ? "" : String(pkg.max_users),
       sort_order: String(pkg.sort_order),
       is_active: pkg.is_active,
@@ -789,10 +974,13 @@ if (tu.ok) {
 
     const form = packageEditor;
     const positiveFields = [
-      ["Harga", form.price_idr],
+      ["Harga paket", form.price_idr],
       ["Jumlah token", form.token_amount],
       ["Batas token harian", form.daily_token_limit],
-      ["Durasi", form.duration_days],
+      ["Masa aktif", form.duration_days],
+      ["Memori didapat", form.memory_limit],
+      ["Batas dokumen RAG", form.max_rag_files],
+      ["Maksimal ukuran file", form.max_upload_mb],
     ] as const;
 
     for (const [label, raw] of positiveFields) {
@@ -801,6 +989,12 @@ if (tu.ok) {
         setError(`${label} harus berupa bilangan bulat positif.`);
         return;
       }
+    }
+
+    const maxAutomations = Number(form.max_automations);
+    if (!Number.isSafeInteger(maxAutomations) || maxAutomations < 0) {
+      setError("Kuota automasi harus bilangan bulat nol atau lebih.");
+      return;
     }
 
     const maxUsers = form.max_users.trim() === ""
@@ -822,7 +1016,7 @@ if (tu.ok) {
     }
 
     if (!form.name.trim()) {
-      setError("Nama paket wajib diisi.");
+      setError("Standar nama paket wajib diisi.");
       return;
     }
 
@@ -841,6 +1035,13 @@ if (tu.ok) {
       token_amount: Number(form.token_amount),
       daily_token_limit: Number(form.daily_token_limit),
       duration_days: Number(form.duration_days),
+      memory_limit: Number(form.memory_limit),
+      max_rag_files: Number(form.max_rag_files),
+      max_upload_mb: Number(form.max_upload_mb),
+      max_automations: maxAutomations,
+      telegram_access: form.telegram_access,
+      badge_label: form.badge_label.trim(),
+      features_summary: form.features_summary.trim(),
       max_users: maxUsers,
       sort_order: sortOrder,
       is_active: form.is_active,
@@ -1108,7 +1309,7 @@ if (tu.ok) {
 
   if (loading || !token || !user) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-black text-gray-400">
+      <main className="flex min-h-[100dvh] items-center justify-center bg-black text-gray-400">
         Memuat…
       </main>
     );
@@ -1117,7 +1318,7 @@ if (tu.ok) {
   const isAdmin = user.role === "admin";
 
   return (
-    <main className="min-h-screen overflow-x-hidden bg-black text-gray-100">
+    <main className="min-h-[100dvh] overflow-x-hidden bg-black text-gray-100">
       {/* Header */}
       <header className="flex items-center justify-between gap-2 border-b border-gray-800 px-3 py-3 sm:px-6 sm:py-4">
         <h1 className="text-base font-bold sm:text-xl">👑 Panel SuperAdmin</h1>
@@ -1163,9 +1364,10 @@ if (tu.ok) {
           <div className="rounded-xl border border-gray-800 bg-gray-900 p-3.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-gray-200">🔋 Saldo & Meteran Sumopod</span>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                <button type="button" onClick={() => calibrateSumopodModel(sumopodModels[0]?.model_name || "deepseek-v4-pro", sumopodModels[0]?.display_name || "", sumopodModels[0]?.remaining_tokens ?? 0, sumopodModels[0]?.remaining_credit_usd ?? 0, "calibrate")} className="rounded-md border border-amber-600/60 bg-amber-950/40 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-900/40">🧮 Kalkulator</button>
                 <button type="button" disabled={syncingSumopod} onClick={syncSumopodMeter} className="rounded-md border border-emerald-700/60 bg-emerald-950/40 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-900/40 disabled:opacity-50">{syncingSumopod ? "⏳ Syncing..." : "🔄 Sync"}</button>
-                <button type="button" onClick={() => calibrateSumopodModel()} className="rounded-md border border-blue-600/60 bg-blue-950/40 px-2 py-1 text-[11px] text-blue-300">+ Model</button>
+                <button type="button" onClick={() => calibrateSumopodModel("", "", 0, 0, "calibrate")} className="rounded-md border border-blue-600/60 bg-blue-950/40 px-2 py-1 text-[11px] text-blue-300">+ Model</button>
               </div>
             </div>
             <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1345,7 +1547,22 @@ if (tu.ok) {
             </button>
                </div>
 
-          {token && <AdminMonitoringOverviewCard token={token} />}
+          {token && (
+            <AdminMonitoringOverviewCard
+              token={token}
+              reviewTokenCount={reservationReviews.length}
+              onNavigateTab={(targetTab) => setTab(targetTab)}
+              onActionNotice={(msg, isErr) => {
+                if (isErr) {
+                  setError(msg);
+                  setToast(null);
+                } else {
+                  setToast(msg);
+                  setError(null);
+                }
+              }}
+            />
+          )}
 
         {error && (
             <p className="mt-4 rounded-lg bg-red-900/40 px-3 py-2 text-sm text-red-300">
@@ -1870,9 +2087,9 @@ if (tu.ok) {
             <div className="mt-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-800 bg-gray-900 p-4">
                 <div>
-                  <h2 className="text-lg font-semibold">📦 Manajemen Paket</h2>
+                  <h2 className="text-lg font-semibold">📦 Manajemen Paket Standar</h2>
                   <p className="mt-1 text-xs text-gray-400">
-                    Kelola harga, token, batas harian, durasi, kapasitas, dan QRIS setiap paket.
+                    Kelola standar nama paket, harga, jumlah token, batas harian, masa aktif, kuota memori, kapasitas RAG/automasi, dan QRIS.
                   </p>
                 </div>
                 <div className="flex gap-2">
@@ -1898,9 +2115,9 @@ if (tu.ok) {
                   onSubmit={savePackage}
                   className="space-y-4 rounded-xl border border-blue-700/50 bg-gray-900 p-4"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="font-semibold">
-                      {editingPackageCode ? "Edit Paket" : "Buat Paket Baru"}
+                      {editingPackageCode ? `Edit Paket (${editingPackageCode})` : "Buat Paket Baru"}
                     </h3>
                     <button
                       type="button"
@@ -1915,7 +2132,21 @@ if (tu.ok) {
                     </button>
                   </div>
 
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-gray-800 bg-black/50 p-2.5 text-xs">
+                    <span className="text-gray-400">Terapkan Preset Standar:</span>
+                    {(["starter", "regular", "professional", "business"] as const).map((key) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => applyStandardPreset(key)}
+                        className="rounded-md border border-gray-700 bg-gray-800 px-2.5 py-1 font-medium text-gray-200 hover:border-blue-500 hover:text-white"
+                      >
+                        {STANDARD_PACKAGE_PRESETS[key].name}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {!editingPackageCode && (
                       <label className="space-y-1 text-sm">
                         <span className="text-gray-300">Kode paket</span>
@@ -1927,14 +2158,14 @@ if (tu.ok) {
                           onChange={(event) =>
                             setPackageEditor({ ...packageEditor, code: event.target.value })
                           }
-                          placeholder="contoh: premium"
+                          placeholder="contoh: starter / regular"
                           className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
                         />
                       </label>
                     )}
 
                     <label className="space-y-1 text-sm">
-                      <span className="text-gray-300">Nama paket</span>
+                      <span className="text-gray-300">Standar nama paket</span>
                       <input
                         required
                         maxLength={100}
@@ -1942,12 +2173,26 @@ if (tu.ok) {
                         onChange={(event) =>
                           setPackageEditor({ ...packageEditor, name: event.target.value })
                         }
+                        placeholder="Starter / Reguler / Profesional / Bisnis"
                         className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
                       />
                     </label>
 
                     <label className="space-y-1 text-sm">
-                      <span className="text-gray-300">Harga (Rupiah)</span>
+                      <span className="text-gray-300">Label sorotan (opsional)</span>
+                      <input
+                        maxLength={40}
+                        value={packageEditor.badge_label}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, badge_label: event.target.value })
+                        }
+                        placeholder="Populer / Hemat / Pro"
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 text-sm">
+                      <span className="text-gray-300">Harga paket (Rupiah)</span>
                       <input
                         required
                         type="number"
@@ -1992,7 +2237,7 @@ if (tu.ok) {
                     </label>
 
                     <label className="space-y-1 text-sm">
-                      <span className="text-gray-300">Durasi (hari)</span>
+                      <span className="text-gray-300">Masa aktif (hari)</span>
                       <input
                         required
                         type="number"
@@ -2002,6 +2247,70 @@ if (tu.ok) {
                         value={packageEditor.duration_days}
                         onChange={(event) =>
                           setPackageEditor({ ...packageEditor, duration_days: event.target.value })
+                        }
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 text-sm">
+                      <span className="text-gray-300">Memori didapat (item permanen)</span>
+                      <input
+                        required
+                        type="number"
+                        min="1"
+                        max="1000"
+                        step="1"
+                        value={packageEditor.memory_limit}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, memory_limit: event.target.value })
+                        }
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 text-sm">
+                      <span className="text-gray-300">Batas dokumen RAG (pin)</span>
+                      <input
+                        required
+                        type="number"
+                        min="1"
+                        max="100"
+                        step="1"
+                        value={packageEditor.max_rag_files}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, max_rag_files: event.target.value })
+                        }
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 text-sm">
+                      <span className="text-gray-300">Maks. ukuran unggah (MB)</span>
+                      <input
+                        required
+                        type="number"
+                        min="1"
+                        max="200"
+                        step="1"
+                        value={packageEditor.max_upload_mb}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, max_upload_mb: event.target.value })
+                        }
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </label>
+
+                    <label className="space-y-1 text-sm">
+                      <span className="text-gray-300">Kuota automasi aktif</span>
+                      <input
+                        required
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={packageEditor.max_automations}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, max_automations: event.target.value })
                         }
                         className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
                       />
@@ -2039,7 +2348,20 @@ if (tu.ok) {
                   </div>
 
                   <label className="block space-y-1 text-sm">
-                    <span className="text-gray-300">Deskripsi</span>
+                    <span className="text-gray-300">Ringkasan benefit / fitur didapat</span>
+                    <input
+                      maxLength={1000}
+                      value={packageEditor.features_summary}
+                      onChange={(event) =>
+                        setPackageEditor({ ...packageEditor, features_summary: event.target.value })
+                      }
+                      placeholder="Contoh: WebChat & Bot Telegram, 25 Memori Permanen, 5 Dokumen RAG"
+                      className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                    />
+                  </label>
+
+                  <label className="block space-y-1 text-sm">
+                    <span className="text-gray-300">Deskripsi paket</span>
                     <textarea
                       rows={2}
                       value={packageEditor.description}
@@ -2050,20 +2372,34 @@ if (tu.ok) {
                     />
                   </label>
 
-                  <label className="flex items-center gap-2 text-sm text-gray-300">
-                    <input
-                      type="checkbox"
-                      checked={packageEditor.is_active}
-                      onChange={(event) =>
-                        setPackageEditor({ ...packageEditor, is_active: event.target.checked })
-                      }
-                      className="h-4 w-4 accent-blue-600"
-                    />
-                    Paket aktif
-                  </label>
+                  <div className="flex flex-wrap gap-6 text-sm text-gray-300">
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={packageEditor.telegram_access}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, telegram_access: event.target.checked })
+                        }
+                        className="h-4 w-4 accent-blue-600"
+                      />
+                      Akses Bot Telegram Pusat
+                    </label>
+
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={packageEditor.is_active}
+                        onChange={(event) =>
+                          setPackageEditor({ ...packageEditor, is_active: event.target.checked })
+                        }
+                        className="h-4 w-4 accent-blue-600"
+                      />
+                      Paket aktif
+                    </label>
+                  </div>
 
                   <p className="text-xs text-gray-500">
-                    Kapasitas kosong berarti tidak terbatas. Jika kapasitas dikurangi di bawah jumlah pelanggan aktif, pelanggan lama tetap aktif dan pendaftaran baru akan dibatasi.
+                    Kapasitas kosong berarti tidak terbatas. Kuota memori dan batas dokumen RAG langsung diterapkan ke penyimpanan pengetahuan pengguna saat paket aktif.
                   </p>
 
                   <button
@@ -2089,9 +2425,16 @@ if (tu.ok) {
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div>
-                          <h3 className="text-lg font-bold">{pkg.name}</h3>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-lg font-bold">{pkg.name}</h3>
+                            {pkg.badge_label && (
+                              <span className="rounded-md bg-blue-950/80 px-2 py-0.5 text-[11px] font-medium text-blue-300 border border-blue-800/60">
+                                {pkg.badge_label}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-gray-500">
-                            Kode: {pkg.code} · Urutan: {pkg.sort_order}
+                            Standar Kode: {pkg.code} · Urutan: {pkg.sort_order}
                           </p>
                         </div>
                         <span
@@ -2107,8 +2450,8 @@ if (tu.ok) {
 
                       <div className="grid grid-cols-2 gap-2 text-sm">
                         <div className="rounded-lg bg-black/40 p-3">
-                          <p className="text-xs text-gray-500">Harga</p>
-                          <p className="font-semibold">
+                          <p className="text-xs text-gray-500">Harga paket</p>
+                          <p className="font-semibold text-white">
                             {new Intl.NumberFormat("id-ID", {
                               style: "currency",
                               currency: "IDR",
@@ -2117,36 +2460,60 @@ if (tu.ok) {
                           </p>
                         </div>
                         <div className="rounded-lg bg-black/40 p-3">
-                          <p className="text-xs text-gray-500">Token paket</p>
-                          <p className="font-semibold">
-                            {pkg.token_amount.toLocaleString("id-ID")}
+                          <p className="text-xs text-gray-500">Jumlah token</p>
+                          <p className="font-semibold text-blue-300">
+                            {pkg.token_amount.toLocaleString("id-ID")} token
                           </p>
                         </div>
                         <div className="rounded-lg bg-black/40 p-3">
-                          <p className="text-xs text-gray-500">Batas harian</p>
+                          <p className="text-xs text-gray-500">Batas token harian</p>
                           <p className="font-semibold">
-                            {pkg.daily_token_limit.toLocaleString("id-ID")}
+                            {pkg.daily_token_limit.toLocaleString("id-ID")} / hari
                           </p>
                         </div>
                         <div className="rounded-lg bg-black/40 p-3">
-                          <p className="text-xs text-gray-500">Durasi</p>
+                          <p className="text-xs text-gray-500">Masa aktif</p>
                           <p className="font-semibold">{pkg.duration_days} hari</p>
                         </div>
                         <div className="rounded-lg bg-black/40 p-3">
-                          <p className="text-xs text-gray-500">Pengguna aktif</p>
-                          <p className="font-semibold">
-                            {pkg.active_users.toLocaleString("id-ID")}
+                          <p className="text-xs text-gray-500">Memori didapat</p>
+                          <p className="font-semibold text-emerald-300">
+                            {(pkg.memory_limit ?? 10).toLocaleString("id-ID")} memori
                           </p>
                         </div>
                         <div className="rounded-lg bg-black/40 p-3">
-                          <p className="text-xs text-gray-500">Slot tersedia</p>
+                          <p className="text-xs text-gray-500">Kapasitas RAG & Upload</p>
                           <p className="font-semibold">
+                            {pkg.max_rag_files ?? 5} dok · maks {pkg.max_upload_mb ?? 10} MB
+                          </p>
+                        </div>
+                        <div className="rounded-lg bg-black/40 p-3">
+                          <p className="text-xs text-gray-500">Automasi & Kanal</p>
+                          <p className="font-semibold">
+                            {pkg.max_automations ?? 0} automasi · {pkg.telegram_access !== false ? "Telegram ✓" : "Web Saja"}
+                          </p>
+                        </div>
+                        <div className="rounded-lg bg-black/40 p-3">
+                          <p className="text-xs text-gray-500">Pengguna & Slot</p>
+                          <p className="font-semibold">
+                            {pkg.active_users.toLocaleString("id-ID")} aktif ·{" "}
                             {pkg.max_users === null
-                              ? "Tidak terbatas"
-                              : `${Math.max(0, pkg.available_slots ?? 0)} / ${pkg.max_users}`}
+                              ? "∞"
+                              : `${Math.max(0, pkg.available_slots ?? 0)}/${pkg.max_users} slot`}
                           </p>
                         </div>
                       </div>
+
+                      {(pkg.features_summary || pkg.description) && (
+                        <div className="rounded-lg border border-gray-800/80 bg-black/30 px-3 py-2 text-xs text-gray-300">
+                          {pkg.features_summary && (
+                            <p className="font-medium text-gray-200">{pkg.features_summary}</p>
+                          )}
+                          {pkg.description && (
+                            <p className="mt-0.5 text-gray-400">{pkg.description}</p>
+                          )}
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className={pkg.has_qris ? "text-emerald-300" : "text-amber-300"}>
@@ -2210,6 +2577,34 @@ if (tu.ok) {
                           className="rounded-lg border border-blue-600/50 px-3 py-2 text-xs text-blue-300 hover:bg-blue-900/30"
                         >
                           ✏️ Edit Paket
+                        </button>
+                        <button
+                          type="button"
+                          disabled={packageBusy}
+                          onClick={async () => {
+                            setPackageBusy(true);
+                            setError(null);
+                            try {
+                              const res = await fetch(
+                                `${API_URL}/api/v1/topup/admin/packages/${encodeURIComponent(pkg.code)}/sync-subscribers`,
+                                { method: "POST", headers: headers() }
+                              );
+                              const data = await res.json().catch(() => ({}));
+                              if (!res.ok) {
+                                setError(data.detail || "Gagal menyinkronkan kuota paket.");
+                              } else {
+                                setToast(data.message || "Kuota paket berhasil disinkronkan.");
+                                await load();
+                              }
+                            } catch {
+                              setError("Koneksi gagal saat menyinkronkan paket.");
+                            } finally {
+                              setPackageBusy(false);
+                            }
+                          }}
+                          className="rounded-lg border border-cyan-700/50 px-3 py-2 text-xs text-cyan-300 hover:bg-cyan-900/30 disabled:opacity-50"
+                        >
+                          🔄 Sinkronkan Pelanggan
                         </button>
                         <button
                           type="button"
@@ -2868,6 +3263,37 @@ if (tu.ok) {
                         </p>
                       </div>
                     )}
+
+                    {r.reservation_status === "cancelled" && (
+                      <div className="border-t border-gray-800 pt-3">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => dismissCancelledReservationReview(r)}
+                            className="rounded-lg border border-gray-600 bg-gray-800 px-4 py-2 text-sm font-semibold text-gray-100 hover:bg-gray-700"
+                          >
+                            🗂️ Tutup & Arsipkan (Tanpa Potong Saldo)
+                          </button>
+                          {["received", "needs_review"].includes(r.result_status || "") &&
+                            r.prompt_tokens !== null &&
+                            r.completion_tokens !== null &&
+                            r.total_tokens !== null &&
+                            r.total_tokens > 0 &&
+                            r.prompt_tokens + r.completion_tokens === r.total_tokens && (
+                              <button
+                                type="button"
+                                onClick={() => settleReservation(r)}
+                                className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-600"
+                              >
+                                💳 Tagih Susulan & Selesaikan ({r.total_tokens.toLocaleString("id-ID")} tok)
+                              </button>
+                            )}
+                        </div>
+                        <p className="mt-2 text-xs text-gray-500">
+                          Reservasi sudah berstatus cancelled (saldo cadangan sudah dikembalikan). Pilih Tutup & Arsipkan untuk membersihkan antrean, atau Tagih Susulan jika hasil AI tetap ditagihkan.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 ))
               )}
@@ -2901,6 +3327,409 @@ if (tu.ok) {
           )}
         </div>
       )}
+      {calcOpen && (() => {
+        const activeModelObj = sumopodModels.find(
+          (item) => item.model_name.toLowerCase() === calcModel.trim().toLowerCase()
+        );
+        const curRemTok = activeModelObj ? Number(activeModelObj.remaining_tokens || 0) : 0;
+        const curRemUsd = activeModelObj ? Number(activeModelObj.remaining_credit_usd || 0) : 0;
+        const curKeySpend = activeModelObj ? Number(activeModelObj.latest_key_spend_usd || 0) : 0;
+
+        const rawAmt = Math.max(0, Number(calcAmount.replace(",", ".")) || 0);
+        const fxRate = Math.max(1, Number(calcRateIdr.replace(/[.,\s]/g, "")) || 16500);
+        const topupUsd = calcCurrency === "USD" ? rawAmt : rawAmt / fxRate;
+        const topupIdr = calcCurrency === "IDR" ? rawAmt : rawAmt * fxRate;
+
+        const rIn = Math.max(0.0001, Number(calcPriceInPer1M.replace(",", ".")) || 0.01);
+        const rOut = Math.max(0.0001, Number(calcPriceOutPer1M.replace(",", ".")) || 0.01);
+        const inRatio = Math.min(100, Math.max(0, calcInputSharePct)) / 100;
+        const blendedPer1M = rIn * inRatio + rOut * (1 - inRatio);
+
+        const addedTokensFromTopup = Math.floor((topupUsd / blendedPer1M) * 1_000_000);
+        const autoTargetTokens =
+          calcMode === "add"
+            ? Math.max(0, curRemTok) + addedTokensFromTopup
+            : addedTokensFromTopup;
+
+        const finalTargetTokens =
+          calcManualTokens.trim() !== ""
+            ? Math.max(0, Math.floor(Number(calcManualTokens.replace(/[.,\s]/g, "")) || 0))
+            : autoTargetTokens;
+
+        const autoTargetCreditUsd =
+          calcCreditMode === "reset_zero"
+            ? Number(topupUsd.toFixed(4))
+            : calcCreditMode === "add"
+              ? Number((Math.max(0, curRemUsd) + topupUsd).toFixed(4))
+              : Number(topupUsd.toFixed(4));
+
+        const finalTargetCreditUsd =
+          calcManualCreditUsd.trim() !== ""
+            ? Math.max(0, Number(calcManualCreditUsd.replace(",", ".")) || 0)
+            : autoTargetCreditUsd;
+
+        // Simulasi Paket & Margin
+        const simPrice = Math.max(0, Number(pkgSimPriceIdr.replace(/[.,\s]/g, "")) || 0);
+        const simTok = Math.max(0, Number(pkgSimTokens.replace(/[.,\s]/g, "")) || 0);
+        const t2Ratio = Math.min(100, Math.max(0, pkgSimTier2Pct)) / 100;
+        const t1CostPer1M = 0.01;
+        const t2CostPer1M = 0.526; // 70% input $0.28 + 30% output $1.10
+        const simBlendedUsdPer1M = t1CostPer1M * (1 - t2Ratio) + t2CostPer1M * t2Ratio;
+        const simCostUsd = (simTok / 1_000_000) * simBlendedUsdPer1M;
+        const simCostIdr = simCostUsd * fxRate;
+        const simProfitIdr = simPrice - simCostIdr;
+        const simMarginPct = simPrice > 0 ? (simProfitIdr / simPrice) * 100 : 0;
+        const maxSafeTokensFullTier2 = Math.floor(((simPrice / fxRate) / t2CostPer1M) * 1_000_000);
+
+        return (
+          <div className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/80 p-3 sm:p-4">
+            <div className="my-auto w-full max-w-2xl rounded-2xl border border-gray-800 bg-gray-900 p-5 shadow-2xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white">🧮 Kalkulator Kalibrasi & Margin Sumopod</h2>
+                  <p className="text-xs text-gray-400">
+                    Konversi nominal top up USD/IDR ke kuota token, koreksi kredit negatif, dan simulasi margin paket.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCalcOpen(false)}
+                  className="rounded-lg border border-gray-700 px-2.5 py-1 text-xs text-gray-300 hover:bg-gray-800"
+                >
+                  ✕ Tutup
+                </button>
+              </div>
+
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCalcTab("calibrate")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                    calcTab === "calibrate"
+                      ? "bg-amber-600 text-black"
+                      : "border border-gray-700 text-gray-300 hover:bg-gray-800"
+                  }`}
+                >
+                  ⚖️ Konversi Top Up & Kalibrasi Model
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCalcTab("margin")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                    calcTab === "margin"
+                      ? "bg-blue-600 text-white"
+                      : "border border-gray-700 text-gray-300 hover:bg-gray-800"
+                  }`}
+                >
+                  📊 Simulasi Margin Paket User
+                </button>
+              </div>
+
+              {calcTab === "calibrate" ? (
+                <div className="mt-4 space-y-3 text-xs">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-gray-400">Model Target Sumopod</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={calcModel}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCalcModel(val);
+                            const rates = getPresetRatesForModel(val);
+                            setCalcPriceInPer1M(rates.inRate);
+                            setCalcPriceOutPer1M(rates.outRate);
+                          }}
+                          placeholder="deepseek-v4-pro"
+                          className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 font-mono text-white outline-none focus:border-amber-500"
+                        />
+                        {sumopodModels.length > 0 && (
+                          <select
+                            value={activeModelObj ? activeModelObj.model_name : ""}
+                            onChange={(e) => {
+                              const picked = sumopodModels.find((x) => x.model_name === e.target.value);
+                              if (picked) {
+                                calibrateSumopodModel(
+                                  picked.model_name,
+                                  picked.display_name,
+                                  picked.remaining_tokens,
+                                  picked.remaining_credit_usd,
+                                  "calibrate"
+                                );
+                              }
+                            }}
+                            className="rounded-lg border border-gray-700 bg-black px-2 py-2 text-gray-200"
+                          >
+                            <option value="">Pilih...</option>
+                            {sumopodModels.map((item) => (
+                              <option key={item.model_name} value={item.model_name}>
+                                {item.model_name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-gray-800 bg-black/60 p-2.5">
+                      <p className="text-[11px] text-gray-400">Status Meteran Saat Ini</p>
+                      {activeModelObj ? (
+                        <div className="mt-1 flex flex-wrap justify-between gap-2 text-[11px]">
+                          <span>Sisa: <strong className="text-emerald-300">{curRemTok.toLocaleString("id-ID")} tok</strong></span>
+                          <span>Key: <strong className="text-gray-200">${curKeySpend.toFixed(4)}</strong></span>
+                          <span>
+                            Kredit:{" "}
+                            <strong className={curRemUsd < 0 ? "text-red-400" : "text-amber-300"}>
+                              ${curRemUsd.toFixed(4)}
+                            </strong>
+                          </span>
+                        </div>
+                      ) : (
+                        <p className="mt-1 text-[11px] text-blue-300">Model baru akan ditambahkan ke meteran.</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-gray-400">Nominal Top Up Sumopod</label>
+                      <div className="flex">
+                        <select
+                          value={calcCurrency}
+                          onChange={(e) => {
+                            const next = e.target.value as "USD" | "IDR";
+                            setCalcCurrency(next);
+                            setCalcAmount(next === "USD" ? "10" : "165000");
+                          }}
+                          className="rounded-l-lg border border-r-0 border-gray-700 bg-gray-800 px-2.5 py-2 font-semibold text-white"
+                        >
+                          <option value="USD">USD ($)</option>
+                          <option value="IDR">IDR (Rp)</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={calcAmount}
+                          onChange={(e) => setCalcAmount(e.target.value)}
+                          className="w-full rounded-r-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-amber-500"
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] text-gray-500">
+                        Setara {calcCurrency === "USD" ? `Rp ${Math.round(topupIdr).toLocaleString("id-ID")}` : `$${topupUsd.toFixed(4)}`}
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-gray-400">Kurs 1 USD (Rp)</label>
+                      <input
+                        type="text"
+                        value={calcRateIdr}
+                        onChange={(e) => setCalcRateIdr(e.target.value)}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-amber-500"
+                      />
+                      <p className="mt-1 text-[11px] text-gray-500">Dipakai untuk konversi IDR ↔ USD</p>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-gray-400">Rasio Input : Output ({calcInputSharePct}% : {100 - calcInputSharePct}%)</label>
+                      <input
+                        type="range"
+                        min={10}
+                        max={95}
+                        step={5}
+                        value={calcInputSharePct}
+                        onChange={(e) => setCalcInputSharePct(Number(e.target.value))}
+                        className="mt-2 w-full accent-amber-500"
+                      />
+                      <p className="mt-1 text-[11px] text-gray-500">Tarif campuran: ${blendedPer1M.toFixed(4)} / 1M tok</p>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-gray-400">Tarif Input / 1M Token ($)</label>
+                      <input
+                        type="text"
+                        value={calcPriceInPer1M}
+                        onChange={(e) => setCalcPriceInPer1M(e.target.value)}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-gray-400">Tarif Output / 1M Token ($)</label>
+                      <input
+                        type="text"
+                        value={calcPriceOutPer1M}
+                        onChange={(e) => setCalcPriceOutPer1M(e.target.value)}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-gray-400">Mode Kalibrasi Token</label>
+                      <select
+                        value={calcMode}
+                        onChange={(e) => setCalcMode(e.target.value as "add" | "replace")}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white"
+                      >
+                        <option value="add">Tambahkan ke Sisa Token Saat Ini (+{addedTokensFromTopup.toLocaleString("id-ID")})</option>
+                        <option value="replace">Timpa Total Kuota Awal (= {addedTokensFromTopup.toLocaleString("id-ID")})</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-gray-400">Penyesuaian Kredit ($) & Reset Baseline Key</label>
+                      <select
+                        value={calcCreditMode}
+                        onChange={(e) => setCalcCreditMode(e.target.value as "add" | "replace" | "reset_zero")}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white"
+                      >
+                        <option value="reset_zero">Reset Negatif & Set Kredit = ${topupUsd.toFixed(4)}</option>
+                        <option value="add">Tambahkan ke Kredit Positif Saat Ini</option>
+                        <option value="replace">Timpa Kredit = ${topupUsd.toFixed(4)}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-amber-700/50 bg-amber-950/20 p-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <p className="text-[11px] text-amber-300">Target Kuota Token Baru (Bisa Diedit Manual)</p>
+                        <input
+                          type="text"
+                          value={calcManualTokens !== "" ? calcManualTokens : String(autoTargetTokens)}
+                          onChange={(e) => setCalcManualTokens(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-amber-700/60 bg-black px-3 py-2 text-sm font-bold text-emerald-300 outline-none"
+                        />
+                        <p className="mt-1 text-[11px] text-gray-400">
+                          Tambahan dari top up: +{addedTokensFromTopup.toLocaleString("id-ID")} token
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] text-amber-300">Target Saldo Kredit USD Baru (Bisa Diedit Manual)</p>
+                        <input
+                          type="text"
+                          value={calcManualCreditUsd !== "" ? calcManualCreditUsd : autoTargetCreditUsd.toFixed(4)}
+                          onChange={(e) => setCalcManualCreditUsd(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-amber-700/60 bg-black px-3 py-2 text-sm font-bold text-amber-200 outline-none"
+                        />
+                        <p className="mt-1 text-[11px] text-gray-400">
+                          Baseline Key Spend akan otomatis diselaraskan ke nilai terbaru saat disimpan.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setCalcOpen(false)}
+                      className="rounded-lg border border-gray-700 px-4 py-2 text-gray-300 hover:bg-gray-800"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const mName = calcModel.trim();
+                        if (!mName) {
+                          setError("Nama model Sumopod wajib diisi.");
+                          return;
+                        }
+                        setCalcOpen(false);
+                        requestAdminPassword({
+                          title: `Kalibrasi ${mName} → ${finalTargetTokens.toLocaleString("id-ID")} token ($${finalTargetCreditUsd.toFixed(4)})`,
+                          url: `${API_URL}/api/v1/admin/sumopod-models`,
+                          method: "POST",
+                          body: {
+                            model_name: mName,
+                            display_name: calcDisplayName.trim() || mName,
+                            current_tokens: finalTargetTokens,
+                            current_credit_usd: finalTargetCreditUsd,
+                          },
+                          successMessage: `Kalibrasi ${mName} (${finalTargetTokens.toLocaleString("id-ID")} token / $${finalTargetCreditUsd.toFixed(4)}) berhasil disimpan.`,
+                        });
+                      }}
+                      className="rounded-lg bg-amber-600 px-4 py-2 font-semibold text-black hover:bg-amber-500"
+                    >
+                      ⚖️ Terapkan ke Kalibrasi Model
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-4 space-y-3 text-xs">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-gray-400">Harga Jual Paket / Top Up (Rp)</label>
+                      <input
+                        type="text"
+                        value={pkgSimPriceIdr}
+                        onChange={(e) => setPkgSimPriceIdr(e.target.value)}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-gray-400">Kuota Token Diberikan ke User</label>
+                      <input
+                        type="text"
+                        value={pkgSimTokens}
+                        onChange={(e) => setPkgSimTokens(e.target.value)}
+                        className="w-full rounded-lg border border-gray-700 bg-black px-3 py-2 text-white outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-gray-400">Proporsi Pemakaian Tier 2 Pro ({pkgSimTier2Pct}%)</label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={pkgSimTier2Pct}
+                        onChange={(e) => setPkgSimTier2Pct(Number(e.target.value))}
+                        className="mt-2 w-full accent-blue-500"
+                      />
+                      <p className="mt-1 text-[11px] text-gray-500">
+                        Tier 1: {100 - pkgSimTier2Pct}% · Tier 2: {pkgSimTier2Pct}%
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 rounded-xl border border-gray-800 bg-black/60 p-3 sm:grid-cols-4">
+                    <div>
+                      <p className="text-[11px] text-gray-400">Estimasi Modal API</p>
+                      <p className="mt-1 text-sm font-bold text-gray-200">
+                        Rp {Math.round(simCostIdr).toLocaleString("id-ID")}
+                      </p>
+                      <p className="text-[10px] text-gray-500">(${simCostUsd.toFixed(4)})</p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-gray-400">Laba Kotor</p>
+                      <p className={`mt-1 text-sm font-bold ${simProfitIdr >= 0 ? "text-emerald-300" : "text-red-400"}`}>
+                        Rp {Math.round(simProfitIdr).toLocaleString("id-ID")}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-gray-400">Margin Bersih</p>
+                      <p className={`mt-1 text-sm font-bold ${simMarginPct >= 40 ? "text-emerald-300" : simMarginPct >= 15 ? "text-amber-300" : "text-red-400"}`}>
+                        {simMarginPct.toFixed(1)}%
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-gray-400">Batas Aman 100% Tier 2</p>
+                      <p className="mt-1 text-sm font-bold text-purple-300">
+                        {maxSafeTokensFullTier2.toLocaleString("id-ID")} tok
+                      </p>
+                      <p className="text-[10px] text-gray-500">Titik impas jika full /pro</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {pendingAdminAction && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div

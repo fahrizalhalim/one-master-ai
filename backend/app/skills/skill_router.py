@@ -7,6 +7,85 @@ Di iterasi berikutnya, ganti dengan klasifikasi berbasis model AI
 import re
 
 SKILLS = {
+    "surat_menyurat": [
+        "surat", "surat dinas", "nota dinas", "surat tugas", "surat perintah",
+        "surat undangan", "undangan resmi", "surat edaran", "pengumuman",
+        "surat keterangan", "berita acara", "surat kuasa", "surat pengantar",
+        "kop surat", "periksa surat", "revisi surat",
+        "format surat", "balasan surat", "surat permohonan", "surat pernyataan",
+        "tata naskah", "permendagri 1/2023", "anri 5/2021",
+    ],
+    "evaluasi_ai": [
+        "evaluasi ai", "evaluasi skill", "uji skill", "pengujian skill", "pengujian sistem ai",
+        "soal uji", "lembar uji", "bank soal uji", "uji regresi", "regression test",
+        "auto-fail", "llm as a judge", "evaluasi chatbot", "audit mutu skill",
+        "perbandingan versi ai", "benchmark skill",
+    ],
+    "literasi_prompting": [
+        "perbaiki prompt", "buatkan prompt", "susun prompt", "rekayasa prompt",
+        "prompt engineering", "optimasi prompt", "literasi ai", "literasi kecerdasan artifisial",
+        "materi ai", "pelatihan ai", "workshop ai", "cara memakai ai", "cara menggunakan ai",
+        "panduan prompt", "modul literasi", "etika ai",
+    ],
+    "otomatisasi_agen": [
+        "otomatisasi", "otomasi", "agen ai", "ai agent", "alur kerja ai", "workflow ai",
+        "n8n", "webhook", "cron", "human in the loop", "prompt injection",
+        "skenario uji", "blueprint otomasi", "rancangan otomatisasi", "otomatisasi pekerjaan",
+    ],
+    "verifikasi_fakta": [
+        "verifikasi fakta", "cek fakta", "fact check", "periksa kebenaran",
+        "audit fakta", "cek klaim", "verifikasi klaim", "cek referensi",
+        "verifikasi referensi", "audit pustaka", "cek doi", "halusinasi ai",
+        "periksa kutipan", "cek sumber",
+    ],
+    "skripsi_tesis_disertasi": [
+        "skripsi", "tesis", "disertasi", "desertasi", "proposal skripsi",
+        "proposal tesis", "proposal disertasi", "proposal desertasi",
+        "bab 1", "bab 2", "bab 3", "bab 4", "bab 5", "bab 6",
+        "bab i", "bab ii", "bab iii", "bab iv", "bab v", "bab vi",
+        "tinjauan pustaka", "kajian pustaka", "kerangka pemikiran",
+        "definisi operasional", "matriks penelitian", "tabulasi kuesioner",
+        "seminar proposal", "sempro", "seminar hasil", "semhas",
+        "sidang skripsi", "sidang tesis", "ujian tertutup", "ujian terbuka",
+        "promovendus", "pascasarjana", "state of the art", "novelty", "skripsi", "tesis", "disertasi", "desertasi", "matriks penelitian", "bab 1", "bab 2", "bab 3", "bab 4", "bab 5", "proposal skripsi", "proposal tesis", "proposal disertasi",
+    ],
+    "kreatif_konten": [
+        "naskah video", "script video", "skrip video", "siaran pers", "press release",
+        "kalender konten", "content calendar", "brief kreatif", "creative brief",
+        "sunting naskah", "penyuntingan", "editorial", "konten", "reels", "tiktok",
+        "youtube", "caption", "copywriting", "jurnalistik",
+    ],
+    "sdm_operasional": [
+        "sop", "standar operasional prosedur", "deskripsi jabatan", "job description",
+        "rubrik wawancara", "interview rubric", "kpi", "key performance indicator",
+        "pkwt", "pkwtt", "kontrak kerja", "ketenagakerjaan", "uu 27/2026",
+        "rekrutmen", "hrd", "penilaian kinerja",
+    ],
+    "teknik_konstruksi": [
+        "metode pelaksanaan", "daftar simak", "inspeksi mutu", "laporan harian proyek",
+        "spesifikasi teknis", "konstruksi", "smkk", "permen pupr 10/2021",
+        "sni", "quality control", "proyek fisik", "pekerjaan sipil", "k3 konstruksi",
+    ],
+    "hukum_kontrak": [
+        "mou", "memorandum of understanding", "perjanjian kerja sama", "pks",
+        "kontrak", "somasi", "tinjauan klausul", "risiko klausul", "wanprestasi",
+        "keadaan kahar", "force majeure", "kuhperdata", "uu 27/2022", "akta",
+    ],
+    "kesehatan_edukasi": [
+        "edukasi pasien", "ringkasan literatur", "pico", "sop layanan",
+        "fasilitas kesehatan", "puskesmas", "rumah sakit", "klinik",
+        "tanda bahaya", "klinis", "uu 17/2023", "promosi kesehatan",
+    ],
+    "keuangan_akuntansi": [
+        "rab", "rencana anggaran biaya", "arus kas", "cash flow", "laba rugi",
+        "rekonsiliasi", "sak emkm", "pembukuan", "neraca", "hpp",
+        "proyeksi keuangan", "laporan keuangan", "akuntansi", "audit keuangan",
+    ],
+    "presentation": [
+        "slide", "salindia", "pptx", "ppt", "powerpoint", "power point",
+        "deck", "pitch deck", "outline presentasi", "bahan presentasi",
+        "narasi bicara", "slide kuliah", "slide sidang",
+    ],
     "document_template": [
         "template", "variasi template", "tema dokumen", "desain dokumen",
         "gaya dokumen", "layout dokumen", "tata letak dokumen", "tampilan file",
@@ -62,7 +141,7 @@ SKILLS = {
     "research": [
         "data", "statistik", "analisis", "spss", " regresi", "kuesioner",
         "sampel", "laporan", "grafik", "hipotesis",
-        "penelitian", "hibah", "drtpm", "bima", "proposal penelitian",
+        "penelitian", "hibah", "drtpm", "dppm", "bima", "proposal penelitian", "pdp afirmasi", "penelitian dosen pemula", "pmdsu", "catatan harian", "laporan kemajuan", "laporan akhir", "sptb", "tkt",
         "jurnal", "publikasi", "sinta", "scopus", "imrad", "artikel ilmiah",
         "satria", "pembelajaran transformatif", "lpdp", "riset pembelajaran",
         "systematic review", "meta-analisis", "meta analisis", "prisma",
@@ -95,8 +174,14 @@ GENERAL = "general"
 PROFESSION_HOME_SKILL = {
     "academic": ("guru", "dosen", "mahasiswa", "pelajar", "instruktur", "kepala sekolah", "tenaga kependidikan"),
     "research": ("peneliti", "data analyst", "data scientist"),
+    "kreatif_konten": ("content creator", "penulis", "editor", "jurnalis", "desainer grafis", "fotografer", "videografer"),
+    "sdm_operasional": ("hrd", "sdm", "personalia", "human resource"),
+    "teknik_konstruksi": ("kontraktor", "arsitek", "insinyur", "quality control"),
+    "hukum_kontrak": ("advokat", "notaris", "pengacara", "konsultan hukum", "legal"),
+    "kesehatan_edukasi": ("dokter", "dokter gigi", "perawat", "bidan", "apoteker", "tenaga kesehatan", "psikolog"),
+    "keuangan_akuntansi": ("akuntan", "auditor", "analis keuangan", "keuangan"),
     "technology": ("developer", "engineer", "ai specialist", "cybersecurity", "it support", "system administrator", "ui/ux", "digital transformation", "cloud", "teknisi"),
-    "business": ("pengusaha", "umkm", "manajer", "direktur", "konsultan bisnis", "business analyst", "project manager", "akuntan", "auditor", "keuangan", "hrd", "marketing", "marketer", "sales"),
+    "business": ("pengusaha", "umkm", "manajer", "direktur", "konsultan bisnis", "business analyst", "project manager", "marketing", "marketer", "sales"),
     "government": ("asn", "tni", "polri", "staf administrasi", "sekretaris", "pekerja sosial"),
 }
 
@@ -110,6 +195,36 @@ def _home_skill(profession: str) -> str | None:
 
 
 def route_skill(message: str, profession: str = "umum") -> str:
+    if re.search(r"\b(skripsi|tesis|disertasi|desertasi|matriks\s+penelitian|tabulasi\s+kuesioner|sempro|semhas|promovendus)\b", str(message or ""), flags=re.IGNORECASE):
+        return "skripsi_tesis_disertasi"
+    if re.search(r"\b(verifikasi\s+fakta|cek\s+fakta|fact\s*check|audit\s+fakta|cek\s+klaim|verifikasi\s+referensi|audit\s+pustaka|cek\s+doi|halusinasi\s+ai)\b", str(message or ""), flags=re.IGNORECASE):
+        return "verifikasi_fakta"
+    if re.search(r"\b(otomatisasi|otomasi|agen\s+ai|ai\s+agent|workflow\s+ai|alur\s+kerja\s+ai|n8n|blueprint\s+otomasi|rancangan\s+otomatisasi)\b", str(message or ""), flags=re.IGNORECASE):
+        return "otomatisasi_agen"
+    if re.search(r"\b(perbaiki\s+prompt|buatkan\s+prompt|susun\s+prompt|rekayasa\s+prompt|prompt\s+engineering|literasi\s+ai|workshop\s+ai|cara\s+memakai\s+ai|cara\s+menggunakan\s+ai|modul\s+literasi)\b", str(message or ""), flags=re.IGNORECASE):
+        return "literasi_prompting"
+    if re.search(r"\b(evaluasi\s+ai|evaluasi\s+skill|uji\s+skill|pengujian\s+skill|pengujian\s+sistem\s+ai|soal\s+uji|lembar\s+uji|uji\s+regresi|audit\s+mutu\s+skill)\b", str(message or ""), flags=re.IGNORECASE):
+        return "evaluasi_ai"
+    if re.search(r"\btelaahan\s+staf\b", str(message or ""), flags=re.IGNORECASE):
+        return "government"
+    if re.search(r"\b(surat\s+(?:dinas|tugas|perintah|undangan|edaran|keputusan|keterangan|kuasa|pengantar|permohonan|pernyataan|balasan|resmi)|nota\s+dinas|berita\s+acara|surat\s+menyurat)\b", str(message or ""), flags=re.IGNORECASE):
+        return "surat_menyurat"
+    if re.search(r"\b(coretax|pph\s*(?:21|23|25|29|final|pasal\s*4)|ppn\s*12%|dpp\s+nilai\s+lain|pmk\s*(?:131|81|168)|faktur\s+pajak|e-?faktur|e-?bupot|bpa1|spt\s*(?:masa|tahunan)|rekonsiliasi\s+pajak|audit\s+pajak|kepatuhan\s+pajak|perpajakan|pajak\s+(?:umkm|konstruksi|penghasilan|indonesia))\b", str(message or ""), flags=re.IGNORECASE):
+        return "perpajakan_indonesia"
+    if re.search(r"\b(uji\s+(?:statistik|normalitas|homogenitas|validitas|reliabilitas|hipotesis|t|anova|ancova|chi-?square|mann-?whitney|kruskal|wilcoxon|nonparametrik)|pemilihan\s+uji\s+statistik|analisis\s+(?:data\s+statistik|statistik|regresi|korelasi)|sem-?pls|skrip\s+(?:spss|python|r)\b.*(?:olah\s+data|statistik)|olah\s+data\s+(?:spss|r|python|excel|kuesioner)|interpretasi\s+(?:output\s+)?(?:spss|statistik)|p-?value|effect\s+size)\b", str(message or ""), flags=re.IGNORECASE):
+        return "analisis_data_statistik"
+    if re.search(r"\b(akreditasi|ban-?pt|lam-(?:infokom|emba|dik|ptkes|sama|teknik)|permendiktisaintek\s*(?:no\.?\s*)?39|laporan\s+evaluasi\s+diri|\bled\b|\blkps\b|\bspmi\b|audit\s+mutu\s+internal|\bami\b|\bppepp\b|penjaminan\s+mutu|pemetaan\s+(?:cpl|kurikulum\s+obe)|matriks\s+cpl)\b", str(message or ""), flags=re.IGNORECASE):
+        return "akreditasi_penjaminan_mutu"
+    if re.search(r"\b(pitch\s+deck|proposal\s+(?:bisnis|penawaran|b2b|vendor|tender)|penawaran\s+b2b|simulasi\s+(?:pricing|harga\s+jual|margin|markup|bep)|pricing\s+dan\s+margin|analisis\s+kompetitor|follow\s*-?\s*up\s+(?:sales|penjualan|prospek)|objection\s+handling|sop\s+(?:penanganan\s+)?komplain)\b", str(message or ""), flags=re.IGNORECASE):
+        return "penjualan_proposal_bisnis"
+    if re.search(r"\b(notulensi(?:\s+rapat)?|minutes\s+of\s+meeting|ringkasan\s+eksekutif|executive\s+summary|eyd\s*(?:edisi\s*)?v|puebi|proofreading|copyediting|abstract\s+polishing|sunting(?:kan)?\s+(?:naskah|bahasa|abstrak)|penyuntingan\s+bahasa|terjemah(?:kan|an)?\s+(?:akademik|jurnal|abstrak|naskah))\b", str(message or ""), flags=re.IGNORECASE):
+        return "editorial_penerjemahan"
+
+    if re.search(r"\b(cv\s+ats|curriculum\s+vitae|cover\s+letter|surat\s+lamaran\s+kerja|esai\s+motivasi|personal\s+statement|rencana\s+studi|study\s+plan|beasiswa|lpdp|wawancara\s+kerja|simulasi\s+wawancara|cpns|pppk)\b", str(message or ""), flags=re.IGNORECASE):
+        return "karier_beasiswa"
+    if re.search(r"\b(work\s+breakdown\s+structure|\bwbs\b|kurva[\s-]?s|gantt\s+chart|risk\s+register|mitigasi\s+risiko|kerangka\s+acuan\s+kerja|\bkak\b|\btor\b|laporan\s+(?:progres|kemajuan)\s+proyek|manajemen\s+proyek)\b", str(message or ""), flags=re.IGNORECASE):
+        return "manajemen_proyek_risiko"
+
     text = message.lower()
 
     def _count(words) -> int:
@@ -131,6 +246,12 @@ def route_skill(message: str, profession: str = "umum") -> str:
     scores = {skill: _count(words) for skill, words in SKILLS.items()}
 
     best = max(scores, key=scores.get)
+
+    if scores.get("presentation", 0) > 0 and re.search(
+        r"\b(slide|salindia|pptx|ppt|powerpoint|power\s*point|pitch\s*deck)\b",
+        text,
+    ):
+        return "presentation"
 
     if scores[best] == 0:
         return GENERAL

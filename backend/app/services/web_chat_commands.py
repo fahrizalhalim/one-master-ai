@@ -21,40 +21,38 @@ TEMPLATE_CHOICES = [
 ]
 
 SLASH_HELP = (
-    "📋 Daftar Perintah Chat OM.AI (Web & Telegram):\n\n"
-    "🎨 Variasi Template & Ekspor Dokumen (Semua 12 Ekstensi):\n"
-    "• /template — Lihat & pilih 6 variasi template profesional (rata kiri-kanan/justify)\n"
-    "• /template NAMA — Terapkan template ke jawaban/dokumen terakhir (0 token)\n"
-    "• /ekspor_ulang [FORMAT] — Ekspor ulang jawaban terakhir ke PDF/DOCX/XLSX/PPTX/MD/PNG\n"
-    "• Contoh bahasa alami: \"buat dalam pdf pakai template tech cyan\", \"buat ulang filenya\", \"ganti template emerald modern\"\n\n"
-    "⚙️ Otomatisasi:\n"
-    "• /automation — Daftar otomatisasi & tombol eksekusi\n"
-    "• /automation_run ID [JSON] — Jalankan workflow\n"
-    "• /automation_history — Riwayat 10 eksekusi terakhir\n\n"
-    "📁 File & Folder:\n"
-    "• /daftar_file — Lihat daftar file tersimpan\n"
-    "• /cari_file kata_kunci — Cari file\n"
-    "• /folder [path] — Lihat daftar folder\n"
-    "• /buat_folder nama — Buat folder baru\n"
-    "• /baca ID_FILE — Baca isi dokumen\n"
-    "• /unduh ID_FILE — Munculkan tombol unduh file\n"
-    "• /rename_file ID_FILE nama_baru — Ubah nama file\n"
-    "• /hapus_file ID_FILE — Hapus file\n"
-    "• /hapus_folder path — Hapus folder\n"
-    "• /storage — Cek pemakaian penyimpanan\n\n"
-    "💡 Katalog Prompt & Blueprint Automasi:\n"
-    "• /prompt — Katalog 10 template prompt sesuai profesi Anda\n"
-    "• /prompt auto — Katalog 10 ide prompt otomatisasi\n"
-    "• /blueprint — Lihat 6 blueprint n8n terverifikasi (1-klik pasang)\n"
-    "• /install_blueprint SLUG — Pasang & aktifkan blueprint ke akun Anda\n\n"
-    "🧠 Persona, Memori & Knowledge (RAG):\n"
-    "• /persona — Lihat/atur gaya bahasa & persona asisten tetap\n"
-    "• /ingat catatan — Simpan fakta/preferensi lintas sesi\n"
-    "• /memori — Lihat daftar memori tersimpan\n"
-    "• /rag — Kelola dokumen referensi aktif\n\n"
-    "ℹ️ Akun & Bantuan:\n"
-    "• /status — Cek status akun, paket & kuota token\n"
-    "• /menu atau /help — Tampilkan panduan ini"
+    '📖 **PANDUAN PERINTAH CEPAT ONE MASTER AI**\n'
+    '\n'
+    'Berikut daftar 9 tombol perintah utama beserta fungsi dan contoh penggunaannya:\n'
+    '\n'
+    '1. **/help** — Menampilkan panduan seluruh tombol perintah cepat dan contoh penggunaannya.\n'
+    '   • Contoh: `/help`\n'
+    '\n'
+    '2. **/prompt** — Membuka katalog 10 contoh prompt siap pakai sesuai profesi Anda (tersedia juga ide prompt automasi).\n'
+    '   • Contoh: `/prompt` · `/prompt auto`\n'
+    '\n'
+    '3. **/template** — Memilih & menerapkan 6 variasi tata letak dokumen profesional (rata kiri-kanan) ke jawaban/dokumen terakhir (0 token).\n'
+    '   • Contoh: `/template` · `/template eksekutif` · `/ekspor_ulang pdf`\n'
+    '\n'
+    '4. **/persona** — Mengatur peran, gaya bahasa, dan karakter AI agar konsisten di setiap percakapan.\n'
+    '   • Contoh: `/persona` · `/persona Gunakan bahasa formal akademis dan ringkas`\n'
+    '\n'
+    '5. **/memori** — Melihat dan mengelola ingatan jangka panjang AI terkait preferensi atau konteks kerja Anda.\n'
+    '   • Contoh: `/memori` · `/ingat Saya menyukai jawaban ringkas dalam bentuk poin`\n'
+    '\n'
+    '6. **/daftar_file** — Menampilkan seluruh file dan folder di workspace Anda untuk dibaca, dicari, atau diunduh.\n'
+    '   • Contoh: `/daftar_file` · `/cari_file laporan` · `/baca ID_FILE` · `/unduh ID_FILE`\n'
+    '\n'
+    '7. **/rag** — Mengelola dokumen pengetahuan yang disematkan (Pin RAG) agar jawaban AI merujuk langsung ke isi dokumen Anda.\n'
+    '   • Contoh: `/rag` · `/rag pin ID_FILE`\n'
+    '\n'
+    '8. **/automation** — Melihat daftar workflow automasi n8n, memasang blueprint 1-klik, dan memantau riwayat eksekusi.\n'
+    '   • Contoh: `/automation` · `/blueprint` · `/automation_history`\n'
+    '\n'
+    '9. **/status** — Memeriksa paket aktif, sisa kuota token harian, saldo top-up, dan kapasitas penyimpanan akun Anda.\n'
+    '   • Contoh: `/status` · `/storage`\n'
+    '\n'
+    '💡 *Tips: Perintah lanjutan seperti `/baca`, `/unduh`, `/folder`, `/buat_folder`, `/ingat`, `/blueprint`, dan `/ekspor_ulang` tetap aktif kapan saja dengan mengetikkannya langsung di kotak chat.*'
 )
 
 
@@ -285,6 +283,95 @@ def _run_coro_sync(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
+def _get_specialized_profession_prompts(profession_raw: str | None) -> tuple[str, list[tuple[str, str]]] | None:
+    raw = str(profession_raw or "").strip()
+    low = raw.lower()
+    if not low:
+        return None
+
+    if any(k in low for k in ("advokat", "notaris", "pengacara", "konsultan hukum", "legal")):
+        return (raw or "Hukum & Kontrak"), [
+            ("📜 Draf Perjanjian Kerja Sama (PKS)", "Buatkan draf Perjanjian Kerja Sama (PKS) antara [Pihak Pertama] dan [Pihak Kedua] tentang [Objek Kerja Sama], nilai kontrak [Nominal], jangka waktu [Durasi], lengkap dengan klausul hak, kewajiban, wanprestasi, dan penyelesaian sengketa dalam format DOCX."),
+            ("🤝 Memorandum of Understanding (MoU)", "Susunkan draf Nota Kesepahaman (MoU) antara [Instansi/Perusahaan A] dan [Instansi/Perusahaan B] mengenai [Ruang Lingkup], nyatakan klausul kerahasiaan yang mengikat dalam format DOCX."),
+            ("⚠️ Surat Somasi / Peringatan Hukum", "Buatkan draf surat somasi resmi atas nama [Klien/Perusahaan] kepada [Pihak Penerima] terkait wanprestasi pembayaran [Nomor Kontrak/Invoice] sebesar [Nominal] dengan tenggat waktu [Jumlah] hari kerja."),
+            ("🔍 Tinjauan Risiko Klausul Kontrak", "Analisis risiko hukum pada klausul kontrak berikut (tanggung jawab, denda sepihak, pengakhiran, KUHPerdata Pasal 1266, UU PDP 27/2022) dalam bentuk tabel risiko dan usulan redaksi perbaikan: [Tempel draf klausul]"),
+            ("🏢 Surat Kuasa Khusus", "Buatkan draf surat kuasa khusus dari [Pemberi Kuasa] kepada [Penerima Kuasa/Advokat] untuk mewakili dalam urusan [Objek Kuasa] lengkap dengan hak substitusi."),
+            ("🔒 Klausul Kerahasiaan (NDA)", "Susunkan Perjanjian Kerahasiaan (Non-Disclosure Agreement / NDA) dua arah untuk penjajakan kerja sama [Topik/Proyek] sesuai UU 27/2022 tentang Pelindungan Data Pribadi."),
+        ]
+
+    if any(k in low for k in ("akuntan", "auditor", "analis keuangan", "keuangan")):
+        return (raw or "Keuangan & Akuntansi"), [
+            ("📊 Proyeksi Arus Kas (XLSX)", "Buatkan proyeksi arus kas bulanan selama [6/12] bulan untuk usaha [Jenis Usaha] dalam file XLSX berumus lengkap (saldo awal, kas masuk, kas keluar, saldo akhir, dan skenario dasar/optimis/pesimis)."),
+            ("💹 Laporan Laba Rugi Sederhana (XLSX)", "Susunkan laporan laba rugi sederhana periode [Bulan/Tahun] standar SAK EMKM dalam format XLSX berumus (Pendapatan, HPP, Laba Kotor, Beban Operasional, Laba Bersih) dari data berikut: [Tempel ringkasan transaksi]"),
+            ("🧾 Rencana Anggaran Biaya / RAB (XLSX)", "Buatkan Rencana Anggaran Biaya (RAB) kegiatan/proyek [Nama Kegiatan] dalam file XLSX berumus lengkap dengan kolom uraian, volume, satuan, harga satuan, jumlah, subtotal, pajak, dan total."),
+            ("🔄 Rekonsiliasi Data Keuangan (XLSX)", "Buatkan template lembar rekonsiliasi bank/transaksi dalam format XLSX berumus dengan kunci pencocokan, selisih otomatis, dan status kecocokan."),
+            ("📈 Analisis Rasio & Kesehatan Usaha", "Hitung dan analisis rasio likuiditas, profitabilitas, serta titik impas (BEP) berdasarkan data keuangan berikut: [Tempel angka pendapatan & biaya]"),
+            ("✉️ Surat Penagihan / Konfirmasi Saldo", "Buatkan surat resmi konfirmasi piutang/penagihan invoice nomor [Nomor Invoice] sebesar [Nominal] kepada [Nama Klien/Perusahaan]."),
+        ]
+
+    if any(k in low for k in ("dokter", "dokter gigi", "perawat", "bidan", "apoteker", "tenaga kesehatan", "nakes", "psikolog")):
+        return (raw or "Kesehatan & Edukasi"), [
+            ("🩺 Leaflet Edukasi Pasien (DOCX)", "Buatkan materi edukasi pasien tentang [Nama Kondisi/Penyakit, mis. Hipertensi/Diabetes] untuk [Puskesmas/Klinik/RS] berisi pengertian sederhana, langkah perawatan harian, tanda bahaya ke IGD, dan jadwal kontrol dalam format DOCX."),
+            ("📚 Ringkasan Literatur Klinis (PICO)", "Susunkan ringkasan literatur klinis terstruktur menggunakan kerangka PICO mengenai [Topik Klinis/Intervensi] lengkap dengan tabel perbandingan studi, mutu bukti, dan daftar pustaka."),
+            ("📋 SOP Layanan Fasilitas Kesehatan (DOCX)", "Buatkan Standar Operasional Prosedur (SOP) layanan [Nama Prosedur, mis. Triase IGD/Pengelolaan Obat High-Alert] sesuai standar akreditasi fasilitas kesehatan dalam format DOCX."),
+            ("🤰 Materi Penyuluhan Kesehatan Ibu & Anak", "Susunkan materi penyuluhan posyandu/kelas ibu hamil tentang [Topik, mis. Pencegahan Stunting/ASI Eksklusif] dengan bahasa komunikatif dan daftar tanda bahaya."),
+            ("💊 Panduan Edukasi Penggunaan Obat", "Buatkan lembar edukasi pasien mengenai cara penggunaan, penyimpanan, dan hal yang perlu diwaspadai pada terapi [Kelompok Obat] secara non-individual (edukasi umum)."),
+            ("✉️ Surat Rujukan / Keterangan Layanan", "Buatkan template surat rujukan medis/keterangan pemeriksaan fasilitas kesehatan [Nama Faskes] dengan kolom isian standar yang siap cetak."),
+        ]
+
+    if any(k in low for k in ("hrd", "sdm", "personalia", "human resource", "manajer", "direktur")):
+        return (raw or "SDM & Operasional"), [
+            ("📄 Kontrak Kerja PKWT / PKWTT (DOCX)", "Buatkan draf perjanjian kerja [PKWT/PKWTT] untuk posisi [Nama Jabatan] di [Nama Perusahaan], masa kerja [Durasi], upah [Nominal], sesuai ketentuan UU 27/2026 tentang Pelindungan Ketenagakerjaan dalam format DOCX."),
+            ("📊 Matriks KPI Karyawan (XLSX)", "Susunkan tabel Key Performance Indicator (KPI) posisi [Nama Jabatan] dalam file XLSX berumus dengan kolom sasaran, indikator, satuan, target, bobot (total 100%), realisasi, dan skor otomatis."),
+            ("📘 SOP Operasional Perusahaan (DOCX)", "Buatkan Standar Operasional Prosedur (SOP) untuk proses [Nama Proses, mis. Onboarding Karyawan Baru/Pengadaan Barang] lengkap dengan tujuan, ruang lingkup, penanggung jawab, langkah kerja, dan indikator dalam format DOCX."),
+            ("👤 Deskripsi Jabatan (Job Description)", "Susunkan deskripsi jabatan lengkap untuk posisi [Nama Jabatan] meliputi tujuan jabatan, tugas utama, wewenang, hubungan pelaporan, kualifikasi, dan ukuran keberhasilan."),
+            ("🎯 Rubrik Wawancara Terstruktur", "Buatkan rubrik wawancara berbasis kompetensi untuk rekrutmen posisi [Nama Jabatan] berisi pertanyaan perilaku, skala penilaian 1–5 beserta contoh bukti jawaban, dan bobot."),
+            ("✉️ Surat Tugas / Surat Peringatan HRD", "Buatkan surat [Tugas/Keterangan Kerja/Peringatan] resmi perusahaan [Nama Perusahaan] untuk karyawan [Nama & Jabatan] dalam format DOCX."),
+        ]
+
+    if any(k in low for k in ("kontraktor", "arsitek", "insinyur", "quality control", "teknisi", "sipil")):
+        return (raw or "Teknik & Konstruksi"), [
+            ("🏗️ Metode Pelaksanaan Pekerjaan (DOCX)", "Buatkan dokumen metode pelaksanaan pekerjaan [Jenis Pekerjaan, mis. Pengecoran Struktur Beton/Pemasangan Pondasi] di proyek [Nama Proyek] meliputi lingkup, urutan kerja, alat, material, tenaga, pengendalian mutu, dan K3 (SMKK) dalam format DOCX."),
+            ("✅ Daftar Simak Inspeksi Mutu / QC (XLSX)", "Susunkan daftar simak (checklist) inspeksi mutu pekerjaan [Jenis Pekerjaan] dalam format XLSX berisi item pemeriksaan, kriteria terima, standar rujukan SNI, metode uji, hasil (Sesuai/Tidak), dan tindakan perbaikan."),
+            ("📋 Laporan Harian Proyek (DOCX)", "Buatkan template laporan harian proyek konstruksi [Nama Proyek] mencakup cuaca, jumlah tenaga kerja, alat berat, material masuk, progres volume pekerjaan, kendala lapangan, dan catatan K3."),
+            ("📐 Spesifikasi Teknis Pekerjaan (DOCX)", "Susunkan dokumen spesifikasi teknis pekerjaan [Nama Pekerjaan] mencakup lingkup, standar acuan, persyaratan material, metode pelaksanaan, toleransi, serta metode pengujian dan pengukuran."),
+            ("🦺 Identifikasi Bahaya & Pengendalian Risiko K3", "Buatkan tabel IBPRP (Identifikasi Bahaya, Penilaian Risiko, dan Pengendalian Risiko) SMKK sesuai Permen PUPR 10/2021 untuk pekerjaan [Jenis Pekerjaan]."),
+            ("✉️ Berita Acara Kemajuan / Serah Terima", "Buatkan draf Berita Acara Pemeriksaan Kemajuan Pekerjaan / Serah Terima Pertama (PHO) untuk proyek [Nama Proyek] dalam format DOCX."),
+        ]
+
+    if any(k in low for k in ("content creator", "penulis", "editor", "jurnalis", "desainer grafis", "fotografer", "videografer", "kreator")):
+        return (raw or "Kreatif & Konten"), [
+            ("📅 Kalender Konten Bulanan (XLSX)", "Buatkan kalender konten [Instagram/TikTok/YouTube] selama 1 bulan untuk brand/akun [Nama Brand/Topik] dalam file XLSX berisi tanggal, kanal, pilar konten, topik, format, penanggung jawab, status, dan target metrik."),
+            ("🎬 Naskah Video Pendek (Reels/TikTok/Shorts)", "Buatkan naskah video berdurasi [30/60] detik tentang [Topik] dengan pengait (hook) kuat di 3 detik pertama, disajikan dalam tabel Waktu | Visual | Narasi/Dialog | Teks Layar | Audio."),
+            ("📰 Siaran Pers (Press Release) (DOCX)", "Susunkan siaran pers resmi untuk acara/peluncuran [Nama Kegiatan/Produk] mengikuti struktur piramida terbalik (judul, subjudul, dateline, lead 5W1H, kutipan narasumber, profil lembaga, kontak) dalam format DOCX."),
+            ("🎨 Brief Kreatif Kampanye / Desain (DOCX)", "Buatkan creative brief untuk proyek [Kampanye/Desain/Video] meliputi latar belakang, sasaran, target audiens, pesan utama, ukuran/format keluaran, referensi visual, dan jadwal."),
+            ("✍️ Penyuntingan Naskah Editorial", "Sunting naskah berikut agar sesuai EYD, mengalir alami tanpa menghilangkan suara penulis, lalu tampilkan daftar perubahan penting beserta alasannya: [Tempel naskah]"),
+            ("📣 Ide Pilar Konten & Hook", "Berikan 10 ide konten dan kalimat pembuka (hook) untuk niche [Bidang/Topik] yang relevan dengan audiens [Target Audiens]."),
+        ]
+
+    if any(k in low for k in ("asn", "pns", "pppk", "tni", "polri", "staf administrasi", "sekretaris", "pekerja sosial")):
+        return (raw or "ASN & Tata Naskah Dinas"), [
+            ("📨 Surat Dinas Resmi (DOCX)", "Buatkan surat dinas resmi dari [Nama Instansi/Dinas] kepada [Jabatan Tujuan] perihal [Pokok Surat] sesuai tata naskah dinas Permendagri 1/2023 dalam format DOCX."),
+            ("📋 Surat Tugas Perjalanan Dinas (DOCX)", "Buatkan Surat Tugas untuk menugaskan [Nama, Pangkat/Golongan, NIP, Jabatan] melaksanakan tugas [Uraian Tugas] di [Tempat] pada tanggal [Tanggal] dalam format DOCX."),
+            ("📝 Nota Dinas Internal (DOCX)", "Susunkan Nota Dinas dari [Jabatan Pengirim] kepada [Jabatan Penerima] mengenai [Hal/Usulan] lengkap dengan dasar, uraian pertimbangan, dan saran tindak lanjut."),
+            ("🗓️ Surat Undangan Rapat Resmi (DOCX)", "Buatkan surat undangan rapat koordinasi tentang [Agenda Rapat] pada hari/tanggal [Waktu], bertempat di [Lokasi], ditujukan kepada [Daftar Peserta]."),
+            ("📑 Telaahan Staf Pimpinan (DOCX)", "Susunkan Telaahan Staf kepada [Pimpinan] mengenai [Permasalahan/Kebijakan] meliputi persoalan, praanggapan, fakta yang memengaruhi, analisis, kesimpulan, dan saran."),
+            ("✅ Periksa & Rapikan Draf Surat Dinas", "Periksa kelengkapan unsur tata naskah dinas, kewenangan penandatangan (a.n./u.b./Plt./Plh.), dan ejaan EYD pada draf surat berikut lalu berikan versi perbaikannya: [Tempel draf surat]"),
+        ]
+
+    if any(k in low for k in ("umkm", "pengusaha", "wirausaha", "business analyst", "konsultan bisnis")):
+        return (raw or "Pengusaha & UMKM"), [
+            ("💰 Proyeksi Arus Kas UMKM (XLSX)", "Buatkan proyeksi arus kas usaha [Nama/Jenis Usaha] selama 6 bulan dalam file XLSX berumus lengkap dengan skenario dasar, pesimis, dan optimis."),
+            ("🧾 Rencana Anggaran Biaya Usaha (XLSX)", "Susunkan Rencana Anggaran Biaya (RAB) pembukaan/pengembangan usaha [Jenis Usaha] dalam file XLSX berumus lengkap."),
+            ("🤝 Surat Penawaran Kerja Sama / Produk (DOCX)", "Buatkan surat penawaran kerja sama/produk dari [Nama Usaha] kepada [Calon Mitra/Klien] lengkap dengan keunggulan produk dan skema harga dalam format DOCX."),
+            ("📜 Perjanjian Kerja Sama Mitra / Supplier (DOCX)", "Susunkan draf Perjanjian Kerja Sama pasokan/distribusi produk antara [Nama Usaha] dan [Nama Mitra] dalam format DOCX."),
+            ("📅 Kalender Konten Promosi UMKM (XLSX)", "Buatkan kalender konten promosi media sosial selama 30 hari untuk usaha [Produk/Jasa UMKM] dalam format XLSX."),
+            ("📘 SOP Operasional Toko / Layanan (DOCX)", "Buatkan SOP pelayanan pelanggan dan operasional harian untuk usaha [Jenis Usaha] dalam format DOCX."),
+        ]
+
+    return None
+
+
 def _get_web_prompt_catalog(profession_raw: str | None, category: str = "prof") -> tuple[str, list[tuple[str, str]]]:
     raw = str(profession_raw or "").strip()
     low = raw.lower()
@@ -292,7 +379,7 @@ def _get_web_prompt_catalog(profession_raw: str | None, category: str = "prof") 
         k in low
         for k in ("dosen", "guru", "pengajar", "akademisi", "pendidik", "lecturer", "peneliti", "kaprodi", "dekan")
     )
-    is_student = any(k in low for k in ("mahasiswa", "mahasiswi", "pelajar", "student"))
+    is_student = any(k in low for k in ("mahasiswa", "mahasiswi", "pelajar", "student", "pascasarjana", "magister", "doktor", "promovendus"))
 
     if category == "auto":
         if is_lecturer and not is_student:
@@ -306,9 +393,18 @@ def _get_web_prompt_catalog(profession_raw: str | None, category: str = "prof") 
                 ("📊 Rekap Absensi & Nilai", "Setiap ada perubahan data di Sheet [Rekap Nilai/Absensi], hitung ringkasan ketuntasan dan kirim notifikasi ke Telegram."),
                 ("📌 Notifikasi Pengumuman", "Pantau halaman/RSS [Pengumuman Kampus/Lembaga], deteksi item baru, ringkas isinya, dan kirim ke Telegram."),
                 ("🗂️ Backup Catatan Kuliah", "Setiap akhir pekan, rangkum catatan/log penting dari [Folder/Sheet] menjadi ringkasan mingguan dan kirim ke Telegram."),
+                ("🧪 Susun Lembar Evaluasi & Soal Uji AI (XLSX)", "Susunkan lembar evaluasi dan 8 soal uji (Normal, Data kurang, Jebakan fakta, Melewati batas, Instruksi terselubung, Salah skill, Format file) untuk menguji skill [Nama Skill/Chatbot] lengkap dengan ekspektasi jawaban, rubrik skor 0–2, dan rumus rekap kelulusan dalam format XLSX."),
+                ("🤖 Rancang Alur Otomatisasi & Agen AI (DOCX)", "Rancang arsitektur otomatisasi untuk proses [Nama Pekerjaan Berulang] menggunakan [n8n/Google Sheets/Telegram] lengkap dengan tabel Langkah | Pelaku | Masukan | Keluaran | Pemeriksaan | Penanganan Gagal, pengaman Human-in-the-Loop, dan skenario pengujian dalam format DOCX."),
+                ("✨ Perbaiki & Optimasi Prompt", "Audit dan perbaiki prompt berikut menggunakan 6 unsur prompt efektif (Tujuan, Konteks, Bahan berpemisah, Batasan, Format, Contoh), tampilkan masalah prompt asli, versi perbaikan siap salin, dan alasan perubahannya: [Tempel prompt asli]"),
+                ("🔎 Verifikasi Fakta & Audit Referensi (DOCX)", "Periksa kebenaran klaim, angka, dan referensi ilmiah/peraturan pada teks berikut dengan memisahkan fakta dan opini, menyusun tabel Klaim | Status | Bukti | Sumber & Tanggal | Catatan, serta menandai bagian yang belum dapat diverifikasi: [Tempel teks]"),
                 ("🔔 Pengingat Deadline Tridarma", "Cek tenggat [BKD/RPS/Hibah/Seminar] dari kalender atau sheet setiap [Senin 07.30 WIT] dan kirim pengingat ke Telegram."),
             ]
         return (raw or "Umum & Mahasiswa"), [
+        ("📑 Proposal Skripsi / Tesis / Disertasi (DOCX)", "Buatkan draf proposal [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] bidang [Program Studi] lengkap dengan Bab I Pendahuluan, Bab II Tinjauan Pustaka, dan Bab III Metodologi Penelitian dalam format DOCX."),
+        ("📘 Penyusunan Bab Naskah Akademik (DOCX)", "Susunkan draf [Bab I/Bab II/Bab III/Bab IV/Bab V] [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] dengan pendekatan [Kuantitatif/Kualitatif/R&D] dalam format DOCX."),
+        ("📊 Matriks Keselarasan Penelitian (XLSX)", "Buatkan matriks keselarasan penelitian [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] dalam file XLSX berisi kolom Rumusan Masalah, Tujuan, Hipotesis, Variabel/Indikator, Instrumen, dan Teknik Analisis."),
+        ("🎤 Slide Seminar Proposal / Sidang (PPTX)", "Susunkan slide presentasi [Seminar Proposal/Seminar Hasil/Sidang Akhir] untuk [Skripsi/Tesis/Disertasi] berjudul [Judul Penelitian] sebanyak [12] slide dalam format PPTX."),
+        ("🔍 Audit Bab & Simulasi Pertanyaan Penguji", "Periksa keselarasan logika dan metodologi pada draf [Bab/Proposal] berikut, tampilkan tabel perbaikan, serta berikan 10 pertanyaan kritis penguji sidang: [Tempel draf]"),
             ("🗓️ Pengingat Jadwal Kuliah", "Setiap hari pukul [07.00 WIT], ambil jadwal kuliah & praktikum hari ini dari [Google Calendar/Sheet] dan kirim ke Telegram."),
             ("⏰ Pengingat Deadline Tugas", "Cek daftar tugas & tenggat di [Google Sheets/Notion/Calendar] tiap [08.00 WIT] dan kirim pengingat prioritas ke Telegram."),
             ("🔬 Pantau Topik Skripsi/Riset", "Ambil artikel/berita terbaru tentang [Topik Skripsi/AI/Web] dari RSS, rangkum poin pentingnya, dan kirim ke Telegram tiap [Senin 08.30 WIT]."),
@@ -321,8 +417,15 @@ def _get_web_prompt_catalog(profession_raw: str | None, category: str = "prof") 
             ("📝 Ringkasan Materi Mingguan", "Setiap [Minggu 16.00 WIT], rangkum poin utama catatan [Mata Kuliah] dari [Sumber] dan kirimkan ke Telegram untuk review."),
         ]
 
+    specialized = _get_specialized_profession_prompts(raw)
+    if specialized is not None:
+        return specialized
+
     if is_lecturer and not is_student:
         return (raw or "Dosen & Peneliti"), [
+            ("📑 Proposal Hibah Penelitian BIMA (DOCX)", "Susun kerangka dan draf proposal penelitian hibah BIMA skema [PDP/Fundamental/Terapan] berjudul [Judul Penelitian] (TKT [Awal] ke [Target]) lengkap dengan pendahuluan, kebaruan, peta jalan, metode, dan jadwal dalam format DOCX."),
+            ("💰 RAB Penelitian BIMA Berumus (XLSX)", "Buatkan Rencana Anggaran Biaya (RAB) penelitian skema [Nama Skema] plafon [Rp50 juta/Rp150 juta] sesuai komponen panduan BIMA (bahan, pengumpulan data, analisis, sewa alat, pelaporan/luaran) dalam file XLSX berumus."),
+            ("📝 Aplikasi Ujian UTS/UAS (GAS + Sheet)", "[prompt] Buatkan aplikasi ujian [UTS/UAS] online mata kuliah [Nama MK] menggunakan Google Apps Script (Code.gs dan Index.html) dengan database Google Sheets (Peserta, Bank_Soal, Hasil_Ujian), login NIM & password, navigasi soal satu per satu, timer [Durasi] menit auto-submit, hitung nilai otomatis di server, serta [Jumlah] soal berbasis CPMK & Taksonomi Bloom. [/prompt]"),
             ("📐 RPS Berbasis OBE", "Susun RPS OBE mata kuliah [Nama MK] ([SKS] SKS) lengkap dengan CPL, CPMK, Sub-CPMK, bobot asesmen, dan rencana 16 minggu."),
             ("🧪 Modul Praktikum", "Buat panduan praktikum [Topik/Stack] meliputi tujuan, persiapan alat/lingkungan, langkah uji coba, studi kasus, dan tugas latihan."),
             ("📝 Soal & Rubrik Nilai", "Buatkan [Jumlah] soal [UTS/UAS/Kuis] bertingkat untuk [Topik] beserta kunci/pembahasan dan rubrik penilaian terukur."),
@@ -379,6 +482,10 @@ def handle_web_chat_command(
     arg1 = parts[1].strip() if len(parts) > 1 else ""
     arg2 = parts[2].strip() if len(parts) > 2 else ""
     rest = text[len(parts[0]):].strip()
+
+    if cmd in {"/skill", "/skills"}:
+        from app.services.academic_skill_router import format_available_skills_text
+        return {"handled": True, "reply": format_available_skills_text(is_html=False), "actions": []}
 
     if cmd in {"/menu", "/help", "/start"}:
         return {
@@ -712,13 +819,13 @@ def _match_document_format(text: str) -> str | None:
         (r"\bdoc\b", "doc"),
         (r"\b(xlsx|excel)\b", "xlsx"),
         (r"\bxls\b", "xls"),
-        (r"\b(pptx|ppt|powerpoint|power\s*point)\b", "pptx"),
+        (r"\b(pptx|ppt|powerpoint|pitch\s+deck|power\s*point)\b", "pptx"),
         (r"\bmarkdown\b|\bmd\b", "md"),
         (r"\btxt\b|\btext\b", "txt"),
         (r"\bjpeg\b", "jpeg"),
         (r"\bjpg\b", "jpg"),
         (r"\bpng\b", "png"),
-        (r"\b(presentasi|slide|salindia)\b", "pptx"),
+        (r"\b(presentasi|slide|salindia)(?:nya)?\b", "pptx"),
         (r"\bspreadsheet\b", "xlsx"),
     ]
     for pattern, file_format in formats:
@@ -735,19 +842,41 @@ def _detect_export_request(low_text: str) -> str | None:
 
 
 def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
-    """Pilih unggahan terbaru milik user saat pesan web chat merujuk file/gambar/audio."""
-    reference = re.search(
-        r"\b(draft|draf|dokumen|berkas|file|lampiran|unggahan|upload|"
-        r"diunggah|terunggah|gambar|foto|image|photo|screenshot|tangkapan|ilustrasi|diagram|grafik|bagan|"
-        r"audio|suara|rekaman|voice|mp3|wav|m4a|ogg|webm|transkrip|"
-        r"review|reviu|ulas(?:an)?|koreksi|periksa|cek|analisis|analisa|ringkas(?:an)?|rangkum(?:an)?|"
-        r"baca|bedah|evaluasi|revisi|perbaiki|parafrase|terjemah(?:kan)?|skripsi|proposal|tesis|disertasi|"
-        r"makalah|naskah|jurnal|laporan|excel|spreadsheet|presentasi|slide)\b",
-        str(message or ""),
+    """Pilih unggahan terbaru milik user HANYA jika pesan benar-benar merujuk lampiran/file unggahan."""
+    msg_clean = str(message or "").strip()
+    if not msg_clean:
+        return None
+
+    explicit_upload_ref = re.search(
+        r"\b(lampiran|terlampir|unggahan|upload|diunggah|terunggah|"
+        r"file\s+(?:ini|tadi|tersebut|di\s*atas|saya|aku)|"
+        r"dokumen\s+(?:ini|tadi|tersebut|di\s*atas|saya|aku)|"
+        r"gambar\s+(?:ini|tadi|tersebut|di\s*atas)|"
+        r"foto\s+(?:ini|tadi|tersebut|di\s*atas)|"
+        r"screenshot|tangkapan\s+layar|"
+        r"audio\s+(?:ini|tadi|tersebut)|rekaman\s+(?:ini|tadi|tersebut)|voice\s*note|transkrip)\b",
+        msg_clean,
         flags=re.IGNORECASE,
     )
-    if not reference:
-        return None
+    if not explicit_upload_ref:
+        is_new_creation = bool(
+            re.match(
+                r"^\s*(?:tolong\s+|coba\s+|silakan\s+|bantu\s+)?"
+                r"(?:buat(?:kan)?|bikin(?:kan)?|susun(?:kan)?|siapkan|hasilkan|tulis(?:kan|lah)?|ekspor|export|cetak)\b",
+                msg_clean,
+                flags=re.IGNORECASE,
+            )
+        )
+        if is_new_creation:
+            return None
+        review_target = re.search(
+            r"\b(review|reviu|ulas(?:an)?|koreksi|periksa|audit|bedah|parafrase)\s+"
+            r"(?:draft|draf|skripsi|proposal|tesis|disertasi|makalah|naskah|jurnal|laporan|file|dokumen|berkas)\b",
+            msg_clean,
+            flags=re.IGNORECASE,
+        )
+        if not review_target:
+            return None
     try:
         from app.services.workspace_service import list_files, read_file, WorkspaceError
 
@@ -782,82 +911,6 @@ def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
     except Exception:
         return None
     return None
-
-
-def detect_document_request(message: str) -> tuple[str, str] | None:
-    """Deteksi permintaan pembuatan dokumen dan format output (identik dengan bot Telegram)."""
-    value = str(message or "").strip()
-    if not value:
-        return None
-
-    intent = re.search(
-        r"\b(buat(?:kan)?|bikin|susun|siapkan|hasilkan|jadikan(?:kan)?|"
-        r"jadi(?:kan)?|ekspor|export|convert|konversi|ubah(?:kan)?|"
-        r"simpan(?:kan)?|review|reviu|ulas|analisis|analisa|ringkas|rangkum|koreksi|evaluasi|bedah|rekap|tulis(?:kan)?|"
-        r"tambah(?:kan)?|sisip(?:kan)?|lengkapi|perbaiki|revisi|update|perbarui|masukkan|sertakan)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-    document = re.search(
-        r"\b(dokumen|laporan|surat|proposal|makalah|"
-        r"artikel|notulen|resume|cv|daftar|tabel|"
-        r"presentasi|slide|spreadsheet|brosur|file|berkas)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-    format_only = re.search(
-        r"\b(chat di atas|isi chat|jawaban (?:di )?atas|hasil (?:di )?atas|"
-        r"dokumen (?:di )?atas|file (?:di )?atas|makalah (?:di )?atas|laporan (?:di )?atas|proposal (?:di )?atas|"
-        r"percakapan (?:di )?atas|balasan (?:di )?atas)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-    explicit_format = re.search(
-        r"\b(pdf|docx|word|doc|xlsx|excel|xls|pptx|powerpoint|power\s*point|ppt|markdown|md|txt|jpeg|jpg|png)\b",
-        value,
-        flags=re.IGNORECASE,
-    )
-
-    pure_export = bool(explicit_format) and is_pure_export_command(value)
-    if not pure_export and (not intent or not (document or format_only or explicit_format)):
-        return None
-
-    if re.match(r"^\s*(cara|bagaimana|tutorial|langkah)", value, flags=re.IGNORECASE):
-        return None
-
-    if not explicit_format and not format_only:
-        explicit_file_verb = re.search(
-            r"\b(buat(?:kan)?|bikin|susun|siapkan|hasilkan|simpan(?:kan)?|ekspor|export)\b",
-            value,
-            flags=re.IGNORECASE,
-        )
-        explicit_file_noun = re.search(
-            r"\b(file|berkas|dokumen|presentasi|slide|salindia|spreadsheet)\b",
-            value,
-            flags=re.IGNORECASE,
-        )
-        if not (explicit_file_verb and explicit_file_noun):
-            return None
-
-    selected_format = _match_document_format(value) or "docx"
-
-    explicit_title = re.search(r"\bjudul\s*:\s*(.+)", value, flags=re.IGNORECASE)
-    from app.services.document_title_helper import extract_title_from_prompt
-
-    prompt_topic = None if pure_export else extract_title_from_prompt(value)
-    if explicit_title:
-        title = explicit_title.group(1).strip().splitlines()[0][:100]
-    elif prompt_topic:
-        title = prompt_topic
-    elif document:
-        title_match = document.group(1)
-        title = title_match.capitalize()
-        if title.lower() in {"dokumen", "file", "berkas"}:
-            title = "Dokumen_AI"
-    else:
-        title = "Jawaban_Chat"
-
-    return selected_format, title
 
 
 def _infer_smart_filename(content: str, fmt: str) -> tuple[str, str]:
@@ -944,3 +997,7 @@ def try_export_last_assistant_message(
         "answer": f"✅ Dokumen berhasil dibuat dalam format {fmt.upper()}{tpl_note}:\n📄 {smart_filename}\nID File: {file_id}",
         "actions": actions,
     }
+
+
+detect_document_request = _detect_export_request
+_detect_document_request = _detect_export_request

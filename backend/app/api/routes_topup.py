@@ -128,6 +128,13 @@ class PlanCreateRequest(BaseModel):
     token_amount: int = Field(gt=0)
     daily_token_limit: int = Field(gt=0)
     duration_days: int = Field(ge=1, le=365)
+    memory_limit: int = Field(default=10, ge=1, le=1000)
+    max_rag_files: int = Field(default=5, ge=1, le=100)
+    max_upload_mb: int = Field(default=10, ge=1, le=200)
+    max_automations: int = Field(default=0, ge=0, le=100)
+    telegram_access: bool = True
+    badge_label: str = Field(default="", max_length=40)
+    features_summary: str = Field(default="", max_length=1000)
     max_users: int | None = Field(default=10, ge=1)
     sort_order: int = Field(default=0, ge=0)
     is_active: bool = True
@@ -140,6 +147,13 @@ class PlanUpdateRequest(BaseModel):
     token_amount: int | None = Field(default=None, gt=0)
     daily_token_limit: int | None = Field(default=None, gt=0)
     duration_days: int | None = Field(default=None, ge=1, le=365)
+    memory_limit: int | None = Field(default=None, ge=1, le=1000)
+    max_rag_files: int | None = Field(default=None, ge=1, le=100)
+    max_upload_mb: int | None = Field(default=None, ge=1, le=200)
+    max_automations: int | None = Field(default=None, ge=0, le=100)
+    telegram_access: bool | None = None
+    badge_label: str | None = Field(default=None, max_length=40)
+    features_summary: str | None = Field(default=None, max_length=1000)
     max_users: int | None = Field(default=None, ge=1)
     sort_order: int | None = Field(default=None, ge=0)
     is_active: bool | None = None
@@ -160,6 +174,13 @@ def admin_plan_data(db: Session, plan: SubscriptionPlan) -> dict:
         "token_amount": int(plan.token_amount),
         "daily_token_limit": int(plan.daily_token_limit),
         "duration_days": int(plan.duration_days),
+        "memory_limit": int(getattr(plan, "memory_limit", 10) or 10),
+        "max_rag_files": int(getattr(plan, "max_rag_files", 5) or 5),
+        "max_upload_mb": int(getattr(plan, "max_upload_mb", 10) or 10),
+        "max_automations": int(getattr(plan, "max_automations", 0) or 0),
+        "telegram_access": bool(getattr(plan, "telegram_access", True)),
+        "badge_label": str(getattr(plan, "badge_label", "") or ""),
+        "features_summary": str(getattr(plan, "features_summary", "") or ""),
         "max_users": max_users,
         "active_users": active_users,
         "available_slots": (
@@ -281,6 +302,16 @@ def update_admin_package(
     for field, value in changes.items():
         setattr(plan, field, value)
 
+    if "daily_token_limit" in changes:
+        db.query(UserSubscription).filter(
+            UserSubscription.plan_id == plan.id,
+            UserSubscription.status == "active",
+            UserSubscription.current_period_end > wit_now(),
+        ).update(
+            {"daily_token_limit": int(plan.daily_token_limit)},
+            synchronize_session=False,
+        )
+
     try:
         db.commit()
         db.refresh(plan)
@@ -292,6 +323,50 @@ def update_admin_package(
     except Exception:
         db.rollback()
         raise
+
+
+@router.post("/admin/packages/{code}/sync-subscribers")
+def sync_package_to_active_subscribers(
+    code: str,
+    admin: User = Depends(require_topup_admin),
+    db: Session = Depends(get_db),
+):
+    """Sinkronkan batas harian dan kuota paket standar ke seluruh pelanggan aktif paket ini."""
+    from datetime import datetime
+    from app.models.subscription import UserSubscription
+
+    plan = (
+        db.query(SubscriptionPlan)
+        .filter(SubscriptionPlan.code == code)
+        .first()
+    )
+    if plan is None:
+        raise HTTPException(status_code=404, detail="Paket tidak ditemukan.")
+
+    now_utc = datetime.utcnow()
+    active_subs = (
+        db.query(UserSubscription)
+        .filter(
+            UserSubscription.plan_id == plan.id,
+            UserSubscription.status == "active",
+            UserSubscription.current_period_end > now_utc,
+        )
+        .all()
+    )
+
+    for sub in active_subs:
+        sub.daily_token_limit = int(plan.daily_token_limit)
+
+    db.commit()
+    return {
+        "ok": True,
+        "updated_count": len(active_subs),
+        "message": (
+            f"Standar kuota paket {plan.name} (batas harian {int(plan.daily_token_limit):,} token, "
+            f"{int(getattr(plan, 'memory_limit', 10) or 10)} memori, {int(getattr(plan, 'max_rag_files', 5) or 5)} dok RAG) "
+            f"berhasil disinkronkan ke {len(active_subs)} pelanggan aktif."
+        ),
+    }
 
 
 @router.post("/admin/packages/{code}/qris")
@@ -422,10 +497,18 @@ def get_packages(db: Session = Depends(get_db)):
         packages.append({
             "code": plan.code,
             "name": plan.name,
+            "description": plan.description or "",
             "amount_idr": int(plan.price_idr),
             "token_amount": int(plan.token_amount),
             "daily_token_limit": int(plan.daily_token_limit),
             "duration_days": int(plan.duration_days),
+            "memory_limit": int(getattr(plan, "memory_limit", 10) or 10),
+            "max_rag_files": int(getattr(plan, "max_rag_files", 5) or 5),
+            "max_upload_mb": int(getattr(plan, "max_upload_mb", 10) or 10),
+            "max_automations": int(getattr(plan, "max_automations", 0) or 0),
+            "telegram_access": bool(getattr(plan, "telegram_access", True)),
+            "badge_label": str(getattr(plan, "badge_label", "") or ""),
+            "features_summary": str(getattr(plan, "features_summary", "") or ""),
             "max_users": max_users,
             "active_users": active_users,
             "available_slots": (
@@ -540,14 +623,27 @@ async def create_topup_request(
         db.commit()
         db.refresh(item)
 
+        auto_outcome: dict | None = None
         try:
-            await notify_admin_new_topup(user, plan, item)
+            from app.services.topup_auto_verifier import run_auto_topup_verification
+            auto_outcome = await run_auto_topup_verification(db=db, user=user, plan=plan, item=item)
         except Exception:
-            # Kegagalan Telegram tidak boleh membatalkan pengajuan Top Up.
-            pass
+            auto_outcome = None
 
+        if not (isinstance(auto_outcome, dict) and auto_outcome.get("handled")):
+            try:
+                await notify_admin_new_topup(user, plan, item)
+            except Exception:
+                pass
+
+        db.refresh(item)
+        response_msg = (
+            str(auto_outcome.get("message"))
+            if isinstance(auto_outcome, dict) and auto_outcome.get("message")
+            else "Pengajuan Top Up berhasil dikirim dan menunggu verifikasi admin."
+        )
         return {
-            "message": "Pengajuan Top Up berhasil dikirim dan menunggu verifikasi admin.",
+            "message": response_msg,
             "request": request_data(item),
         }
 
@@ -1274,6 +1370,65 @@ async def omai_pay_telegram_webhook(
                 })
                 return {"ok": True, "command": "setquota"}
 
+            if text_msg.startswith("/autoverify"):
+                import os as _os
+                enabled = (_os.getenv("TOPUP_AUTO_VERIFY_ENABLED") or "true").strip().lower() in {"1", "true", "yes", "on"}
+                auto_app = (_os.getenv("TOPUP_AUTO_APPROVE_ENABLED") or "true").strip().lower() in {"1", "true", "yes", "on"}
+                status_ai = "AKTIF" if enabled else "NONAKTIF"
+                status_dec = "AKTIF" if auto_app else "HANYA PRA-VALIDASI"
+                min_c = (_os.getenv("TOPUP_MIN_CONFIDENCE") or "0.85").strip()
+                v_model = (_os.getenv("OPENAI_VISION_MODEL") or _os.getenv("OPENROUTER_VISION_MODEL") or "-").strip()
+                auto_ok_cnt = int(
+                    db.query(func.count(TopUpRequest.id))
+                    .filter(TopUpRequest.status == "approved", TopUpRequest.admin_note.ilike("%[AUTO-APPROVED%"))
+                    .scalar() or 0
+                )
+                auto_rej_cnt = int(
+                    db.query(func.count(TopUpRequest.id))
+                    .filter(TopUpRequest.status == "rejected", TopUpRequest.admin_note.ilike("%[AUTO-REJECTED%"))
+                    .scalar() or 0
+                )
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": (
+                        "🤖 <b>STATUS AUTO-VERIFIER OMAI PAY</b>\n\n"
+                        f"• Verifikasi AI: <b>{status_ai}</b>\n"
+                        f"• Keputusan Otomatis: <b>{status_dec}</b>\n"
+                        f"• Model Vision: <code>{html.escape(v_model)}</code>\n"
+                        f"• Ambang Confidence: <b>{html.escape(min_c)}</b>\n"
+                        f"• Disetujui Otomatis: <b>{auto_ok_cnt}</b> transaksi\n"
+                        f"• Ditolak Otomatis: <b>{auto_rej_cnt}</b> transaksi\n\n"
+                        "Gunakan <code>/verify</code> untuk memproses ulang seluruh antrean pending."
+                    ),
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "autoverify"}
+
+            if text_msg.startswith("/verify"):
+                from app.services.topup_auto_verifier import run_auto_topup_verification
+                parts_v = text_msg.split(maxsplit=1)
+                target_id = parts_v[1].strip() if len(parts_v) == 2 else ""
+                q_pend = (
+                    db.query(TopUpRequest, User)
+                    .join(User, User.id == TopUpRequest.user_id)
+                    .filter(TopUpRequest.status == "pending")
+                )
+                if target_id:
+                    q_pend = q_pend.filter(TopUpRequest.id == target_id)
+                pending_list = q_pend.order_by(TopUpRequest.created_at.asc()).limit(10).all()
+                if not pending_list:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": chat_id,
+                        "text": "ℹ️ Tidak ada pengajuan Top Up pending yang ditemukan untuk diverifikasi.",
+                    })
+                    return {"ok": True, "command": "verify", "count": 0}
+                for req_obj, usr_obj in pending_list:
+                    c_code = PLAN_CODE_ALIASES.get(req_obj.package_code.strip().lower(), req_obj.package_code.strip().lower())
+                    pln_obj = db.query(SubscriptionPlan).filter(SubscriptionPlan.code == c_code).first()
+                    if pln_obj:
+                        await run_auto_topup_verification(db=db, user=usr_obj, plan=pln_obj, item=req_obj)
+                return {"ok": True, "command": "verify", "count": len(pending_list)}
+
             if text_msg.startswith("/start"):
                 pending_total = (
                     db.query(func.count(TopUpRequest.id))
@@ -1283,12 +1438,14 @@ async def omai_pay_telegram_webhook(
                 await _tg_call(client, "sendMessage", {
                     "chat_id": chat_id,
                     "text": (
-                        "💳 <b>OMAI Pay Admin Bot Aktif</b>\n\n"
+                        "💳 <b>OMAI Pay Admin Bot Aktif (Mode Verifikasi Otomatis)</b>\n\n"
                         f"Chat ID Admin: <code>{html.escape(chat_id)}</code>\n"
                         f"Antrean Top Up Pending: <b>{int(pending_total)}</b>\n\n"
-                        "Setiap pengajuan Top Up baru akan masuk ke sini lengkap dengan tombol "
-                        "<b>✅ Setujui Top Up</b> dan <b>❌ Tolak</b>.\n"
-                        "Ketik /pending untuk antrean pending atau /rekap untuk rekap keuangan harian."
+                        "Setiap bukti Top Up baru diverifikasi otomatis oleh AI (nominal, status, waktu, dan anti-duplikat).\n"
+                        "• Bukti valid langsung disetujui &amp; saldo ditambahkan.\n"
+                        "• Bukti tidak valid ditolak otomatis.\n"
+                        "• Bukti meragukan dikirim ke sini dengan tombol tinjauan manual.\n\n"
+                        "Perintah: /autoverify | /verify | /pending | /rekap"
                     ),
                     "parse_mode": "HTML",
                 })

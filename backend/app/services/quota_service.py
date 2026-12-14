@@ -15,13 +15,13 @@ WIT = ZoneInfo("Asia/Jayapura")
 
 # Batas harian paket, termasuk kode paket lama.
 DAILY_PACKAGE_LIMITS = {
-    "starter": 50000,
-    "basic": 50000,
-    "regular": 50000,
-    "pro": 50000,
+    "starter": 75000,
+    "basic": 75000,
+    "regular": 100000,
+    "pro": 100000,
     "professional": 150000,
     "premium": 150000,
-    "business": 150000,
+    "business": 200000,
 }
 
 
@@ -82,16 +82,13 @@ def effective_daily_token_limit(db: Session, user: User) -> int | None:
     if latest_sub is not None and latest_sub.status == "reset_zero":
         return 0
 
-    # Kebijakan berbasis peran: Admin & Dosen mendapat kuota prioritas default
+    # Hanya Admin yang mendapat kuota default tanpa paket langganan
     role_val = (user.role or "").strip().lower()
-    prof_val = (user.profession or "").strip().lower()
-    if role_val == "admin" or prof_val == "dosen":
+    if role_val == "admin":
         return 250000
-    if prof_val == "mahasiswa":
-        return 75000
 
-    # Pengguna umum tanpa langganan aktif memakai paket Starter.
-    return DAILY_PACKAGE_LIMITS["starter"]
+    # Pengguna baru / tanpa paket aktif belum mendapat kuota harian sebelum Top Up.
+    return 0
 
 
 def daily_token_usage(db: Session, user: User) -> tuple[int | None, int]:

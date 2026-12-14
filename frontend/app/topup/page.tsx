@@ -11,10 +11,18 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 type Package = {
   code: string;
   name: string;
+  description?: string;
   amount_idr: number;
   token_amount: number;
   daily_token_limit: number;
   duration_days: number;
+  memory_limit?: number;
+  max_rag_files?: number;
+  max_upload_mb?: number;
+  max_automations?: number;
+  telegram_access?: boolean;
+  badge_label?: string;
+  features_summary?: string;
   max_users: number | null;
   active_users: number;
   available_slots: number | null;
@@ -197,14 +205,14 @@ export default function TopUpPage() {
 
   if (loading || !token || !user) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-gray-950 text-gray-400">
+      <main className="flex min-h-[100dvh] items-center justify-center bg-gray-950 text-gray-400">
         Memuat…
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen overflow-x-hidden bg-gray-950 px-4 py-8 text-gray-100">
+    <main className="min-h-[100dvh] overflow-x-hidden bg-gray-950 px-4 py-8 text-gray-100">
       <div className="mx-auto max-w-4xl">
         <div className="mb-8 flex items-center justify-between gap-3">
           <div>
@@ -251,7 +259,14 @@ export default function TopUpPage() {
                     : "border-gray-700 bg-gray-900 hover:border-gray-500"
                 }`}
               >
-                <p className="font-semibold">{item.name}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-semibold">{item.name}</p>
+                  {item.badge_label && (
+                    <span className="rounded bg-blue-950/90 px-2 py-0.5 text-[11px] font-medium text-blue-300 border border-blue-800/60">
+                      {item.badge_label}
+                    </span>
+                  )}
+                </div>
                 <p className="mt-2 text-xl font-bold text-white">
                   {rupiah(item.amount_idr)}
                 </p>
@@ -264,6 +279,14 @@ export default function TopUpPage() {
                 <p className="mt-1 text-xs text-gray-400">
                   Masa aktif: {item.duration_days} hari
                 </p>
+                <p className="mt-1 text-xs text-emerald-300">
+                  Memori didapat: {(item.memory_limit ?? 10).toLocaleString("id-ID")} memori permanen
+                </p>
+                {item.features_summary && (
+                  <p className="mt-1.5 text-xs text-gray-300">
+                    {item.features_summary}
+                  </p>
+                )}
                 <p className="mt-1 text-xs text-gray-400">
                   {item.max_users === null
                     ? `Pengguna aktif: ${item.active_users} · Tanpa batas kapasitas`

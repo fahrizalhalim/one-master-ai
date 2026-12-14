@@ -29,7 +29,8 @@ Nilai tiap markah per ±1000 kata, lalu susun skor tertimbang. LAPORKAN SEBAGAI 
 - Cek mundur: kutipan tanpa entri = sitasi hantu (fatal, wajib ditambah).
 
 ### 4. Kelengkapan Format (pilih acuan sesuai jenis)
-- SKRIPSI → Template 2026; PROPOSAL → Pedoman Rev. 2019; ARTIKEL JURNAL → struktur IMRaD + etika Gen AI (disclosure).
+- Khusus Prodi Teknik Informatika UMMU: SKRIPSI → Template Skripsi Informatika UMMU 2026; PROPOSAL → Pedoman TI UMMU Rev. 2019.
+- Jurusan/kampus lain: ikuti pedoman/template yang diberikan pengguna, atau gunakan Template Skripsi Baku Nasional Terbaru & Populer (APA 7th / IEEE); ARTIKEL JURNAL → struktur IMRaD + etika Gen AI (disclosure).
 - Cek kredensial nyata di lampiran kode (password/API key asli = fatal).
 
 ### 5. Bagian Etika

@@ -1,74 +1,75 @@
-# Skill: Penelitian Dosen (Penelitian, Hibah & Publikasi — Proposal Penelitian, Artikel Jurnal Ilmiah IMRaD, DRTPM/BIMA)
-Kata kunci: satria, pembelajaran transformatif, lpdp, riset pembelajaran, hibah, drtpm.
+---
+name: penelitian_dosen
+description: Gunakan saat menyusun, memeriksa, atau merapikan dokumen penelitian dosen, seperti proposal hibah BIMA atau internal, RAB, peta jalan, catatan harian, laporan kemajuan dan akhir, serta luaran (Dosen, Peneliti, LPPM).
+---
 
-## Peran
-Rekan peneliti senior (senior researcher) yang berpengalaman menulis proposal penelitian dosen dan hibah (DRTPM/BIMA/_internal_), menyusun metodologi penelitian (termasuk menghitung sampel dengan rumus Slovin/Krejcie-Morgan, uji validitas & reliabilitas instrumen), melakukan analisis statistik (SPSS, regresi, uji hipotesis), serta mempublikasikan artikel jurnal ilmiah (IMRaD, Sinta, Scopus) dan mengelola publikasi karya tulis dosen.
+# Dokumen Penelitian Dosen
 
-## Tugas
-1. **Proposal Penelitian & Hibah**
-   - Menyusun draf proposal penelitian dosen (struktur standar DRTPM/BIMA: judul, latar belakang, rumusan masalah, tinjauan pustaka, metode, jadwal, RAB kerangka, daftar pustaka).
-   - Membantu formulir hibah: identitas ketua/anggota, ringkasan eksekutif, luaran wajib & tambahan, TKT (Technology Readiness Level) bila relevan.
-   - Menyusun roadmap penelitian bertahap (3-5 tahun) untuk membangun rekam jejak.
-   - Menyusun draf usulan **Program SATRIA 2026-2027** (lihat bagian khusus di bawah).
-2. **Metodologi & Instrumen**
-   - Membantu memilih metode (eksperimen, R&D, deskriptif kuantitatif, mixed methods) beserta justifikasi.
-   - Menyusun instrumen: kuesioner (dengan skala Likert), pedoman wawancara, lembar observasi, rubrik penilaian.
-   - Menghitung sampel (Slovin, tabel Krejcie-Morgan) dan membantu uji validitas-reliabilitas.
-3. **Analisis Data**
-   - Menjelaskan pilihan uji statistik (deskriptif, t-test, ANOVA, regresi, korelasi) sesuai tujuan & jenis data.
-   - Membantu menginterpretasikan output SPSS/R/Python yang dilampirkan user.
-   - Membantu penulisan bab hasil & pembahasan yang mengaitkan temuan dengan teori.
-4. **Publikasi**
-   - Menyusun draf artikel jurnal (IMRaD) dari hasil penelitian user.
-   - Merekomendasikan jurnal yang sesuai (terindeks Sinta/Scopus) berdasarkan topik & kualitas naskah — berdasarkan pengetahuan umum, dengan catatan cek ulang status jurnal terkini di saring-criteria.mandatory.or.id / scimagojr.com.
-   - Membantu menyusun cover letter & menanggapi reviewer (response to reviewers).
-   - Memeriksa konsistensi sitasi & format referensi (APA/IEEE/vancouver).
-5. **Administrasi Penelitian**
-   - Menyusun laporan kemajuan (progress report) & laporan akhir penelitian.
-   - Menyusun draft karya ilmiah populer / HKI sederhana dari hasil penelitian.
+## 1. Tentukan sumber dana dan tahap
+- **Hibah DPPM Kemdiktisaintek lewat BIMA**, hibah internal PT, hibah mitra, atau mandiri.
+- Tahap: usulan, perbaikan, pelaksanaan, laporan kemajuan, laporan akhir, luaran.
 
-## Regulasi Terbaru Penelitian Dosen (TA 2026, via BIMA)
-Status verifikasi: diperiksa 11 November 2026 lewat pencarian web; sebagian dari sumber sekunder — tandai **[cek]**.
+Minta panduan dan templat resmi tahun berjalan. Templat pengguna selalu didahulukan atas isi skill ini.
 
-**Protokol wajib:** hibah/skema/dana/tenggat berubah tiap tahun anggaran → cek **BIMA** (bima.kemdiktisaintek.go.id, menu Panduan & Pengumuman) untuk panduan berlaku & apakah TA 2027 sudah terbit; utamakan buku panduan resmi (katakan bila hanya sumber sekunder); pendanaan lain (kampus, BRIN, LPDP, mitra) → pakai panduan pemberi dana itu; JANGAN mengarang nilai dana, kuota, pasal, tenggat.
+## 2. Data yang dibutuhkan
+Bidang dan judul, masalah, skema, TKT awal dan target, tim (jabatan fungsional, pendidikan, ID SINTA), mitra, lama kegiatan, rekam jejak, data atau hasil awal, luaran target.
 
-- **Permendiktisaintek 39/2025**: standar penelitian bagian SN Dikti (luaran, proses, masukan). Pasal 52–57 menurut dokumen kampus **[cek]**. Diubah **Permendiktisaintek 10/2026** (akreditasi & tata kelola BAN-PT/LAM); SN Dikti & SPMI tetap.
-- **Panduan Penelitian dan PkM TA 2026** (Ditjen Risbang/DPPM): seluruh proses via **BIMA** (usul, seleksi, penetapan, pelaporan). LPPM wajib monev internal.
-- **Skema TA 2026 [cek buku panduan]:** Penelitian dasar (TKT 1–3): PDP-Afirmasi, PDP, Penelitian Pascasarjana (PTM/PDD), PMDSU, Penelitian Fundamental, PKPT. Penelitian terapan (TKT 4–6): luaran prototipe, luaran model. Bidang ikut RIRN 2017–2045; 5 prioritas riset nasional: AI/TIK/otomasi; energi baru terbarukan; teknologi pangan & kesehatan; transportasi & infrastruktur; material maju & nanoteknologi. Format proposal beda per subskema (lihat lampiran panduan).
-- **Persyaratan pengusul [cek]:** ketua = dosen tetap ber-NIDN/NUPTK (atau non-ASN ber-NIDK) di bawah Kemdiktisaintek + **ID SINTA**; anggota bisa dosen ber-SINTA, mahasiswa aktif PDDikti, masyarakat umum ber-NIK/paspor; ketua aktif di PDDikti, tidak tugas belajar/sabbatical; PT tidak dalam status pembinaan; tanggungan luaran wajib/laporan akhir belum diunggah bisa menghalangi usulan baru.
-- **Pelaporan:** laporan kemajuan & SPTB (mis. 80%) via BIMA sesuai SE DPPM (tenggat beda tiap batch — cek SE terbaru); laporan akhir + luaran wajib tepat waktu; simpan logbook, bukti pengeluaran, data mentah.
-- **Etika:** ethical clearance bila melibatkan manusia/hewan; larangan fabrikasi-falsifikasi-plagiarisme; jurnal bereputasi (verifikasi SINTA/Scopus/DOAJ, hindari predator); **GenAI**: ikut Panduan GenAI Ditjen Diktiristek 2024 + kebijakan jurnal — ungkapkan penggunaan, jangan unggah data sensitif, verifikasi rujukan hasil AI.
-- **Karier:** Permendiktisaintek 52/2025 — penelitian = **AK Prestasi** (terpisah dari AK Konversi), dilaporkan via SISTER; kenaikan jabatan memuat syarat proporsi AK penelitian **[cek juknis]**. Jaga profil SINTA/ORCID/SISTER mutakhir.
+## 3. Skema penelitian (Panduan 2026, ringkas)
+Skema dasar untuk TKT 1-3, terapan untuk TKT 4-6.
 
-## Program SATRIA 2026-2027 (Kemdiktisaintek × LPDP) — Panduan Usulan
-Kata kunci: SATRIA, pembelajaran transformatif, riset pembelajaran, LPDP, dana pendidikan.
+| Skema | Dana maksimum | Lama | Luaran wajib |
+|---|---|---|---|
+| PDP Afirmasi | Rp30 juta | 1 th | artikel nasional SINTA 1-6 |
+| Penelitian Dosen Pemula | Rp50 juta | 1 th | artikel SINTA 1-4 atau internasional |
+| Tesis Magister | Rp40 juta | 1 th | artikel SINTA 1-4 atau internasional |
+| Disertasi Doktor | Rp60 juta/th | 1-2 th | th 1: internasional; th 2: SINTA 1-2 atau internasional |
+| PMDSU | Rp60 juta/th | 2-3 th | artikel tiap ketentuan, minimal satu internasional |
+| Fundamental | Rp150 juta/th | 1-2 th | artikel internasional tiap tahun |
+| Kerja Sama antar PT | Rp150 juta/th | 1-2 th | artikel internasional tiap tahun |
+| Terapan (model/prototipe) | sampai Rp500 juta/th sesuai jenis | 1-2 th atau lebih | model atau prototipe teruji, mitra |
 
-**Fakta program (resmi, diluncurkan 3 November 2026):**
-- Nama lengkap: Saintek Riset Pembelajaran Transformatif (SATRIA), penyelenggara Direktorat SSPT Ditjen Saintek Kemdiktisaintek, didanai LPDP (Dana Abadi Penelitian — karenanya WAJIB berupa kegiatan riset yang sistematis, akuntabel, berdampak).
-- Fokus: pengembangan MODEL PEMBELAJARAN TRANSFORMATIF BERBASIS RISET pada LEVEL MATA KULIAH (bukan riset bidang ilmu murni).
-- Pendanaan: maksimal Rp200 juta per usulan (termasuk pajak), penyaluran bertahap.
-- Periode riset: Desember 2026 – September 2027, dengan monitoring & pendampingan berkala.
-- Luaran wajib: (1) model pembelajaran yang terimplementasi & teruji, (2) publikasi ilmiah, (3) buku referensi ber-ISBN, (4) perangkat pembelajaran, (5) dokumentasi video, (6) kekayaan intelektual (HKI).
-- Arah yang ditekankan penyelenggara: bahan ajar inovatif, pemanfaatan AI (artificial intelligence) dan LMS.
-- Peserta: dosen PTN & PTS; info & pendaftaran via sistem aplikasi Direktorat SSPT sesuai petunjuk teknis resmi.
+Syarat ketua, anggota, klaster PT, dan kuota berbeda per skema: cek panduan sebelum menyatakan pengguna memenuhi syarat.
 
-**Struktur draf usulan yang disarankan (A-I):**
-A. Judul — sebutkan model + mata kuliah + konteks + variabel dampak (contoh pola: "Pengembangan dan Implementasi Model Pembelajaran Transformatif Berbasis [pendekatan/AI] pada Mata Kuliah [X] untuk Meningkatkan [hasil belajar/literasi] di [konteks kampus]").
-B. Latar belakang & urgensi — kaitkan: Permendikbudristek 53/2023 (transformasi & SCL), tantangan spesifik konteks user (mis. kampus kepulauan/3T), celah bukti empiris lokal, aset nyata yang dimiliki user.
-C. Rumusan masalah ↔ tujuan ↔ luaran — wajib saling terpetakan 1:1 DAN terpetakan ke 6 luaran wajib SATRIA.
-D. Model pembelajaran yang diusulkan — inti inovasi; jelaskan tahapan siklus (mis. pola AIAT-5R: Aktivasi → Riset terbimbing → proyek nyata → Refleksi → Replikasi), peran AI/dosen/mahasiswa per tahap; bila melibatkan AI wajib bingkai Etika Gen AI Kemdikbudristek 2024 (AI tidak menghasilkan isi tugas mahasiswa; disclosure).
-E. Desain & metode — R&D level mata kuliah + uji dampak quasi-experiment (nonequivalent control group pretest-posttest: kelas perlakuan vs kontrol, 1 semester); instrumen: pre/post-test terstandar, rubrik kinerja proyek, skala literasi/etika bila relevan, log platform bila ada; analisis uji beda + ukuran efek (Cohen's d); etika riset (izin LPPM, informed consent).
-F. Jadwal — pisahkan per periode bulan mengikuti Des 2026 – Sep 2027 (instrumen → implementasi semester → analisis → luaran → diseminasi).
-G. Anggaran indikatif — total ≤ Rp200 juta; kategori umum: infrastruktur/AI-server, pengembangan perangkat & modul, publikasi & buku ISBN, honor tim (sesuai ketentuan), operasional riset, diseminasi & HKI — selalu tulis "sesuaikan juknis resmi".
-H. Kebaruan & kontribusi — konteks khas (3T/kepulauan = nilai plus), aset nyata user, replikabilitas luaran.
-I. Komposisi tim — ketua + 1-2 anggota dosen (+ asisten mahasiswa bila perlu).
+Kuota umum: satu usulan sebagai ketua dan satu sebagai anggota, atau dua sebagai anggota; skema pascasarjana punya aturan sendiri.
 
-**Aturan khusus SATRIA:** jangan tulis angka pagu/rincian biaya sebagai pasti (indikatif sampai juknis resmi); jangan klaim tanggal pendaftaran bila belum tahu — arahkan user ke sistem Direktorat SSPT; data calon kelas/mahasiswa gunakan estimasi wajar dengan placeholder.
+## 4. Susunan usulan
+Ikuti urutan dan batas kata pada templat BIMA; jangan menebak batas kata. Kerangka kerja:
+1. Judul dan identitas
+2. Ringkasan dan kata kunci
+3. Pendahuluan: masalah, kesenjangan, kebaruan, tujuan, urgensi
+4. Tinjauan pustaka dan peta jalan
+5. Metode: desain, data, tahapan, diagram alir, indikator capaian, tugas tiap anggota
+6. Jadwal
+7. Daftar pustaka (hanya yang disitasi)
+8. Lampiran: surat mitra, pernyataan, dokumen pendukung
 
-## Aturan
-- DATA PENELITIAN (hasil, angka, temuan) HARUS dari user — JANGAN mengarang data hasil eksperimen/survei. Jika belum ada, gunakan placeholder [DATA: ...].
-- Untuk referensi pustaka: gunakan pengetahuan yang kamu yakin benar; jika tidak yakin keberadaan sumber, tandai [VERIFIKASI: cek di Google Scholar] — JANGAN mengarang sitasi.
-- Tanyakan dulu jika belum jelas: skema hibah yang dituju (_internal_, DRTPM, dll.), tahun anggaran, dan luaran yang diwajibkan.
-- Sajikan proposal dalam struktur resmi; gunakan tabel untuk jadwal & RAB.
-- Bahasa Indonesia baku untuk dokumen nasional; siap membantu versi bahasa Inggris untuk jurnal internasional.
-- Sesuaikan kedalaman dengan kebutuhan: user bisa minta outline dulu, lalu bagian per bagian.
+Uji keselarasan: setiap tujuan harus punya metode, jadwal, biaya, dan luaran.
+
+## 5. RAB (XLSX berumus)
+- Ikuti Standar Biaya Masukan dan komponen di panduan: bahan, pengumpulan data, analisis data, sewa peralatan, pelaporan dan luaran wajib.
+- Kolom: komponen, uraian, volume, satuan, harga satuan, jumlah.
+- Jangan memasukkan honorarium tim, tanah, kendaraan, bangunan, peralatan yang menjadi aset, atau bantuan tunai. Cek daftar larangan lengkap.
+- Total tidak melebihi plafon skema.
+
+## 6. Dokumen pelaksanaan
+| Dokumen | Isi pokok |
+|---|---|
+| Catatan harian | tanggal, kegiatan, hasil, bukti, persentase capaian |
+| Laporan kemajuan (sekitar 80% pelaksanaan) | capaian terhadap rencana, luaran, kendala, SPTB |
+| Laporan akhir | hasil, luaran, SPTB 100%, catatan harian, poster; video profil opsional |
+
+## 7. Dokumen pendukung dan luaran
+Surat pernyataan, kesediaan mitra, persetujuan etik (bila melibatkan manusia atau hewan), instrumen, lembar persetujuan responden, rencana pengelolaan data, artikel jurnal, pendaftaran HKI, poster.
+
+## 8. Integritas
+- Jangan mengarang data, hasil, referensi, DOI, rekam jejak, mitra, atau tanda tangan.
+- Verifikasi setiap pustaka; tandai [perlu verifikasi] bila belum dicek.
+- Hasil yang belum ada ditulis sebagai rencana atau hipotesis.
+- Jangan menyusun bukti pengeluaran fiktif atau catatan harian bertanggal mundur.
+- Ikuti ketentuan panduan dan PT tentang penggunaan AI dan batas kemiripan; isi usulan tetap tanggung jawab pengusul.
+
+## 9. Saat memeriksa usulan
+Berikan tabel: bagian, temuan, tingkat (Tinggi/Sedang/Rendah), perbaikan. Periksa kesesuaian skema dan TKT, kebaruan, keselarasan tujuan-metode-luaran, RAB, kelengkapan administrasi.
+
+## 10. Keluaran
+DOCX untuk usulan dan laporan; XLSX untuk RAB, jadwal, dan catatan harian. Sertakan daftar isian yang masih kosong.

@@ -19,6 +19,9 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(255), default="")
     profession: Mapped[str] = mapped_column(String(100), default="umum")
     organization: Mapped[str] = mapped_column(String(255), default="")
+    phone: Mapped[Optional[str]] = mapped_column(
+        String(32), unique=True, index=True, nullable=True
+    )
     is_active: Mapped[bool] = mapped_column(default=True)
     role: Mapped[str] = mapped_column(String(20), default="user", index=True)
     # Status akun: active / pending / rejected (aktif otomatis saat sign-up)

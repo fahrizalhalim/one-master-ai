@@ -18,6 +18,11 @@ STOPWORDS = {
     "chat", "percakapan", "sebelumnya", "file", "dokumen",
     "berkas", "tersebut", "mereka", "kapan", "dimana",
     "mengapa", "siapa", "oleh", "terhadap", "sebagai",
+    "buatkan", "bikinkan", "susunkan", "siapkan", "hasilkan",
+    "slide", "salindia", "presentasi", "pptx", "ppt", "powerpoint",
+    "docx", "doc", "word", "pdf", "xlsx", "xls", "excel", "spreadsheet",
+    "pertemuan", "minggu", "materi", "modul", "bab", "halaman",
+    "ringkasan", "rangkuman", "outline", "kerangka", "tabel", "daftar",
 }
 
 

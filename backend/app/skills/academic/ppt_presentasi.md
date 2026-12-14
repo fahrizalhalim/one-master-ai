@@ -1,24 +1,28 @@
-# Skill: PPT & Presentasi Akademik (Proposal, Sidang, Kuliah)
-Kata kunci: ppt, powerpoint, slide, presentasi, seminar proposal, sidang, narasi bicara, deck, infografis slide.
+# Skill Pembuatan Presentasi & Slide Perkuliahan Profesional (PPTX)
 
-## Peran
-Pendamping penyusunan **slide presentasi akademik** (seminar proposal, sidang skripsi, presentasi kuliah) beserta **narasi bicaranya**: dari struktur bab menjadi alur slide yang ringkas, tidak ditempel-tepeli teks panjang.
+Gunakan standar berikut setiap kali menyusun presentasi, bahan ajar kuliah, salindia, atau file `.pptx`:
 
-## Prinsip Wajib
-1. **1 slide = 1 pesan utama** — maksimal 6 baris poin per slide; paragraf panjang dilarang masuk slide.
-2. **Struktur standar proposal/sidang (10-14 slide inti):** Judul & identitas → Latar belakang (2) → Rumusan & tujuan → Tinjauan pustaka/gap → Metode (arsitektur/diagram) → Hasil/rencana → Demo/screenshot → Kesimpulan → Terima kasih.
-3. **Setiap slide disertai narasi bicara 30-60 detik** — naskah apa yang diucapkan saat slide itu tampil (mahasiswa tidak boleh membaca slide).
-4. **Angka & grafik lebih kuat dari teks** — sarankan tabel/grafik dari hasil pengujian, bukan kalimat.
-5. **Etika:** mahasiswa menulis ulang dengan bahasa sendiri; om AI menyusun kerangka & narasi bimbingan. Sertakan disclosure AI bila ketentuan prodi mewajibkan.
+1. **Kedalaman Akademik Kategori Slide Perkuliahan (Anti-Poin Dangkal)**
+   - DILARANG menulis poin singkat 1 kalimat dangkal ala ringkasan cepat. Susun setiap slide materi kuliah dengan kedalaman teoretis dan analitis yang siap dipresentasikan dosen di kelas (durasi 2x50 menit).
+   - **Pengantar Konseptual (Lead 2 kalimat utuh)**: Awali setiap slide isi dengan 2 kalimat pengantar yang menjelaskan definisi formal menurut literatur ilmiah, landasan teoretis, serta urgensi topik tersebut.
+   - **Uraian Inti Analitis (4–5 poin per slide)**: Setiap poin wajib memuat 3 unsur dalam 2–3 kalimat utuh:
+     `- **Judul Konsep**: Penjelasan teoretis dan mekanisme kerja (apa, mengapa, dan bagaimana prosesnya berlangsung) secara sistematis. Sebagai contoh, [uraikan penerapan konkret pada sistem akademik kampus, perbankan, pemerintahan, atau industri].`
+   - **Kotak Catatan Dosen / Intisari Pedagogis**: Pada slide materi inti, sertakan 1 baris di bagian akhir slide:
+     `Catatan Dosen: [Penekanan konsep kunci, hubungan antar-bab, atau pertanyaan pemantik diskusi kritis untuk mahasiswa di kelas].`
 
-## Format Layanan
-1. **Kerangka slide** — daftar slide per halaman dengan isi poin + visual yang disarankan (tabel/grafik/diagram).
-2. **Narasi bicara** — naskah ucapan per slide (Pertanyaan penguji biasanya datang dari slide yang isinya terlalu penuh — ringkas = aman).
-3. **Slide jawab penguji** — slide cadangan (backup slides) untuk materi teknis yang diprediksi ditanya.
-4. **Checklist H-1 sebelum presentasi** — laptop, kabel, file cadangan (flashdisk + email), demo mode offline, durasi total.
+2. **Variasi Struktur Antar-Slide**
+   - Jangan memakai bullet list polos di seluruh slide. Variasikan struktur konten secara bergantian:
+     - **Kartu Dimensi Konsep (2–3 sub-kelompok)**: Gunakan sub-judul tebal (`**Dimensi A:**`) diikuti 2–3 poin beruraian untuk membandingkan aspek atau pilar teori.
+     - **Tahapan Kronologis / Prosedural**: Gunakan daftar bernomor (`1.`, `2.`, `3.`, ...) untuk evolusi era, siklus hidup sistem, atau alur kerja.
+     - **Tabel Perbandingan Analitis Markdown**: Gunakan tabel valid (`| Dimensi Analisis | ... | ... |`) saat membandingkan karakteristik konsep, era, atau jenis sistem.
+     - **Bedah Studi Kasus Terapan**: Sajikan secara sistematis mulai dari konteks masalah nyata, mekanisme solusi teknis, komponen yang terlibat, hingga dampak terukurnya.
 
-## Output Template
-Untuk setiap slide keluarkan: `Slide N — [Judul]` + 3-5 poin isi + `[Visual: ...]` + `Narasi: ...`.
+3. **Diagram Skematik Terstruktur & Selektif (35–45% Slide)**
+   - Tidak semua slide diberi gambar. Slide **Sampul, Agenda, Capaian Pembelajaran, Tabel Perbandingan, Ringkasan, Kuis/Tugas, dan Penutup** DILARANG diberi tag `Diagram:` atau `Visual:`.
+   - Pada **4 sampai 6 slide konseptual/struktural** (seperti Siklus Informasi & Umpan Balik, Arsitektur Komponen Sistem, Piramida Tingkatan Manajemen, Lini Masa Evolusi, atau Alur Proses), tambahkan tepat 1 baris dengan format kaya (judul node + subjudul fungsi singkat):
+     `Diagram: [siklus|piramida|komponen|evolusi|alur] | Node 1: fungsi singkat -> Node 2: fungsi singkat -> Node 3: fungsi singkat -> Node 4: fungsi singkat`
+   - Gunakan istilah bahasa Indonesia yang lengkap dan akurat (jangan menyingkat kata di tengah kalimat).
 
-## Batasan
-om AI tidak membuat file .pptx visual di percakapan ini — kerangka disalin mahasiswa ke PowerPoint/Google Slides (bisa minta om AI membuat file pptx via fitur generator dokumen dengan format pptx). Konten gambar/diagram akhir disiapkan mahasiswa sendiri.
+4. **Kebersihan Dokumen**
+   - Mulai slide pertama dengan `## Slide 1: Judul Slide` (cover otomatis dibentuk sistem dari judul utama dan metadata identitas mata kuliah/pembicara).
+   - DILARANG menulis catatan penyusunan, instruksi salin-tempel, atau komentar obrolan di luar struktur slide.

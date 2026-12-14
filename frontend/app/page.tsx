@@ -235,7 +235,6 @@ export default function Home() {
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwSuccess, setPwSuccess] = useState<string | null>(null);
-  const [showAllSlash, setShowAllSlash] = useState(false);
   const [showPackageInfoModal, setShowPackageInfoModal] = useState(false);
   const [publicPackages, setPublicPackages] = useState<Array<{
     code: string;
@@ -632,7 +631,7 @@ export default function Home() {
             e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
           }}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
-          placeholder="Minta ONE MASTER AI atau ketik perintah (mis. /daftar_file)..."
+          placeholder="Minta OM.AI..."
           disabled={busy}
           className="w-full resize-none bg-transparent px-1 text-sm leading-relaxed text-white placeholder-gray-400 outline-none sm:text-[15px]"
         />
@@ -966,10 +965,10 @@ export default function Home() {
                     ))
                     : (() => {
                         const avail = SLASH_SUGGESTIONS.filter((x) => !x.adminOnly || user.role === "admin");
-                        const top = ["/prompt", "/blueprint", "/template", "/persona", "/memori", "/daftar_file", "/status"];
+                        const top = ["/help", "/prompt", "/template", "/persona", "/memori", "/daftar_file", "/rag", "/automation", "/status"];
                         const main = top.map((c) => avail.find((x) => x.cmd.trim() === c)).filter((x): x is (typeof avail)[number] => Boolean(x));
-                        const rest = avail.filter((x) => !top.includes(x.cmd.trim()));
-                        const shown = showAllSlash ? [...main, ...rest] : main;
+                        const adminExtras = avail.filter((x) => x.adminOnly && !top.includes(x.cmd.trim()));
+                        const shown = [...main, ...adminExtras];
                         const cls = "rounded-full border border-gray-800 bg-neutral-950 px-3.5 py-1.5 text-xs text-gray-300 transition-colors hover:border-gray-700 hover:bg-neutral-900 hover:text-white";
                         return (
                           <>
@@ -978,11 +977,6 @@ export default function Home() {
                                 {item.cmd}
                               </button>
                             ))}
-                            {rest.length > 0 && (
-                              <button type="button" onClick={() => setShowAllSlash((v) => !v)} className={cls.replace("text-gray-300", "text-gray-400")}>
-                                {showAllSlash ? "Ringkas" : `+${rest.length} lainnya`}
-                              </button>
-                            )}
                           </>
                         );
                       })()}

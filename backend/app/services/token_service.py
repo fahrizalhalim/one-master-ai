@@ -159,6 +159,43 @@ def reserve_tokens(
         if daily_limit is None:
             raise RuntimeError("Batas kuota pengguna tidak valid.")
 
+        if not is_admin_user and topup_available <= 0 and int(daily_limit or 0) <= 0:
+            from app.models.subscription import UserSubscription
+            from app.models.topup import TopUpRequest
+
+            has_any_sub = (
+                db.query(UserSubscription.id)
+                .filter(UserSubscription.user_id == locked_user.id)
+                .first()
+                is not None
+            )
+            has_any_approved_topup = (
+                db.query(TopUpRequest.id)
+                .filter(
+                    TopUpRequest.user_id == locked_user.id,
+                    TopUpRequest.status == "approved",
+                )
+                .first()
+                is not None
+            )
+            has_any_credit = (
+                db.query(TokenTransaction.id)
+                .filter(
+                    TokenTransaction.user_id == locked_user.id,
+                    TokenTransaction.amount > 0,
+                )
+                .first()
+                is not None
+            )
+            if not (has_any_sub or has_any_approved_topup or has_any_credit):
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "Akun Anda belum memiliki paket aktif maupun saldo token. "
+                        "Silakan lakukan Top Up terlebih dahulu untuk mulai menggunakan ONE MASTER AI."
+                    ),
+                )
+
         daily_remaining = 10**12 if is_admin_user else max(0, daily_limit - daily_used)
 
         # Mode baru: prompt dan output dihitung terpisah agar output
@@ -408,6 +445,7 @@ def complete_reservation(
     model: str | None = None,
     *,
     allow_needs_review: bool = False,
+    allow_cancelled: bool = False,
 ) -> None:
     """Settlement idempotent dengan pemisahan kuota paket dan Top Up."""
 
@@ -505,6 +543,8 @@ def complete_reservation(
         allowed_statuses = {"pending"}
         if allow_needs_review:
             allowed_statuses.add("needs_review")
+        if allow_cancelled:
+            allowed_statuses.add("cancelled")
 
         if reservation.status not in allowed_statuses:
             raise HTTPException(
@@ -514,9 +554,11 @@ def complete_reservation(
 
         wallet = _get_wallet(db, user_id)
 
-        # Kembalikan bagian Top Up yang direservasi tetapi tidak digunakan.
-        topup_refund = max(0, reserved_topup - topup_actual)
-        extra = max(0, topup_actual - reserved_topup)
+        # Jika reservasi sudah berstatus cancelled, saldo cadangan sudah dikembalikan
+        # saat pembatalan sehingga tidak boleh direfund ulang.
+        effective_reserved_topup = 0 if reservation.status == "cancelled" else reserved_topup
+        topup_refund = max(0, effective_reserved_topup - topup_actual)
+        extra = max(0, topup_actual - effective_reserved_topup)
 
         # Settlement selalu membukukan seluruh pemakaian aktual.
         # Jika kelebihan reservasi melampaui saldo, selisih menjadi utang.

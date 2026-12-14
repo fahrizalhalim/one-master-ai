@@ -12,6 +12,7 @@ export type User = {
   full_name: string;
   profession: string;
   organization: string;
+  phone?: string | null;
   role?: string;
   status?: string;
   package_code?: string | null;
@@ -26,13 +27,14 @@ type AuthState = {
   token: string | null;
   user: User | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<string | null>;
+  login: (identifier: string, password: string) => Promise<string | null>;
   register: (data: {
     email: string;
     password: string;
     full_name: string;
     profession: string;
     organization: string;
+    phone?: string;
   }) => Promise<string | null>;
   logout: () => Promise<void>;
   updateToken: (newToken: string) => void;
@@ -300,11 +302,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const login = useCallback(
-    async (email: string, password: string) => {
+    async (identifier: string, password: string) => {
       const res = await fetch(`${API_URL}/api/v1/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ username: email, password }),
+        body: new URLSearchParams({ username: identifier.trim(), password }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Login gagal");
@@ -321,6 +323,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       full_name: string;
       profession: string;
       organization: string;
+      phone?: string;
     }) => {
       const res = await fetch(`${API_URL}/api/v1/auth/register`, {
         method: "POST",

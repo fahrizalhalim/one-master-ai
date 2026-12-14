@@ -128,24 +128,26 @@ def get_user_active_plan_info(db: Session, user: User) -> dict[str, Any]:
         user_sub, plan = sub_row
         code = str(plan.code or "starter").strip().lower()
         limits = PLAN_AUTOMATION_LIMITS.get(code, DEFAULT_PLAN_LIMIT)
+        plan_max_auto = getattr(plan, "max_automations", None)
+        max_active_auto = int(plan_max_auto) if plan_max_auto is not None else int(limits["max_active_automations"])
         return {
             "plan_code": code,
             "plan_name": plan.name,
             "is_admin": False,
             "period_end": user_sub.current_period_end.isoformat() if user_sub.current_period_end else None,
-            "max_active_automations": int(limits["max_active_automations"]),
-            "max_schedules": int(limits["max_schedules"]),
+            "max_active_automations": max_active_auto,
+            "max_schedules": max_active_auto,
             "max_executions_per_hour": int(limits["max_executions_per_hour"]),
         }
 
     return {
-        "plan_code": "starter",
-        "plan_name": "Starter (Default)",
+        "plan_code": "none",
+        "plan_name": "Belum Berlangganan",
         "is_admin": False,
         "period_end": None,
-        "max_active_automations": int(DEFAULT_PLAN_LIMIT["max_active_automations"]),
-        "max_schedules": int(DEFAULT_PLAN_LIMIT["max_schedules"]),
-        "max_executions_per_hour": int(DEFAULT_PLAN_LIMIT["max_executions_per_hour"]),
+        "max_active_automations": 0,
+        "max_schedules": 0,
+        "max_executions_per_hour": 0,
     }
 
 
@@ -752,6 +754,15 @@ def build_admin_monitoring_overview(db: Session) -> dict[str, Any]:
         .scalar()
         or 0
     )
+    exec_24h_failed = int(
+        db.query(func.count(AutomationExecution.id))
+        .filter(
+            AutomationExecution.created_at >= since_24h,
+            AutomationExecution.status.in_(["failed", "unknown"]),
+        )
+        .scalar()
+        or 0
+    )
     exec_7d_total = int(
         db.query(func.count(AutomationExecution.id))
         .filter(AutomationExecution.created_at >= since_7d)
@@ -808,9 +819,25 @@ def build_admin_monitoring_overview(db: Session) -> dict[str, Any]:
         or 0
     )
     total_users = int(db.query(func.count(User.id)).scalar() or 0)
+    active_accounts = int(
+        db.query(func.count(User.id)).filter(User.is_active.is_(True)).scalar() or 0
+    )
+    active_users_24h = int(
+        db.query(func.count(func.distinct(TokenUsage.user_id)))
+        .filter(TokenUsage.created_at >= since_24h)
+        .scalar()
+        or 0
+    )
 
     return {
-        "generated_at_wit": datetime.now(WIT).strftime("%d-%m-%Y %H:%M WIT"),
+        "generated_at_wit": datetime.now(WIT).strftime("%d-%m-%Y %H:%M:%S WIT"),
+        "total_users": total_users,
+        "active_users": active_users_24h,
+        "active_accounts": active_accounts,
+        "total_executions_24h": exec_24h_total,
+        "failed_executions_24h": exec_24h_failed,
+        "total_tokens_24h": tokens_24h,
+        "pending_topups": pending_topups,
         "llm": {
             "router_status": router_status,
             "tokens_24h": tokens_24h,

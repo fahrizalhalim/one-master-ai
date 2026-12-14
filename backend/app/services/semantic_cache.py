@@ -57,6 +57,15 @@ class ConsecutiveCircuitBreaker:
             self._streak[key] = 0
             self._open_until.pop(key, None)
 
+    def reset(self, key: str | None = None) -> None:
+        with self._lock:
+            if key:
+                self._streak.pop(key, None)
+                self._open_until.pop(key, None)
+            else:
+                self._streak.clear()
+                self._open_until.clear()
+
 
 circuit_breaker = ConsecutiveCircuitBreaker(threshold=3, open_seconds=60)
 

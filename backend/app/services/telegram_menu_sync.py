@@ -30,7 +30,11 @@ ADMIN_ONLY_COMMANDS = [
 ]
 
 ADMIN_BOT_COMMANDS = [
-    {"command": "start", "description": "Dashboard & antrean Top Up Admin"},
+    {"command": "start", "description": "Buka panel utama OMAI Pay Admin"},
+    {"command": "autoverify", "description": "Cek status & statistik verifikasi otomatis AI"},
+    {"command": "verify", "description": "Audit & verifikasi otomatis antrean Top Up pending"},
+    {"command": "pending", "description": "Lihat daftar pengajuan Top Up menunggu verifikasi"},
+    {"command": "rekap", "description": "Rekap keuangan & transaksi Top Up harian (WIT)"},
     *ADMIN_ONLY_COMMANDS,
 ]
 
@@ -105,6 +109,20 @@ def sync_telegram_bot_menus() -> dict:
                 "setMyCommands",
                 {"commands": ADMIN_BOT_COMMANDS, "scope": {"type": "all_private_chats"}},
             )
+            for raw_cid in os.getenv("TOPUP_TELEGRAM_ADMIN_CHAT_ID", "").split(","):
+                cid_clean = raw_cid.strip()
+                if cid_clean.lstrip("-").isdigit():
+                    try:
+                        _tg_post(
+                            admin_token,
+                            "setMyCommands",
+                            {
+                                "commands": ADMIN_BOT_COMMANDS,
+                                "scope": {"type": "chat", "chat_id": int(cid_clean)},
+                            },
+                        )
+                    except Exception:
+                        pass
             summary["admin_bot"] = "updated"
         except Exception as exc:
             logger.warning("Gagal memperbarui menu Bot Admin: %s", exc)
