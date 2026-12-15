@@ -31,7 +31,7 @@ export function ChangePasswordModal({ open, onClose }: { open: boolean; onClose:
     setError(null);
     setSuccess(null);
     if (!currentPassword || !newPassword || !confirmPassword) return setError("Semua kolom wajib diisi.");
-    if (newPassword.length < 8) return setError("Password baru minimal 8 karakter.");
+    if (newPassword.length < 12) return setError("Password baru minimal 12 karakter.");
     if (newPassword !== confirmPassword) return setError("Password baru dan ulangi password baru tidak cocok.");
     if (newPassword === currentPassword) return setError("Password baru harus berbeda dengan password lama.");
 
@@ -76,12 +76,12 @@ export function ChangePasswordModal({ open, onClose }: { open: boolean; onClose:
             <input type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" className="w-full rounded-lg border border-neutral-800 bg-black px-3 py-2 text-sm text-white outline-none focus:border-neutral-600" required />
           </div>
           <div>
-            <label className="mb-1 block text-xs text-neutral-400">Password Baru (min. 8 karakter)</label>
-            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" minLength={8} className="w-full rounded-lg border border-neutral-800 bg-black px-3 py-2 text-sm text-white outline-none focus:border-neutral-600" required />
+            <label className="mb-1 block text-xs text-neutral-400">Password Baru (min. 12 karakter)</label>
+            <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" minLength={12} className="w-full rounded-lg border border-neutral-800 bg-black px-3 py-2 text-sm text-white outline-none focus:border-neutral-600" required />
           </div>
           <div>
             <label className="mb-1 block text-xs text-neutral-400">Ulangi Password Baru</label>
-            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" minLength={8} className="w-full rounded-lg border border-neutral-800 bg-black px-3 py-2 text-sm text-white outline-none focus:border-neutral-600" required />
+            <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" minLength={12} className="w-full rounded-lg border border-neutral-800 bg-black px-3 py-2 text-sm text-white outline-none focus:border-neutral-600" required />
           </div>
           {error && <div className="rounded-lg border border-red-900/70 bg-red-950/40 px-3 py-2 text-xs text-red-300">{error}</div>}
           {success && <div className="rounded-lg border border-emerald-900/70 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-300">{success}</div>}

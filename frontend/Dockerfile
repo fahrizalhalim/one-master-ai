@@ -19,10 +19,15 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 
-COPY --from=builder /app/package.json /app/package-lock.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/public ./public
+RUN addgroup -g 1001 nextjs \
+    && adduser -D -u 1001 -G nextjs nextjs
+
+COPY --from=builder --chown=nextjs:nextjs /app/package.json /app/package-lock.json ./
+COPY --from=builder --chown=nextjs:nextjs /app/node_modules ./node_modules
+COPY --from=builder --chown=nextjs:nextjs /app/.next ./.next
+COPY --from=builder --chown=nextjs:nextjs /app/public ./public
+
+USER nextjs
 
 EXPOSE 3000
 

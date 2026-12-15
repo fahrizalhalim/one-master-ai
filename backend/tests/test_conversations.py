@@ -10,7 +10,7 @@ from app.models.user import User
 from app.models.subscription import TokenWallet
 
 client = TestClient(app)
-PASSWORD = "password123"
+PASSWORD = "password1234"
 
 
 def _new_email():

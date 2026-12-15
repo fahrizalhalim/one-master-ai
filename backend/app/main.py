@@ -132,6 +132,10 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+
+from app.api.proxy import router as proxy_router
+app.include_router(proxy_router, prefix="/api/v1", tags=["OpenAI Proxy"])
+
 app.include_router(chat_router)
 app.include_router(conversations_router)
 app.include_router(documents_router)
@@ -144,9 +148,6 @@ app.include_router(topup_router)
 app.include_router(telegram_central_router)
 app.include_router(telegram_admin_bot_router)
 app.include_router(telegram_router)
-
-from app.api.proxy import router as proxy_router
-app.include_router(proxy_router, prefix="/api/v1", tags=["OpenAI Proxy"])
 
 @app.get("/")
 def home():

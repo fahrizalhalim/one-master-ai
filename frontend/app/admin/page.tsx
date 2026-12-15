@@ -1188,13 +1188,13 @@ if (tu.ok) {
 
   async function resetPassword(u: AdminUser) {
     const newPw = window.prompt(
-      `Password baru untuk ${u.email} (minimal 8 karakter):`
+      `Password baru untuk ${u.email} (minimal 12 karakter):`
     );
 
     if (newPw === null) return;
 
-    if (newPw.length < 8) {
-      setError("Password baru minimal 8 karakter.");
+    if (newPw.length < 12) {
+      setError("Password baru minimal 12 karakter.");
       return;
     }
 

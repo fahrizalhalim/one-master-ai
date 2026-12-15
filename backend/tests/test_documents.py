@@ -14,7 +14,7 @@ from app.services.document_service import parse_blocks  # noqa: E402
 client = TestClient(app)
 
 EMAIL = "doc@test.ac.id"
-PASSWORD = "password123"
+PASSWORD = "password1234"
 SAMPLE_MD = """# Rencana Pembelajaran
 
 ## Tujuan
@@ -147,7 +147,7 @@ def test_user_cannot_download_another_users_document():
 
     # Buat atau login User B dengan identitas berbeda.
     email_b = "doc-other@test.ac.id"
-    password_b = "password123"
+    password_b = "password1234"
 
     registered = client.post(
         "/api/v1/auth/register",

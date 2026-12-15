@@ -14,7 +14,7 @@ from app.services.auth_service import hash_password
 from app.services.quota_service import current_day_utc_range
 
 client = TestClient(app)
-PW = "password123"
+PW = "password1234"
 
 
 def _create_user(role="user"):

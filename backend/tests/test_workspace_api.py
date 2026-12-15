@@ -20,7 +20,7 @@ def _register():
     email = f"workspace-{uuid.uuid4().hex[:12]}@test.ac.id"
     response = client.post(
         "/api/v1/auth/register",
-        json={"email": email, "password": "password123"},
+        json={"email": email, "password": "password1234"},
     )
     assert response.status_code == 201, response.text
     return response.json()["access_token"], email

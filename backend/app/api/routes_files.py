@@ -1,8 +1,11 @@
 """Upload & ekstraksi teks file (DOCX, PDF, TXT, MD) per user."""
 
+import io
+import json
 import mimetypes
 import os
 import uuid
+import zipfile
 from urllib.parse import quote
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +57,79 @@ ALLOWED_EXT = {
     ".jpg", ".jpeg", ".png",
 } | AUDIO_EXTENSIONS
 
+_OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
+_ZIP_MAX_ENTRIES = 1000
+_ZIP_MAX_UNCOMPRESSED = 50 * 1024 * 1024
+
+
+def _validate_upload_content(ext: str, content: bytes) -> None:
+    """Validasi magic-byte isi file terhadap ekstensinya sebelum disimpan."""
+    def reject() -> None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Isi file tidak sesuai dengan format {ext}.",
+        )
+
+    if ext == ".pdf":
+        if not content.startswith(b"%PDF-"):
+            reject()
+    elif ext in {".docx", ".xlsx", ".pptx"}:
+        required_prefix = {".docx": "word/", ".xlsx": "xl/", ".pptx": "ppt/"}[ext]
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                infos = zf.infolist()
+                if len(infos) > _ZIP_MAX_ENTRIES:
+                    reject()
+                if sum(info.file_size for info in infos) > _ZIP_MAX_UNCOMPRESSED:
+                    reject()
+                names = zf.namelist()
+        except HTTPException:
+            raise
+        except Exception:
+            reject()
+        if "[Content_Types].xml" not in names or not any(
+            name.startswith(required_prefix) for name in names
+        ):
+            reject()
+    elif ext in {".doc", ".xls", ".ppt"}:
+        if not content.startswith(_OLE_MAGIC):
+            reject()
+    elif ext in {".jpg", ".jpeg"}:
+        if not content.startswith(b"\xff\xd8\xff"):
+            reject()
+    elif ext == ".png":
+        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            reject()
+    elif ext == ".mp3":
+        if not (
+            content.startswith(b"ID3")
+            or (len(content) >= 2 and content[0] == 0xFF and content[1] & 0xE0 == 0xE0)
+        ):
+            reject()
+    elif ext == ".wav":
+        if not (content[:4] == b"RIFF" and content[8:12] == b"WAVE"):
+            reject()
+    elif ext == ".m4a":
+        if content[4:8] != b"ftyp":
+            reject()
+    elif ext == ".ogg":
+        if not content.startswith(b"OggS"):
+            reject()
+    elif ext == ".flac":
+        if not content.startswith(b"fLaC"):
+            reject()
+    elif ext == ".webm":
+        if not content.startswith(b"\x1a\x45\xdf\xa3"):
+            reject()
+    elif ext in {".txt", ".md", ".csv"}:
+        if b"\x00" in content:
+            reject()
+    elif ext == ".json":
+        try:
+            json.loads(content.decode("utf-8"))
+        except Exception:
+            reject()
+
 
 class FileInfo(BaseModel):
     id: str
@@ -103,11 +179,20 @@ def extract_text(
             with tempfile.TemporaryDirectory(prefix="omai-leg-") as tmpdir:
                 tmp_in = Path(tmpdir) / f"input{ext}"
                 tmp_in.write_bytes(raw_bytes)
+                profile_dir = Path(tmpdir) / f"lo-profile-{uuid.uuid4().hex}"
                 subprocess.run(
-                    ["soffice", "--headless", "--convert-to", target_ext, "--outdir", tmpdir, str(tmp_in)],
+                    [
+                        "soffice",
+                        f"-env:UserInstallation={profile_dir.as_uri()}",
+                        "--headless",
+                        "--convert-to", target_ext,
+                        "--outdir", tmpdir,
+                        str(tmp_in),
+                    ],
                     capture_output=True,
                     timeout=30,
                     check=True,
+                    env={**os.environ, "HOME": tmpdir},
                 )
                 converted = Path(tmpdir) / f"input.{target_ext}"
                 if converted.is_file():
@@ -306,6 +391,8 @@ async def upload_file(
 
     if not content:
         raise HTTPException(status_code=400, detail="File kosong tidak dapat diunggah.")
+
+    _validate_upload_content(ext, content)
 
     user_dir = _user_dir(current_user.id)
 
@@ -566,6 +653,8 @@ async def transcribe_web_audio(
         raise HTTPException(status_code=400, detail="File audio kosong.")
     if len(audio_bytes) > AUDIO_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Ukuran audio maksimal 25 MB.")
+
+    _validate_upload_content(ext, audio_bytes)
 
     try:
         raw_transcript = transcribe_audio_bytes(audio_bytes, fname)

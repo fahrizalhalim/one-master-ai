@@ -16,7 +16,7 @@ client = TestClient(app)
 
 ADMIN = "admin@test.ac.id"
 USER = "biasa@test.ac.id"
-PW = "password123"
+PW = "password1234"
 
 
 def setup_function():

@@ -1,5 +1,6 @@
 """OpenAI-compatible proxy dengan pemotongan saldo wallet ONE MASTER AI."""
 
+import hashlib
 import json
 import uuid
 from datetime import datetime, timezone
@@ -63,16 +64,40 @@ def mark_reservation_needs_review(
         ) from exc
 
 
+def _hash_api_key(raw_key: str) -> str:
+    """Hash api_key untuk disimpan di DB (plaintext tidak pernah disimpan).
+
+    Pembuatan key baru (manual via SQL oleh admin):
+    1. Generate key:  python3 -c "import secrets; print(secrets.token_hex(32))"
+    2. Simpan hashalanya:  'sha256:' + sha256(key.encode()).hexdigest()
+       UPDATE users SET api_key = 'sha256:<hash>' WHERE email = '<email>';
+    3. Serahkan key asli ke pemilik akun lewat kanal aman (sekali tampil).
+    """
+    return "sha256:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
 def get_authorized_user(db: Session, authorization: str) -> User:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Bearer token")
 
     api_key = authorization.split(" ", 1)[1].strip()
+    hashed_key = _hash_api_key(api_key)
     user = (
         db.query(User)
-        .filter(User.api_key == api_key, User.is_active.is_(True))
+        .filter(User.api_key == hashed_key, User.is_active.is_(True))
         .first()
     )
+    if not user:
+        # Kompatibilitas baris lama (plaintext): terima sekali lalu upgrade ke hash.
+        legacy_user = (
+            db.query(User)
+            .filter(User.api_key == api_key, User.is_active.is_(True))
+            .first()
+        )
+        if legacy_user:
+            legacy_user.api_key = hashed_key
+            db.commit()
+            user = legacy_user
     if not user:
         raise HTTPException(status_code=401, detail="Invalid API Key")
 

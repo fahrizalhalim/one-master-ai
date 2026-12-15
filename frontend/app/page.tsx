@@ -285,8 +285,8 @@ export default function Home() {
       setPwError("Semua kolom password wajib diisi.");
       return;
     }
-    if (pwNew.length < 8) {
-      setPwError("Password baru minimal 8 karakter.");
+    if (pwNew.length < 12) {
+      setPwError("Password baru minimal 12 karakter.");
       return;
     }
     if (pwNew !== pwConfirm) {
@@ -1067,13 +1067,13 @@ export default function Home() {
               </div>
 
               <div>
-                <label className="mb-1 block text-xs text-gray-400">Password Baru (min. 8 karakter)</label>
+                <label className="mb-1 block text-xs text-gray-400">Password Baru (min. 12 karakter)</label>
                 <input
                   type={pwShow ? "text" : "password"}
                   autoComplete="new-password"
                   value={pwNew}
                   onChange={(e) => setPwNew(e.target.value)}
-                  placeholder="Minimal 8 karakter"
+                  placeholder="Minimal 12 karakter"
                   className="w-full rounded-lg border border-gray-800 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-gray-600"
                 />
               </div>

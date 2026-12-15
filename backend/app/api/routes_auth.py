@@ -174,7 +174,7 @@ def _login_account_key(identifier: str, user_id: str | None) -> str:
 
 class RegisterRequest(BaseModel):
     email: EmailStr
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=12, max_length=128)
     full_name: str = Field(default="", max_length=255)
     profession: str = Field(default="umum", max_length=100)
     organization: str = Field(default="", max_length=255)
@@ -293,7 +293,7 @@ def register(
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Email sudah terdaftar. Silakan login.",
+            detail="Email atau nomor HP sudah terdaftar. Silakan login.",
         )
 
     normalized_phone: str | None = None
@@ -313,7 +313,7 @@ def register(
         if existing_phone:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Nomor HP sudah terdaftar. Silakan login menggunakan nomor HP atau email Anda.",
+                detail="Email atau nomor HP sudah terdaftar. Silakan login.",
             )
 
     user = User(
@@ -456,7 +456,7 @@ def me(
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=128)
-    new_password: str = Field(..., min_length=8, max_length=128)
+    new_password: str = Field(..., min_length=12, max_length=128)
 
 
 @router.post("/change-password", response_model=ChangePasswordResponse)

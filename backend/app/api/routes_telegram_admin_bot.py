@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import secrets
 import shutil
 import uuid
 from datetime import datetime, timedelta
@@ -117,9 +118,11 @@ async def telegram_admin_webhook(
     db: Session = Depends(get_db),
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if (
-        OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET
-        and x_telegram_bot_api_secret_token != OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET
+    _admin_secret = (OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET or "").strip()
+    if not _admin_secret:
+        raise HTTPException(status_code=403, detail="Webhook secret belum dikonfigurasi di server.")
+    if not x_telegram_bot_api_secret_token or not secrets.compare_digest(
+        x_telegram_bot_api_secret_token.strip(), _admin_secret
     ):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 

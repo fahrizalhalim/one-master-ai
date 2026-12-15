@@ -1065,9 +1065,10 @@ async def omai_pay_telegram_webhook(
 
     expected_secret = (os.getenv("TOPUP_TELEGRAM_WEBHOOK_SECRET") or "").strip()
     incoming_secret = (request.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
-    if expected_secret:
-        if not incoming_secret or not secrets.compare_digest(incoming_secret, expected_secret):
-            raise HTTPException(status_code=403, detail="Webhook secret OMAI Pay tidak valid.")
+    if not expected_secret:
+        raise HTTPException(status_code=403, detail="Webhook secret OMAI Pay belum dikonfigurasi di server.")
+    if not incoming_secret or not secrets.compare_digest(incoming_secret, expected_secret):
+        raise HTTPException(status_code=403, detail="Webhook secret OMAI Pay tidak valid.")
 
     try:
         payload = await request.json()

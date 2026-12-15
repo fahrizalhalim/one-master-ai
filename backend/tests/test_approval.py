@@ -14,7 +14,7 @@ from app.services.auth_service import hash_password  # noqa: E402
 client = TestClient(app)
 
 ADMIN = "adminal@test.ac.id"
-PW = "password123"
+PW = "password1234"
 
 
 def setup_function():
@@ -38,7 +38,7 @@ def _admin_headers():
 def _register(email):
     return client.post(
         "/api/v1/auth/register",
-        json={"email": email, "password": "password123", "full_name": "Calon User"},
+        json={"email": email, "password": "password1234", "full_name": "Calon User"},
     )
 
 
@@ -50,7 +50,7 @@ def test_register_creates_pending_user():
     # login ditolak dengan pesan jelas
     r2 = client.post(
         "/api/v1/auth/login",
-        data={"username": "pending1@test.ac.id", "password": "password123"},
+        data={"username": "pending1@test.ac.id", "password": "password1234"},
     )
     assert r2.status_code == 403
     assert "MENUNGGU PERSETUJUAN" in r2.json()["detail"]
@@ -89,7 +89,7 @@ def test_admin_approve_flow():
     # login sekarang sukses
     r4 = client.post(
         "/api/v1/auth/login",
-        data={"username": "approve@test.ac.id", "password": "password123"},
+        data={"username": "approve@test.ac.id", "password": "password1234"},
     )
     assert r4.status_code == 200
 
@@ -109,7 +109,7 @@ def test_admin_reject_flow():
     # login ditolak dengan pesan rejection
     r3 = client.post(
         "/api/v1/auth/login",
-        data={"username": "reject@test.ac.id", "password": "password123"},
+        data={"username": "reject@test.ac.id", "password": "password1234"},
     )
     assert r3.status_code == 403
     assert "DITOLAK" in r3.json()["detail"]

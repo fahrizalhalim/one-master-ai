@@ -17,7 +17,7 @@ from app.services.workspace_service import list_files  # noqa: E402
 client = TestClient(app)
 
 EMAIL = "file@test.ac.id"
-PASSWORD = "password123"
+PASSWORD = "password1234"
 
 
 def setup_function():
@@ -122,7 +122,7 @@ def test_file_isolation():
     # user lain tidak bisa akses
     r2 = client.post(
         "/api/v1/auth/register",
-        json={"email": "lain@test.ac.id", "password": "password123"},
+        json={"email": "lain@test.ac.id", "password": "password1234"},
     )
     t2 = r2.json()["access_token"]
     r3 = client.get(f"/api/v1/files/{fid}", headers=_auth(t2))

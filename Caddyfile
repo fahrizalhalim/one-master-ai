@@ -2,32 +2,29 @@
 # Salin isi file ini ke /etc/caddy/Caddyfile di VPS, lalu: sudo systemctl reload caddy
 
 gamalama-mht.my.id {
-    # API backend -> FastAPI (port 8000)
-    handle /api/* {
-        reverse_proxy 127.0.0.1:8000
-    }
+	# API backend -> FastAPI (port 8000)
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000
+	}
 
-    # Dokumentasi API (opsional, bisa dihapus di produksi)
-    handle /docs {
-        reverse_proxy 127.0.0.1:8000
-    }
-    handle /openapi.json {
-        reverse_proxy 127.0.0.1:8000
-    }
+	# Sisanya -> frontend Next.js (port 3000)
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
 
-    # Sisanya -> frontend Next.js (port 3000)
-    handle {
-        reverse_proxy 127.0.0.1:3000
-    }
+	# Kompresi otomatis
+	encode gzip
 
-    # Kompresi otomatis
-    encode gzip
-
-    # Header keamanan dasar
-    header {
-        X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
-        Referrer-Policy "strict-origin-when-cross-origin"
-        -Server
-    }
+	# Header keamanan (satu blok; CSP tanpa 'unsafe-eval')
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(self), geolocation=(), payment=()"
+		-Server
+		-Via
+		-X-Powered-By
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self';"
+	}
 }

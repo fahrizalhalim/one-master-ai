@@ -15,7 +15,7 @@ from app.core.config import (
     OMAI_TELEGRAM_WEBHOOK_SECRET,
 )
 from app.services.telegram_client import telegram_api
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
@@ -110,7 +110,7 @@ class SetActiveRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    new_password: str
+    new_password: str = Field(..., min_length=12, max_length=128)
     admin_password: str
 
 
@@ -2278,9 +2278,10 @@ async def omai_notif_telegram_webhook(
 
     expected_secret = (os.getenv("NOTIF_TELEGRAM_WEBHOOK_SECRET") or "").strip()
     incoming_secret = (request.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
-    if expected_secret:
-        if not incoming_secret or not secrets.compare_digest(incoming_secret, expected_secret):
-            raise HTTPException(status_code=403, detail="Webhook secret OMAI Notifikasi tidak valid.")
+    if not expected_secret:
+        raise HTTPException(status_code=403, detail="Webhook secret OMAI Notifikasi belum dikonfigurasi di server.")
+    if not incoming_secret or not secrets.compare_digest(incoming_secret, expected_secret):
+        raise HTTPException(status_code=403, detail="Webhook secret OMAI Notifikasi tidak valid.")
 
     try:
         payload = await request.json()

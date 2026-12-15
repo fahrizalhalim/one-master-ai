@@ -16,7 +16,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN mkdir -p storage
+RUN mkdir -p storage \
+    && useradd --create-home --uid 1001 appuser \
+    && chown -R appuser:appuser /app
+
+ENV HOME=/home/appuser
+
+USER appuser
 
 EXPOSE 8000
 

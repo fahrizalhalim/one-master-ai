@@ -27,8 +27,8 @@ def setup_function():
 
 
 def test_hash_and_verify_password():
-    h = hash_password("rahasia123")
-    assert verify_password("rahasia123", h)
+    h = hash_password("rahasia12345")
+    assert verify_password("rahasia12345", h)
     assert not verify_password("salah", h)
 
 
@@ -37,7 +37,7 @@ def test_register_and_me():
         "/api/v1/auth/register",
         json={
             "email": "dosen@test.ac.id",
-            "password": "rahasia123",
+            "password": "rahasia12345",
             "full_name": "Dosen Uji",
             "profession": "Dosen Teknik Informatika",
         },
@@ -59,7 +59,7 @@ def test_register_and_me():
 def test_register_duplicate_email():
     payload = {
         "email": "dup@test.ac.id",
-        "password": "rahasia123",
+        "password": "rahasia12345",
     }
     client.post("/api/v1/auth/register", json=payload)
     r = client.post("/api/v1/auth/register", json=payload)
@@ -69,7 +69,7 @@ def test_register_duplicate_email():
 def test_login_success_and_wrong_password():
     client.post(
         "/api/v1/auth/register",
-        json={"email": "login@test.ac.id", "password": "password88"},
+        json={"email": "login@test.ac.id", "password": "password8888"},
     )
     # approve user (fitur approval: pending tak bisa login)
     from app.models.database import SessionLocal
@@ -84,7 +84,7 @@ def test_login_success_and_wrong_password():
     # benar
     r = client.post(
         "/api/v1/auth/login",
-        data={"username": "login@test.ac.id", "password": "password88"},
+        data={"username": "login@test.ac.id", "password": "password8888"},
     )
     assert r.status_code == 200
     assert r.json()["access_token"]

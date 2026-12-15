@@ -12,7 +12,7 @@ from app.models.user import User
 from app.services.auth_service import hash_password
 
 client = TestClient(app)
-PW = "password123"
+PW = "password1234"
 
 
 def _create_user(role="user"):

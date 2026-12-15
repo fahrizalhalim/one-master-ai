@@ -6677,7 +6677,9 @@ async def automation_admin_telegram_webhook(
         or os.getenv("QA_TELEGRAM_WEBHOOK_SECRET")
         or ""
     ).strip()
-    if expected_secret and (x_telegram_bot_api_secret_token or "").strip() != expected_secret:
+    if not expected_secret:
+        raise HTTPException(status_code=403, detail="Webhook secret belum dikonfigurasi di server.")
+    if not secrets.compare_digest((x_telegram_bot_api_secret_token or "").strip(), expected_secret):
         raise HTTPException(status_code=401, detail="Secret token webhook tidak valid.")
 
     try:

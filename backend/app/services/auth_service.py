@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 
 from app.core.config import APP_NAME, JWT_SECRET_KEY
 
@@ -40,9 +41,11 @@ def create_access_token(data: dict) -> str:
 
 def decode_access_token(token: str) -> dict | None:
     """Kembalikan payload jika valid, None jika tidak."""
+    if not token:
+        return None
     try:
         return jwt.decode(
             token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM]
         )
-    except JWTError:
+    except (InvalidTokenError, TypeError):
         return None

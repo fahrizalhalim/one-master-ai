@@ -239,7 +239,7 @@ export default function LoginPage() {
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={
                   mode === "register"
-                    ? "Minimal 8 karakter"
+                    ? "Minimal 12 karakter"
                     : "Masukkan password"
                 }
                 required

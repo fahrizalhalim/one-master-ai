@@ -1,4 +1,5 @@
 import os
+import secrets
 import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -31,6 +32,9 @@ def _expected_secret() -> str:
     env_sec = (os.getenv("ADMIN_APPROVAL_SECRET") or "").strip()
     if env_sec:
         return env_sec
+    env_sec = (os.getenv("ADMIN_APPROVAL_INTERNAL_SECRET") or "").strip()
+    if env_sec:
+        return env_sec
     for path in ("/run/secrets/omai_approval_secret", "/app/storage/.hermes_approval_secret"):
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -47,7 +51,7 @@ def record_hermes_admin_usage(
     x_admin_approval_secret: str | None = Header(default=None, alias="X-Admin-Approval-Secret"),
 ):
     expected = _expected_secret()
-    if not expected or not x_admin_approval_secret or x_admin_approval_secret.strip() != expected:
+    if not expected or not x_admin_approval_secret or not secrets.compare_digest(x_admin_approval_secret.strip(), expected):
         raise HTTPException(status_code=401, detail="Secret internal tidak valid.")
 
     existing_tx = (
