@@ -103,7 +103,7 @@ export default function UploadButton({
         <input
           ref={inputRef}
           type="file"
-          accept=".pdf,.docx,.doc,.txt,.md,.csv,.json,.xlsx,.xls,.pptx,.ppt,.odt,.ods,.odp,.rtf,.jpg,.jpeg,.png,.webp,.gif,.bmp,.tiff,.tif,.heic,.mp3,.wav,.m4a,.ogg,.webm,.flac,.opus,.aac,.wma,.aif,.aiff,.oga,.mp4,.mov,.mkv,.avi,.3gp"
+          accept=".pdf,.docx,.doc,.txt,.md,.csv,.json,.xlsx,.xls,.pptx,.ppt,.odt,.ods,.odp,.rtf,.zip,.html,.htm,.epub,.eml,.jpg,.jpeg,.png,.webp,.gif,.bmp,.tiff,.tif,.heic,.mp3,.wav,.m4a,.ogg,.webm,.flac,.opus,.aac,.wma,.aif,.aiff,.oga,.mp4,.mov,.mkv,.avi,.3gp"
           className="hidden"
           onChange={(e) => e.target.files?.[0] && void handleFile(e.target.files[0])}
         />

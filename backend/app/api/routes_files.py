@@ -58,6 +58,7 @@ ALLOWED_EXT = {
     ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json",
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".odt", ".ods", ".odp", ".rtf",
+    ".zip", ".html", ".htm", ".epub", ".eml",
 } | IMAGE_EXTENSIONS | MEDIA_EXTENSIONS
 
 _OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
@@ -185,6 +186,51 @@ def _validate_upload_content(ext: str, content: bytes) -> None:
     elif ext == ".webm":
         if not content.startswith(b"\x1a\x45\xdf\xa3"):
             reject()
+    elif ext == ".zip":
+        if not content.startswith(b"PK\x03\x04"):
+            reject()
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                infos = zf.infolist()
+                if len(infos) > _ZIP_MAX_ENTRIES:
+                    reject()
+                if sum(info.file_size for info in infos) > _ZIP_MAX_UNCOMPRESSED:
+                    reject()
+        except HTTPException:
+            raise
+        except Exception:
+            reject()
+    elif ext == ".epub":
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                infos = zf.infolist()
+                if len(infos) > _ZIP_MAX_ENTRIES:
+                    reject()
+                if sum(info.file_size for info in infos) > _ZIP_MAX_UNCOMPRESSED:
+                    reject()
+                names = zf.namelist()
+                mimetype = zf.read("mimetype").strip() if "mimetype" in names else b""
+        except HTTPException:
+            raise
+        except Exception:
+            reject()
+        if mimetype != b"application/epub+zip" or "META-INF/container.xml" not in names:
+            reject()
+    elif ext in {".html", ".htm"}:
+        if b"\x00" in content:
+            reject()
+        head = content[:4096].lower()
+        if not any(
+            tag in head
+            for tag in (b"<html", b"<!doctype", b"<body", b"<head", b"<title", b"<div", b"<p", b"<span", b"<a ")
+        ):
+            reject()
+    elif ext == ".eml":
+        head = content[:8192].decode("utf-8", errors="ignore")
+        header_lines = [line.split(":", 1)[0].strip().lower() for line in head.splitlines()[:50]]
+        known_headers = {"from", "to", "subject", "date", "mime-version", "received", "return-path", "message-id"}
+        if not (set(header_lines) & known_headers):
+            reject()
     elif ext in {".txt", ".md", ".csv"}:
         if b"\x00" in content:
             reject()
@@ -214,6 +260,71 @@ def _user_dir(user_id: str) -> Path:
         )
     except WorkspaceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+def _strip_html_text(raw: str) -> str:
+    """Ubah HTML/XHTML menjadi teks bersih untuk dibaca AI."""
+    import html as _html
+    import re as _re
+
+    text = _re.sub(
+        r"<(script|style)[^>]*>.*?</\1>", " ", raw,
+        flags=_re.IGNORECASE | _re.DOTALL,
+    )
+    text = _re.sub(
+        r"</(p|div|h[1-6]|li|tr|section|article|header|footer)>", "\n", text,
+        flags=_re.IGNORECASE,
+    )
+    text = _re.sub(r"<br\s*/?>", "\n", text, flags=_re.IGNORECASE)
+    text = _re.sub(r"<[^>]+>", " ", text)
+    text = _html.unescape(text)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line.strip())
+
+
+def _extract_zip_entry_texts(data: bytes, outer_name: str) -> str:
+    """Ekstrak teks file-file di dalam ZIP secara rekursif dengan nama temporer
+    aman (anti zip-slip), melewati entri terenkripsi dan ZIP bersarang."""
+    import tempfile
+
+    chunks: list[str] = []
+    total_chars = 0
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except Exception:
+        return ""
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > _ZIP_MAX_ENTRIES:
+            return ""
+        if sum(info.file_size for info in infos) > _ZIP_MAX_UNCOMPRESSED:
+            return ""
+        for info in infos:
+            if info.is_dir() or (info.flag_bits & 0x1):
+                continue
+            entry_ext = Path(info.filename).suffix.lower()
+            if entry_ext not in ALLOWED_EXT or entry_ext == ".zip":
+                continue
+            entry_cap = AUDIO_MAX_BYTES if entry_ext in MEDIA_EXTENSIONS else MAX_SIZE
+            if info.file_size > entry_cap:
+                continue
+            try:
+                entry_bytes = archive.read(info.filename)
+            except Exception:
+                continue
+            with tempfile.TemporaryDirectory(prefix="omai-zip-") as td:
+                entry_path = Path(td) / f"entry{entry_ext}"
+                entry_path.write_bytes(entry_bytes)
+                try:
+                    text = extract_text(entry_path, entry_ext, user_dir=None)
+                except Exception:
+                    text = ""
+            if text.strip():
+                chunks.append(f"[File dalam ZIP: {info.filename}]\n{text.strip()}")
+                total_chars += len(text)
+                if total_chars >= 200_000:
+                    break
+    return "\n\n".join(chunks)[:200_000]
+
+
 def extract_text(
     path: Path,
     ext: str,
@@ -309,7 +420,6 @@ def extract_text(
             import shutil, subprocess, tempfile
             from pypdf import PdfReader
             pdf_bytes = handle.read()
-            import io
             reader = PdfReader(io.BytesIO(pdf_bytes))
             extracted_pages = [
                 txt.strip()
@@ -373,6 +483,83 @@ def extract_text(
                         for row in shape.table.rows:
                             parts.append(" | ".join(cell.text.strip() for cell in row.cells))
             return "\n".join(parts)
+
+        if ext == ".zip":
+            return _extract_zip_entry_texts(handle.read(), path.name)
+
+        if ext in {".html", ".htm"}:
+            return _strip_html_text(handle.read().decode("utf-8", errors="ignore"))
+
+        if ext == ".epub":
+            chunks: list[str] = []
+            try:
+                with zipfile.ZipFile(io.BytesIO(handle.read())) as zf:
+                    chapter_names = sorted(
+                        name for name in zf.namelist()
+                        if name.lower().endswith((".xhtml", ".html", ".htm"))
+                        and "nav" not in Path(name).name.lower()
+                    )
+                    for chapter_name in chapter_names:
+                        try:
+                            raw_chapter = zf.read(chapter_name).decode("utf-8", errors="ignore")
+                        except Exception:
+                            continue
+                        chapter_text = _strip_html_text(raw_chapter)
+                        if chapter_text:
+                            chunks.append(chapter_text)
+            except Exception:
+                return ""
+            return "\n\n".join(chunks)[:200_000]
+
+        if ext == ".eml":
+            import tempfile
+            from email import policy as _email_policy
+            from email.parser import BytesParser as _BytesParser
+
+            try:
+                msg = _BytesParser(policy=_email_policy.default).parsebytes(handle.read())
+            except Exception:
+                return ""
+            chunks = []
+            for header_name in ("Subject", "From", "To", "Date"):
+                header_value = str(msg.get(header_name) or "").strip()
+                if header_value:
+                    chunks.append(f"{header_name}: {header_value}")
+            for part in msg.walk():
+                content_type = part.get_content_type()
+                disposition = str(part.get("Content-Disposition") or "")
+                filename = part.get_filename()
+                if filename and "attachment" in disposition:
+                    payload = part.get_payload(decode=True)
+                    attach_ext = Path(filename).suffix.lower()
+                    if (
+                        payload
+                        and len(payload) <= MAX_SIZE
+                        and attach_ext in ALLOWED_EXT
+                        and attach_ext not in IMAGE_EXTENSIONS
+                        and attach_ext != ".zip"
+                    ):
+                        with tempfile.TemporaryDirectory(prefix="omai-eml-") as td:
+                            attach_path = Path(td) / f"attachment{attach_ext}"
+                            attach_path.write_bytes(payload)
+                            try:
+                                attach_text = extract_text(attach_path, attach_ext, user_dir=None)
+                            except Exception:
+                                attach_text = ""
+                        if attach_text.strip():
+                            chunks.append(f"[Lampiran: {filename}]\n{attach_text.strip()}")
+                    continue
+                if content_type == "text/plain":
+                    payload_bytes = part.get_payload(decode=True)
+                    if payload_bytes:
+                        charset = part.get_content_charset() or "utf-8"
+                        chunks.append(payload_bytes.decode(charset, errors="ignore"))
+                elif content_type == "text/html":
+                    payload_bytes = part.get_payload(decode=True)
+                    if payload_bytes:
+                        charset = part.get_content_charset() or "utf-8"
+                        chunks.append(_strip_html_text(payload_bytes.decode(charset, errors="ignore")))
+            return "\n\n".join(chunk.strip() for chunk in chunks if chunk.strip())[:200_000]
 
     return ""
 

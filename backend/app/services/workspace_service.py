@@ -17,6 +17,7 @@ ALLOWED_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json",
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".odt", ".ods", ".odp", ".rtf",
+    ".zip", ".html", ".htm", ".epub", ".eml",
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
     ".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac",
     ".opus", ".aac", ".wma", ".aif", ".aiff", ".oga",
