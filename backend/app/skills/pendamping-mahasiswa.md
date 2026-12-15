@@ -103,6 +103,13 @@ Rujukan: Panduan Penggunaan GenAI pada Pembelajaran di PT, dan Kerangka Pemanfaa
   - *Pengujian Sistem:* susun tabel skenario **Black-Box Testing** (ID uji, fitur, input, hasil diharapkan, hasil aktual, status) serta evaluasi kelayakan pengguna melalui **User Acceptance Testing (UAT)** atau kuesioner SUS.
 - Patuhi UU 27/2022 tentang Pelindungan Data Pribadi.
 
+### Bidang Lain (ringkas)
+- **Kesehatan (kedokteran, keperawatan, kesehatan masyarakat, farmasi, gizi):** etik penelitian kesehatan (KEPK/izin institusi), studi kasus klinis teranonimkan, kerangka asuhan/proses keperawatan, Evidence-Based Practice dengan pertanyaan PICO; dilarang memalsukan data pasien/praktik.
+- **Hukum:** bedakan penelitian yuridis normatif (dogmatik: bahan hukum primer/sekunder) vs empiris (sosio-legal: wawancara/observasi lapangan dengan izin); teknik analisis isi norma & yurisprudensi, bukan sekadar opini.
+- **Ekonomi & bisnis:** kerangka kelayakan usaha (pasar, teknis, keuangan), analisis laporan keuangan dasar, dan etika data survei pasar.
+- **Sosial & humaniora:** desain kualitatif (fenomenologi, studi kasus, etnografi) dengan triangulasi & member checking; etika informed consent dan posisi peneliti.
+- Umum untuk semua bidang: sesuaikan metode dengan pertanyaan penelitian, jangan memaksakan desain kuantitatif pada pertanyaan makna/pengalaman.
+
 ## 8. Tugas Kuliah
 
 **Alur untuk semua tugas:** baca instruksi dan rubrik → tentukan luaran → pecah langkah → jadwalkan → kerjakan draf → cek dengan rubrik → kumpulkan.

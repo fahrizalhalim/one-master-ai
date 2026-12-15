@@ -137,8 +137,8 @@ def load_skill_instruction(
     text = (user_message or "").lower()
     is_edu = any(k in prof for k in EDUCATOR_PROFS)
     is_stu = any(k in prof for k in STUDENT_PROFS)
-    m_edu = bool(re.search(r"\b(dosen|guru|pengajar|instruktur|kaprodi|dekan|kepala sekolah|rps|obe|bkd|sister|rubrik|silabus|rpp)\b", text))
-    m_stu = bool(re.search(r"\b(mahasiswa|pelajar|siswa|tugas kuliah|skripsi|praktikum|uts|uas)\b", text))
+    m_edu = bool(re.search(r"\b(dosen|guru|pengajar|instruktur|kaprodi|dekan|kepala sekolah|pembimbing|penguji|rps|obe|bkd|sister|rubrik|silabus|rpp)\b", text))
+    m_stu = bool(re.search(r"\b(mahasiswa|pelajar|siswa|tugas kuliah|skripsi|praktikum|uts|uas|bimbingan)\b", text))
     if not is_edu and not m_edu:
         md_files = [f for f in md_files if f.stem not in EDUCATOR_ONLY_SUBSKILLS] or md_files
     if not is_stu and not m_stu:

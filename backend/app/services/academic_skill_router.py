@@ -143,6 +143,29 @@ _UMKM_EXCLUSIVE = re.compile(
     flags=re.IGNORECASE,
 )
 
+# Tri Dharma (registry) memuat ulang materi pengajaran harian yang sudah
+# ditangani lapis-1 (dosen.md/rps_obe.md). Untuk permintaan pengajaran
+# harian murni tanpa muatan karier dosen, tri-dharma tidak dimuat agar
+# prompt hemat dan tidak dobel.
+_TRI_CAREER_RE = re.compile(
+    r"\b(bkd|hibah|bima|akreditasi|serdos|jabatan|angka\s*kredit|lektor|profesor|"
+    r"pengabdian|sister|tri\s*dharma|tridharma|penelitian|publikasi|penjaminan\s*mutu)\b",
+    flags=re.IGNORECASE,
+)
+_DAILY_TEACH_RE = re.compile(
+    r"\b(rps|obe|cpl|cpmk|sub-?cpmk|rubrik|kisi-?kisi|soal|bahan\s*ajar|perkuliahan|silabus)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _suppress_daily_teaching_tridharma(scores: dict, haystack: str) -> None:
+    if (
+        "tri-dharma-perguruan-tinggi.md" in scores
+        and _DAILY_TEACH_RE.search(haystack)
+        and not _TRI_CAREER_RE.search(haystack)
+    ):
+        del scores["tri-dharma-perguruan-tinggi.md"]
+
 
 def _load_skill_body(filename: str) -> str:
     path = SKILLS_DIR / filename
@@ -221,6 +244,8 @@ def resolve_skill_context(
     ):
         del scores["manajemen-keuangan-umkm.md"]
 
+    _suppress_daily_teaching_tridharma(scores, primary_haystack)
+
     ranked_files = sorted(scores.keys(), key=lambda f: scores[f], reverse=True)[:2]
     meta_by_file = {s["file"]: s for s in SKILL_REGISTRY}
 
@@ -295,6 +320,7 @@ def match_academic_skills(
         and not _UMKM_EXCLUSIVE.search(primary_haystack)
     ):
         del scores["manajemen-keuangan-umkm.md"]
+    _suppress_daily_teaching_tridharma(scores, primary_haystack)
     return sorted(scores.keys(), key=lambda f: scores[f], reverse=True)[:2]
 
 
@@ -321,6 +347,46 @@ def build_academic_skill_block(
     return block
 
 
+_LAYER1_HIGHLIGHTS = [
+    (
+        "Mahasiswa: Belajar, Tugas Kuliah & Bimbingan Skripsi",
+        "Memahami materi, mode tutor interaktif, makalah/esai/praktikum, sitasi, pra-cek Turnitin, reviewer proposal & skripsi, persiapan sidang.",
+    ),
+    (
+        "Dosen: Pengajaran, RPS OBE, BKD/SISTER & Pengabdian",
+        "Bahan ajar, soal & rubrik, RPS berbasis OBE (CPL–CPMK), pelaporan BKD, hibah & pengabdian, kebijakan AI di kelas.",
+    ),
+    (
+        "Skripsi, Tesis & Disertasi",
+        "Proposal, matriks penelitian, Bab I–VI, seminar proposal/hasil, sidang, dan template penulisan.",
+    ),
+    (
+        "Karier, Beasiswa & Seleksi CPNS/PPPK",
+        "CV & surat lamaran, motivation letter, LPDP/KIP Kuliah, rencana studi, simulasi wawancara, persiapan SKD/SKB.",
+    ),
+    (
+        "ASN & Pemerintahan",
+        "SKP & penilaian kinerja, disiplin, cuti, pangkat/golongan, jabatan fungsional, telaahan staf, SAKIP/LAKIP, tata kelola desa & APBDes, sekretariat & jadwal kedinasan.",
+    ),
+    (
+        "Surat-Menyurat Resmi & Dokumen Kedinasan",
+        "Surat dinas, nota dinas, surat tugas/kuasa/keterangan, berita acara sesuai tata naskah resmi.",
+    ),
+    (
+        "Penelitian, Statistik & Publikasi",
+        "Desain penelitian, analisis data (SPSS/R/Python), validitas–reliabilitas, IMRaD, SINTA/Scopus, jawab reviewer.",
+    ),
+    (
+        "Akreditasi & Penjaminan Mutu",
+        "LED/LKPS, SPMI–AMI–PPEPP, pemetaan CPL kurikulum OBE, BAN-PT/LAM.",
+    ),
+    (
+        "Manajemen Proyek & Risiko",
+        "KAK/TOR, WBS, Gantt & jalur kritis, kurva S, RAB, risk register, earned value, laporan progres.",
+    ),
+]
+
+
 def format_available_skills_text(is_html: bool = False) -> str:
     """Bangun katalog daftar skill spesialis untuk perintah /skill."""
     if is_html:
@@ -338,6 +404,11 @@ def format_available_skills_text(is_html: bool = False) -> str:
                 f"   • Fokus: {summary}\n"
                 f"   • Contoh: <code>{ex}</code>\n"
             )
+        lines.append("<b>SKILL OTOMATIS LAINNYA (lapis topik)</b>")
+        for title, summary in _LAYER1_HIGHLIGHTS:
+            lines.append(
+                f"<b>• {html.escape(title)}</b> — {html.escape(summary)}\n"
+            )
         lines.append("💡 <i>Tips: Hasil analisis dapat langsung diekspor ke .docx, .xlsx, .pdf, atau .pptx.</i>")
         return "\n".join(lines).strip()
 
@@ -352,5 +423,8 @@ def format_available_skills_text(is_html: bool = False) -> str:
             f"- **Fokus:** {spec['summary']}\n"
             f"- **Contoh:** `{spec['example']}`\n"
         )
-    lines.append("💡 _Tips: Hasil analisis dari setiap skill dapat langsung Anda minta dalam format `.docx`, `.xlsx`, `.pdf`, atau `.pptx`._")
+        lines.append("**SKILL OTOMATIS LAINNYA (lapis topik)**")
+        for title, summary in _LAYER1_HIGHLIGHTS:
+            lines.append(f"- **{title}** — {summary}")
+        lines.append("💡 _Tips: Hasil analisis dari setiap skill dapat langsung Anda minta dalam format `.docx`, `.xlsx`, `.pdf`, atau `.pptx`._")
     return "\n".join(lines).strip()

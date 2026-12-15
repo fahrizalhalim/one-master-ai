@@ -125,7 +125,8 @@ SKILLS = {
         "jadwal", "surat keputusan", "sk pembimbing", "surat dinas",
         "surat tugas", "undangan", "pengumuman ujian", "draft sk",
         "surat", "pengumuman", "seminar", "ujian proposal", "ujian skripsi",
-        "penempatan ruang", "pengawas",
+        "penempatan ruang", "pengawas", "jadwal ujian", "jadwal",
+        "apbdes", "siskeudes", "dana desa", "musdes", "bumdes", "rpjmdes", "rkpdes", "silpa desa",
         "panduan situs", "situs desa", "panduan website", "panduan layanan",
         "cara pakai situs", "brosur cara pakai",
         "swot", "kpi", "strategi", "perencanaan strategis", "eksekutif",
@@ -166,6 +167,29 @@ SKILLS = {
         "kesan ai", "bau ai", "terdengar natural", "seperti manusia",
         "suara penulis", "gaya penulis",
     ],
+    "asn": [
+        "asn", "aparatur sipil negara", "pns", "pegawai negeri sipil", "pppk",
+        "skp", "sasaran kinerja", "penilaian kinerja", "e-kinerja", "siasn", "myasn",
+        "perilaku kerja", "predikat kinerja",
+        "cuti", "hukuman disiplin", "disiplin pns", "pelanggaran disiplin",
+        "pangkat", "golongan", "kenaikan pangkat", "kgb", "kenaikan gaji berkala",
+        "jabatan fungsional", "angka kredit", "dupak",
+        "tunjangan kinerja", "tukin", "mutasi", "rotasi jabatan", "pensiun", "taspen", "karpeg",
+        "telaahan staf", "sakip", "lakip", "renja", "rka-kl", "kinerja instansi", "ppk kepegawaian",
+        "uu asn", "uu 20/2023", "pp 94/2021", "perjanjian kerja pppk", "perpanjangan kontrak pppk",
+    ],
+    "karier_beasiswa": [
+        "curriculum vitae", "cv", "surat lamaran", "lamaran kerja", "cover letter",
+        "motivation letter", "personal statement", "esai motivasi", "rencana studi", "study plan",
+        "beasiswa", "lpdp", "kip kuliah", "wawancara kerja", "simulasi wawancara",
+        "fresh graduate", "seleksi administrasi", "sscasn",
+    ],
+    "manajemen_proyek_risiko": [
+        "manajemen proyek", "work breakdown structure", "wbs", "kurva s", "kurva-s",
+        "gantt", "jalur kritis", "critical path", "risk register", "mitigasi risiko",
+        "kerangka acuan kerja", "laporan progres", "laporan kemajuan proyek",
+        "earned value", "raci",
+    ],
 }
 
 GENERAL = "general"
@@ -182,7 +206,8 @@ PROFESSION_HOME_SKILL = {
     "keuangan_akuntansi": ("akuntan", "auditor", "analis keuangan", "keuangan"),
     "technology": ("developer", "engineer", "ai specialist", "cybersecurity", "it support", "system administrator", "ui/ux", "digital transformation", "cloud", "teknisi"),
     "business": ("pengusaha", "umkm", "manajer", "direktur", "konsultan bisnis", "business analyst", "project manager", "marketing", "marketer", "sales"),
-    "government": ("asn", "tni", "polri", "staf administrasi", "sekretaris", "pekerja sosial"),
+    "asn": ("asn", "pns", "pppk", "aparatur sipil negara", "pegawai negeri", "pejabat fungsional"),
+    "government": ("tni", "polri", "staf administrasi", "sekretaris", "pekerja sosial"),
 }
 
 
@@ -195,8 +220,21 @@ def _home_skill(profession: str) -> str | None:
 
 
 def route_skill(message: str, profession: str = "umum") -> str:
-    if re.search(r"\b(skripsi|tesis|disertasi|desertasi|matriks\s+penelitian|tabulasi\s+kuesioner|sempro|semhas|promovendus)\b", str(message or ""), flags=re.IGNORECASE):
-        return "skripsi_tesis_disertasi"
+    _msg = str(message or "")
+    if re.search(r"\b(skripsi|tesis|disertasi|desertasi|matriks\s+penelitian|tabulasi\s+kuesioner|sempro|semhas|promovendus)\b", _msg, flags=re.IGNORECASE):
+        # Niat review/bimbingan atas naskah TIDAK boleh ditelan file generik
+        # skripsi: arahkan ke "academic" agar subskill reviewer/bimbingan/
+        # pra-integritas yang kaya ikut terpilih oleh loader.
+        _review_intent = re.search(
+            r"\b(review|periksa|telaah|koreksi|bimbing\w*|penguji|turnitin|similaritas|indeks kesamaan|plagiarisme|catatan perbaikan)\b",
+            _msg, flags=re.IGNORECASE,
+        )
+        _jadwal_intent = re.search(r"\b(jadwal|penjadwalan|ruang ujian|pengawas)\b", _msg, flags=re.IGNORECASE)
+        if _review_intent and not _jadwal_intent:
+            return "academic"
+        if not _jadwal_intent:
+            return "skripsi_tesis_disertasi"
+        # Niat jadwal ujian: jatuh ke scoring kata kunci (government: surat_sk_jadwal).
     if re.search(r"\b(verifikasi\s+fakta|cek\s+fakta|fact\s*check|audit\s+fakta|cek\s+klaim|verifikasi\s+referensi|audit\s+pustaka|cek\s+doi|halusinasi\s+ai)\b", str(message or ""), flags=re.IGNORECASE):
         return "verifikasi_fakta"
     if re.search(r"\b(otomatisasi|otomasi|agen\s+ai|ai\s+agent|workflow\s+ai|alur\s+kerja\s+ai|n8n|blueprint\s+otomasi|rancangan\s+otomatisasi)\b", str(message or ""), flags=re.IGNORECASE):
@@ -206,7 +244,7 @@ def route_skill(message: str, profession: str = "umum") -> str:
     if re.search(r"\b(evaluasi\s+ai|evaluasi\s+skill|uji\s+skill|pengujian\s+skill|pengujian\s+sistem\s+ai|soal\s+uji|lembar\s+uji|uji\s+regresi|audit\s+mutu\s+skill)\b", str(message or ""), flags=re.IGNORECASE):
         return "evaluasi_ai"
     if re.search(r"\btelaahan\s+staf\b", str(message or ""), flags=re.IGNORECASE):
-        return "government"
+        return "asn"
     if re.search(r"\b(surat\s+(?:dinas|tugas|perintah|undangan|edaran|keputusan|keterangan|kuasa|pengantar|permohonan|pernyataan|balasan|resmi)|nota\s+dinas|berita\s+acara|surat\s+menyurat)\b", str(message or ""), flags=re.IGNORECASE):
         return "surat_menyurat"
     if re.search(r"\b(coretax|pph\s*(?:21|23|25|29|final|pasal\s*4)|ppn\s*12%|dpp\s+nilai\s+lain|pmk\s*(?:131|81|168)|faktur\s+pajak|e-?faktur|e-?bupot|bpa1|spt\s*(?:masa|tahunan)|rekonsiliasi\s+pajak|audit\s+pajak|kepatuhan\s+pajak|perpajakan|pajak\s+(?:umkm|konstruksi|penghasilan|indonesia))\b", str(message or ""), flags=re.IGNORECASE):
@@ -220,7 +258,11 @@ def route_skill(message: str, profession: str = "umum") -> str:
     if re.search(r"\b(notulensi(?:\s+rapat)?|minutes\s+of\s+meeting|ringkasan\s+eksekutif|executive\s+summary|eyd\s*(?:edisi\s*)?v|puebi|proofreading|copyediting|abstract\s+polishing|sunting(?:kan)?\s+(?:naskah|bahasa|abstrak)|penyuntingan\s+bahasa|terjemah(?:kan|an)?\s+(?:akademik|jurnal|abstrak|naskah))\b", str(message or ""), flags=re.IGNORECASE):
         return "editorial_penerjemahan"
 
-    if re.search(r"\b(cv\s+ats|curriculum\s+vitae|cover\s+letter|surat\s+lamaran\s+kerja|esai\s+motivasi|personal\s+statement|rencana\s+studi|study\s+plan|beasiswa|lpdp|wawancara\s+kerja|simulasi\s+wawancara|cpns|pppk)\b", str(message or ""), flags=re.IGNORECASE):
+    if re.search(r"\b(cv\s+ats|curriculum\s+vitae|cover\s+letter|surat\s+lamaran\s+kerja|esai\s+motivasi|personal\s+statement|rencana\s+studi|study\s+plan|beasiswa|lpdp|wawancara\s+kerja|simulasi\s+wawancara)\b", str(message or ""), flags=re.IGNORECASE):
+        return "karier_beasiswa"
+    if re.search(r"\b((?:latihan|soal|tes|simulasi|persiapan|seleksi|pendaftaran|skd|skb)\W{0,30}(?:cpns|pppk)|(?:cpns|pppk)\W{0,30}(?:seleksi|tes|soal|latihan|persiapan|pendaftaran|administrasi|sscasn))\b", str(message or ""), flags=re.IGNORECASE):
+        # CPNS/PPPK hanya ke karier bila konteksnya persiapan peserta;
+        # pertanyaan kepegawaian PPPK (perjanjian kerja, hak) ke skill asn via scoring.
         return "karier_beasiswa"
     if re.search(r"\b(work\s+breakdown\s+structure|\bwbs\b|kurva[\s-]?s|gantt\s+chart|risk\s+register|mitigasi\s+risiko|kerangka\s+acuan\s+kerja|\bkak\b|\btor\b|laporan\s+(?:progres|kemajuan)\s+proyek|manajemen\s+proyek)\b", str(message or ""), flags=re.IGNORECASE):
         return "manajemen_proyek_risiko"
@@ -254,7 +296,10 @@ def route_skill(message: str, profession: str = "umum") -> str:
         return "presentation"
 
     if scores[best] == 0:
-        return GENERAL
+        # Tanpa kata kunci cocok, profesi pengguna tetap menentukan home
+        # skill (mis. mahasiswa bertanya generik -> academic, ASN -> asn).
+        home_zero = _home_skill(profession)
+        return home_zero if home_zero and home_zero in SKILLS else GENERAL
 
     home = _home_skill(profession)
     if home and home in scores and scores[home] > 0 and (scores[best] - scores[home]) <= 1:
