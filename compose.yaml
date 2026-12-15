@@ -26,7 +26,7 @@ services:
     environment:
       POSTGRES_DB: onemaster
       POSTGRES_USER: onemaster
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-ubah_password_ini}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD wajib diisi di .env root}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro

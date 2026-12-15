@@ -49,26 +49,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const lastActivityRef = useRef<number>(0);
   const lastStorageWriteRef = useRef<number>(0);
   const idleLogoutTriggeredRef = useRef<boolean>(false);
+  const tokenRef = useRef<string | null>(null);
 
-  // Pulihkan token dan profil yang tersimpan saat aplikasi dibuka.
+  // Pulihkan sesi dari cookie HttpOnly (token tidak lagi disimpan di
+  // localStorage). Token lama di localStorage dipakai sekali untuk
+  // migrasi: /auth/me menerbitkan cookie, lalu kunci lama dihapus.
   useEffect(() => {
-    const storedToken = localStorage.getItem("oma_token");
-    const storedUser = localStorage.getItem("oma_user");
-
-    if (!storedToken) {
-      setLoading(false);
-      return;
-    }
-
     const rawLast = localStorage.getItem(ACTIVITY_STORAGE_KEY);
     const lastAct = rawLast ? Number(rawLast) : NaN;
     const now = Date.now();
 
     if (Number.isFinite(lastAct) && lastAct > 0 && now - lastAct >= IDLE_TIMEOUT_MS) {
+      localStorage.removeItem(ACTIVITY_STORAGE_KEY);
       localStorage.removeItem("oma_token");
       localStorage.removeItem("oma_user");
-      localStorage.removeItem(ACTIVITY_STORAGE_KEY);
-      setLoading(false);
+      fetch(`${API_URL}/api/v1/auth/logout-all`, {
+        method: "POST",
+        credentials: "include",
+      }).catch(() => {});
       if (window.location.pathname !== "/login") {
         window.location.replace("/login");
       }
@@ -82,49 +80,66 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       lastActivityRef.current = lastAct;
     }
 
-    setToken(storedToken);
-
-    if (storedUser) {
+    let cancelled = false;
+    (async () => {
+      const legacyToken = localStorage.getItem("oma_token");
       try {
-        setUser(JSON.parse(storedUser));
+        const res = await fetch(`${API_URL}/api/v1/auth/me`, {
+          credentials: "include",
+          headers: legacyToken ? { Authorization: `Bearer ${legacyToken}` } : {},
+        });
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json();
+          const { access_token: freshToken, ...freshUser } = data;
+          if (freshToken) {
+            tokenRef.current = freshToken;
+            setToken(freshToken);
+          }
+          setUser(freshUser);
+        }
       } catch {
+        // Backend sementara tidak terjangkau; cookie dapat dicoba lagi
+        // pada pemuatan berikutnya.
+      } finally {
+        localStorage.removeItem("oma_token");
         localStorage.removeItem("oma_user");
+        if (!cancelled) setLoading(false);
       }
-    }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Periksa sesi aktif dan deteksi pencabutan dari perangkat lain.
   useEffect(() => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-
     let cancelled = false;
 
     async function refreshProfile() {
       try {
         const res = await fetch(`${API_URL}/api/v1/auth/me`, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: tokenRef.current
+            ? { Authorization: `Bearer ${tokenRef.current}` }
+            : {},
         });
 
         if (cancelled) return;
 
         if (res.ok) {
-          const freshUser = await res.json();
-
-          if (!cancelled && localStorage.getItem("oma_token") === token) {
-            setUser(freshUser);
-            localStorage.setItem("oma_user", JSON.stringify(freshUser));
+          const data = await res.json();
+          const { access_token: freshToken, ...freshUser } = data;
+          setUser(freshUser);
+          if (freshToken) {
+            tokenRef.current = freshToken;
+            setToken(freshToken);
           }
-        } else if (
-          res.status === 401 &&
-          localStorage.getItem("oma_token") === token
-        ) {
+        } else if (res.status === 401 && tokenRef.current) {
+          tokenRef.current = null;
           setToken(null);
           setUser(null);
-          localStorage.removeItem("oma_token");
-          localStorage.removeItem("oma_user");
           localStorage.removeItem(ACTIVITY_STORAGE_KEY);
         }
       } catch {
@@ -141,11 +156,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.clearInterval(sessionCheck);
     };
-  }, [token]);
+  }, []);
 
   // Auto-logout jika tidak ada aktivitas selama 30 menit (berlaku untuk User & Admin).
   useEffect(() => {
-    if (!token) return;
+    if (!user) return;
 
     idleLogoutTriggeredRef.current = false;
     const initNow = Date.now();
@@ -161,22 +176,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (idleLogoutTriggeredRef.current) return;
       idleLogoutTriggeredRef.current = true;
 
-      const currentToken = localStorage.getItem("oma_token") || token;
+      const currentToken = tokenRef.current;
+      tokenRef.current = null;
       localStorage.removeItem("oma_token");
       localStorage.removeItem("oma_user");
       localStorage.removeItem(ACTIVITY_STORAGE_KEY);
       setToken(null);
       setUser(null);
 
-      if (currentToken) {
-        fetch(`${API_URL}/api/v1/auth/logout-all`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${currentToken}` },
-          keepalive: true,
-        }).catch(() => {
-          // Abaikan kegagalan jaringan saat auto-logout idle.
-        });
-      }
+      fetch(`${API_URL}/api/v1/auth/logout-all`, {
+        method: "POST",
+        credentials: "include",
+        headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
+        keepalive: true,
+      }).catch(() => {
+        // Abaikan kegagalan jaringan saat auto-logout idle.
+      });
 
       if (window.location.pathname !== "/login") {
         window.location.replace("/login");
@@ -244,9 +259,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener("focus", checkIdleTimeout);
       window.clearInterval(idleTimer);
     };
-  }, [token]);
+  }, [user]);
 
-  // Sinkronkan perubahan login/logout dan aktivitas dari tab browser lain.
+  // Sinkronkan waktu aktivitas antar-tab browser.
   useEffect(() => {
     function syncSession(event: StorageEvent) {
       if (event.key === ACTIVITY_STORAGE_KEY && event.newValue) {
@@ -254,29 +269,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (Number.isFinite(ts) && ts > lastActivityRef.current) {
           lastActivityRef.current = ts;
         }
-        return;
-      }
-
-      if (
-        event.key !== "oma_token" &&
-        event.key !== "oma_user" &&
-        event.key !== null
-      ) return;
-
-      const storedToken = localStorage.getItem("oma_token");
-      const storedUser = localStorage.getItem("oma_user");
-
-      setToken(storedToken);
-
-      if (!storedToken || !storedUser) {
-        setUser(null);
-        return;
-      }
-
-      try {
-        setUser(JSON.parse(storedUser));
-      } catch {
-        setUser(null);
       }
     }
 
@@ -284,27 +276,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("storage", syncSession);
   }, []);
 
+  // Token hanya di memori; kredensial persisten adalah cookie HttpOnly
+  // yang diterbitkan backend. Kunci lama dibersihkan saat migrasi.
   const persist = useCallback((newToken: string, newUser: User) => {
     const now = Date.now();
     lastActivityRef.current = now;
     lastStorageWriteRef.current = now;
     idleLogoutTriggeredRef.current = false;
+    tokenRef.current = newToken;
     setToken(newToken);
     setUser(newUser);
-    localStorage.setItem("oma_token", newToken);
-    localStorage.setItem("oma_user", JSON.stringify(newUser));
+    localStorage.removeItem("oma_token");
+    localStorage.removeItem("oma_user");
     localStorage.setItem(ACTIVITY_STORAGE_KEY, String(now));
   }, []);
 
   const updateToken = useCallback((newToken: string) => {
+    tokenRef.current = newToken;
     setToken(newToken);
-    localStorage.setItem("oma_token", newToken);
+    localStorage.removeItem("oma_token");
   }, []);
 
   const login = useCallback(
     async (identifier: string, password: string) => {
       const res = await fetch(`${API_URL}/api/v1/auth/login`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ username: identifier.trim(), password }),
       });
@@ -327,6 +324,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }) => {
       const res = await fetch(`${API_URL}/api/v1/auth/register`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
@@ -350,13 +348,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     );
     if (!confirmed) return;
 
-    const currentToken = localStorage.getItem("oma_token") || token;
+    const currentToken = tokenRef.current;
 
     if (currentToken) {
       try {
         const res = await fetch(`${API_URL}/api/v1/auth/logout-all`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${currentToken}` },
+          credentials: "include",
+          headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
         });
 
         if (!res.ok) {
@@ -378,6 +377,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    tokenRef.current = null;
     setToken(null);
     setUser(null);
     localStorage.removeItem("oma_token");

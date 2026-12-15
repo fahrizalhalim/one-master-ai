@@ -1,23 +1,30 @@
 from collections import defaultdict
+import ipaddress
 import logging
 import math
+import os
 from threading import Lock
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 import re
 
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import (
+    AUTH_COOKIE_NAME,
+    get_current_user,
+    get_current_user_token,
+)
 from app.models.database import get_db
 from app.models.user import User
 from app.models.subscription import SubscriptionPlan, UserSubscription, TokenWallet
 from app.services.storage_service import _has_successful_topup
 from app.services.token_service import utc_now, wit_now
 from app.services.auth_service import (
+    ACCESS_TOKEN_EXPIRE_HOURS,
     create_access_token,
     hash_password,
     verify_password,
@@ -33,17 +40,49 @@ WINDOW_SECONDS = 60
 
 
 def _get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """IP klien sebenarnya.
+
+    Header forwarded hanya dipercaya bila peer langsung adalah proxy
+    tepercaya (loopback/jaringan privat Docker tempat Caddy berjalan).
+    Dalam kasus itu IP asli diambil dari X-Real-IP atau entri TERAKHIR
+    X-Forwarded-For (ditambahkan proxy), bukan entri pertama yang dapat
+    dipalsukan klien. Peer publik mengabaikan semua header forwarded.
+    """
+    peer = request.client.host if request.client else "unknown"
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not (peer_ip.is_loopback or peer_ip.is_private):
+        return peer
+
+    candidates = [
+        request.headers.get("x-real-ip", ""),
+        *(request.headers.get("x-forwarded-for", "").split(",")[::-1]),
+    ]
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+    return peer
 
 
 def _enforce_rate_limit(key: str) -> None:
     now = time.monotonic()
     with _RATE_LOCK:
         if len(_ATTEMPTS) > 10000:
-            _ATTEMPTS.clear()
+            # Sapu hanya bucket kedaluwarsa; jangan kosongkan semua
+            # (me-reset counter penyerang yang justru ingin dibatasi).
+            stale = [
+                k for k, v in _ATTEMPTS.items()
+                if all(now - t >= WINDOW_SECONDS for t in v)
+            ]
+            for k in stale:
+                del _ATTEMPTS[k]
         recent = [t for t in _ATTEMPTS[key] if now - t < WINDOW_SECONDS]
         if len(recent) >= MAX_ATTEMPTS:
             _ATTEMPTS[key] = recent
@@ -54,6 +93,30 @@ def _enforce_rate_limit(key: str) -> None:
             )
         recent.append(now)
         _ATTEMPTS[key] = recent
+
+
+def _cookie_secure(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if request.headers.get("x-forwarded-proto", "").lower() == "https":
+        return True
+    return os.environ.get("API_PUBLIC_BASE_URL", "").startswith("https://")
+
+
+def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
+    response.set_cookie(
+        AUTH_COOKIE_NAME,
+        token,
+        max_age=ACCESS_TOKEN_EXPIRE_HOURS * 3600,
+        path="/",
+        httponly=True,
+        secure=_cookie_secure(request),
+        samesite="lax",
+    )
+
+
+def _clear_auth_cookie(response: Response) -> None:
+    response.delete_cookie(AUTH_COOKIE_NAME, path="/")
 
 
 # ---------- Schemas ----------
@@ -94,6 +157,21 @@ def _phone_lookup_candidates(raw: str) -> list[str]:
     return candidates
 
 
+def _login_account_key(identifier: str, user_id: str | None) -> str:
+    """Kunci rate-limit per akun yang tahan variasi format identifier.
+
+    Bila akun ditemukan, bucket memakai ID akun sehingga semua format
+    email/nomor HP untuk akun yang sama berbagi satu counter.
+    """
+    if user_id:
+        return f"login_user:{user_id}"
+    if "@" in identifier:
+        return f"login_id:{identifier}"
+    normalized = _normalize_phone(identifier)
+    digits = re.sub(r"\D", "", identifier)
+    return f"login_id:{normalized or digits or identifier}"
+
+
 class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8, max_length=128)
@@ -124,6 +202,9 @@ class UserInfo(BaseModel):
     package_days_remaining: int | None = None
     package_is_default: bool = True
     has_topup: bool = False
+    # Hanya diisi respons /auth/me untuk klien berbasis cookie;
+    # token akses ephemeral (memori), bukan kredensial persisten.
+    access_token: str | None = None
 
     class Config:
         from_attributes = True
@@ -131,6 +212,11 @@ class UserInfo(BaseModel):
 
 class MessageResponse(BaseModel):
     message: str
+
+
+class ChangePasswordResponse(MessageResponse):
+    access_token: str
+    token_type: str = "bearer"
 
 
 
@@ -194,7 +280,10 @@ def build_user_info(db: Session, user: User) -> UserInfo:
     status_code=status.HTTP_201_CREATED,
 )
 def register(
-    request: Request, data: RegisterRequest, db: Session = Depends(get_db)
+    request: Request,
+    response: Response,
+    data: RegisterRequest,
+    db: Session = Depends(get_db),
 ):
     _enforce_rate_limit(f"register:{_get_client_ip(request)}")
     # Cek email sudah terdaftar
@@ -258,12 +347,14 @@ def register(
 
     # Akun baru langsung aktif dan dapat langsung login setelah pendaftaran.
     token = create_access_token({"sub": user.id, "sv": user.token_version})
+    _set_auth_cookie(response, request, token)
     return TokenResponse(access_token=token, user=build_user_info(db, user))
 
 
 @router.post("/login", response_model=TokenResponse)
 def login(
     request: Request,
+    response: Response,
     form: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
@@ -271,7 +362,6 @@ def login(
     identifier = form.username.lower().strip()
     user_agent = request.headers.get("user-agent", "-")
     _enforce_rate_limit(f"login_ip:{client_ip}")
-    _enforce_rate_limit(f"login_id:{identifier}")
 
     if "@" in identifier:
         user = db.query(User).filter(User.email == identifier).first()
@@ -281,6 +371,12 @@ def login(
             user = db.query(User).filter(User.phone.in_(phone_cands)).first()
         else:
             user = db.query(User).filter(User.email == identifier).first()
+
+    # Counter per akun (ID bila ditemukan, identifier ternormalisasi bila
+    # tidak) sehingga variasi format nomor HP/email tidak melewati batas.
+    _enforce_rate_limit(
+        _login_account_key(identifier, str(user.id) if user else None)
+    )
 
     if user is None or not verify_password(form.password, user.password_hash):
         logger.warning(
@@ -320,17 +416,20 @@ def login(
         logger.info("AUTH_ADMIN_LOGIN ip=%s email=%s", client_ip, user.email)
 
     token = create_access_token({"sub": user.id, "sv": user.token_version})
+    _set_auth_cookie(response, request, token)
     return TokenResponse(access_token=token, user=build_user_info(db, user))
 
 
 @router.post("/logout-all", response_model=MessageResponse)
 def logout_all(
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Cabut seluruh sesi web dengan menaikkan versi token akun."""
     current_user.token_version += 1
     db.commit()
+    _clear_auth_cookie(response)
     return MessageResponse(
         message="Semua sesi akun berhasil dikeluarkan. Silakan login kembali."
     )
@@ -338,10 +437,21 @@ def logout_all(
 
 @router.get("/me", response_model=UserInfo)
 def me(
-    current_user: User = Depends(get_current_user),
+    request: Request,
+    response: Response,
+    auth: tuple[User, str, bool] = Depends(get_current_user_token),
     db: Session = Depends(get_db),
 ):
-    return build_user_info(db, current_user)
+    current_user, _presented_token, via_cookie = auth
+    info = build_user_info(db, current_user)
+    fresh_token = create_access_token(
+        {"sub": current_user.id, "sv": current_user.token_version}
+    )
+    info.access_token = fresh_token
+    if not via_cookie:
+        # Migrasi klien lama berbasis Bearer/localStorage ke cookie.
+        _set_auth_cookie(response, request, fresh_token)
+    return info
 
 
 class ChangePasswordRequest(BaseModel):
@@ -349,13 +459,19 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=8, max_length=128)
 
 
-@router.post("/change-password", response_model=MessageResponse)
+@router.post("/change-password", response_model=ChangePasswordResponse)
 def change_password(
     data: ChangePasswordRequest,
+    request: Request,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Ubah password akun yang sedang login (admin maupun user)."""
+    """Ubah password akun yang sedang login (admin maupun user).
+
+    Menaikkan token_version sehingga seluruh token lama (termasuk yang
+    mungkin bocor) langsung dicabut; sesi saat ini menerima token baru.
+    """
     if not verify_password(data.current_password, current_user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -367,5 +483,13 @@ def change_password(
             detail="Password baru tidak boleh sama dengan password lama.",
         )
     current_user.password_hash = hash_password(data.new_password)
+    current_user.token_version += 1
     db.commit()
-    return MessageResponse(message="Password berhasil diperbarui.")
+    fresh_token = create_access_token(
+        {"sub": current_user.id, "sv": current_user.token_version}
+    )
+    _set_auth_cookie(response, request, fresh_token)
+    return ChangePasswordResponse(
+        message="Password berhasil diperbarui.",
+        access_token=fresh_token,
+    )

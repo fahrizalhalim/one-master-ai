@@ -2,7 +2,18 @@ import os
 from pathlib import Path
 
 # Muat .env dari file (lokal) ATAU environment variable (Docker container).
-ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
+# Satu sumber kebenaran: .env di root repo. Pencarian ke atas agar tetap
+# benar saat kode berjalan dari backend/app/core (lokal) maupun /app/app/core
+# (container, di mana env sudah disuntik Compose dari .env root).
+def _find_env_path() -> Path:
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / ".env"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).resolve().parents[3] / ".env"
+
+
+ENV_PATH = _find_env_path()
 
 
 def load_env() -> dict:
@@ -29,14 +40,19 @@ OPENAI_BASE_URL = _get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 OPENAI_MODEL = _get("OPENAI_MODEL", "gpt-4o-mini")
 GROQ_API_KEY = _get("GROQ_API_KEY")
 GROQ_BASE_URL = _get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
-DATABASE_URL = _get(
-    "DATABASE_URL",
-    "postgresql+psycopg://onemaster:onemaster@db:5432/onemaster",
-)
-JWT_SECRET_KEY = _get(
-    "JWT_SECRET_KEY",
-    "ubah-ini-di-env-produksi-58f8b3c1",
-)
+DATABASE_URL = _get("DATABASE_URL")
+if not DATABASE_URL:
+    # Fail-fast: tidak ada kredensial default yang diketahui publik.
+    raise RuntimeError(
+        "DATABASE_URL wajib diisi pada .env root atau environment. "
+        "Kredensial default tidak lagi disediakan."
+    )
+JWT_SECRET_KEY = _get("JWT_SECRET_KEY")
+if len(JWT_SECRET_KEY) < 32 or JWT_SECRET_KEY == "ubah-ini-di-env-produksi-58f8b3c1":
+    raise RuntimeError(
+        "JWT_SECRET_KEY wajib diisi (minimal 32 karakter) pada .env root "
+        "atau environment."
+    )
 # Dokumentasi API publik (/docs, /openapi.json). Default tertutup di produksi.
 # Set "true" hanya saat development lokal.
 API_DOCS_PUBLIC = _get("API_DOCS_PUBLIC", "false").lower() in ("1", "true", "yes")
