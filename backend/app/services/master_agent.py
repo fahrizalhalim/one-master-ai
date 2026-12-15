@@ -322,23 +322,31 @@ def _ask_legacy(
     max_output_tokens: int = 4096,
     image_data_url: str | None = None,
     cancel_event=None,
+    image_data_urls: list[str] | None = None,
 ) -> dict:
     """Panggil Ai.sumopod dengan batas output dari reservasi."""
     import os
     output_limit = max(1024, min(int(max_output_tokens), 16000))
 
+    _vision_urls: list[str] = []
     if image_data_url:
+        _vision_urls.append(image_data_url)
+    for _u in (image_data_urls or []):
+        if _u and _u not in _vision_urls:
+            _vision_urls.append(_u)
+
+    if _vision_urls:
         vision_model = (os.getenv("OPENAI_VISION_MODEL", OPENAI_VISION_MODEL) or OPENAI_VISION_MODEL).strip()
         try:
+            _content_blocks: list[dict] = [{"type": "text", "text": prompt}]
+            for _u in _vision_urls:
+                _content_blocks.append({"type": "image_url", "image_url": {"url": _u}})
             raw_resp = client.chat.completions.with_raw_response.create(
                 model=vision_model,
                 messages=[
                     {
                         "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": image_data_url}},
-                        ],
+                        "content": _content_blocks,
                     }
                 ],
                 max_tokens=min(output_limit, 4096),
@@ -580,11 +588,13 @@ def _should_use_sumopod_primary(
     file_text: str = "",
     document_mode: bool = False,
     image_data_url: str | None = None,
+    image_data_urls: list[str] | None = None,
 ) -> bool:
     """True jika permintaan mengolah/membuat data atau file (wajib model utama Sumopod)."""
+    _has_images = bool(image_data_url or image_data_urls)
     ft = file_text or ""
     is_audio_only = bool(
-        not image_data_url
+        not _has_images
         and (
             "[Transkrip Audio:" in ft
             or re.search(r"\.(?:mp3|wav|m4a|ogg|webm|flac)\b", ft[:350], flags=re.IGNORECASE)
@@ -592,7 +602,7 @@ def _should_use_sumopod_primary(
     )
     if is_audio_only and not _DIRECT_FILE_CMD_RE.search((user_message or "").strip()):
         return False
-    if document_mode or image_data_url:
+    if document_mode or _has_images:
         return True
     ft = file_text or ""
     if (
@@ -619,8 +629,17 @@ def ask_ai(
     prefer_sumopod: bool = False,
     cancel_event=None,
     cache_key: str | None = None,
+    image_data_urls: list[str] | None = None,
 ) -> dict:
     """Sumopod untuk olah/buat data & file; OpenRouter (:free) -> Groq untuk chat biasa."""
+    _all_image_urls: list[str] = []
+    if image_data_url:
+        _all_image_urls.append(image_data_url)
+    for _u in (image_data_urls or []):
+        if _u and _u not in _all_image_urls:
+            _all_image_urls.append(_u)
+    image_data_urls = _all_image_urls or None
+    image_data_url = _all_image_urls[0] if _all_image_urls else None
     from app.services.llm_router import (
         RouterCancelledError,
         RouterFallbackError,
@@ -641,7 +660,7 @@ def ask_ai(
         except ProviderCallError as groq_error:
             if not groq_error.safe_to_refund:
                 raise
-            return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url)
+            return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url, image_data_urls=image_data_urls)
 
     def _compact_prompt_for_free_failover(raw_p: str, max_chars: int = 26000) -> str:
         if len(raw_p) <= max_chars:
@@ -665,6 +684,7 @@ def ask_ai(
                     provider_route=route_tag,
                     max_output_tokens=output_limit,
                     image_data_url=image_data_url,
+                    image_data_urls=image_data_urls,
                 )
             except ProviderCancelledError:
                 raise
@@ -690,6 +710,7 @@ def ask_ai(
                 failover_prompt,
                 max_output_tokens=output_limit,
                 image_data_url=image_data_url,
+                image_data_urls=image_data_urls,
                 cancel_event=cancel_event,
             )
             res["provider_route"] = "failover_from_sumopod"
@@ -764,7 +785,7 @@ def ask_ai(
         or_reason = "circuit_open"
     else:
         try:
-            res = ask_openrouter_primary(prompt, max_output_tokens=output_limit, image_data_url=image_data_url, cancel_event=cancel_event)
+            res = ask_openrouter_primary(prompt, max_output_tokens=output_limit, image_data_url=image_data_url, image_data_urls=image_data_urls, cancel_event=cancel_event)
             circuit_breaker.record_success("openrouter")
             if cacheable:
                 store_semantic_cache(effective_cache_query, res.get("text", ""), res.get("provider", "openrouter"), res.get("model", ""))
@@ -779,7 +800,7 @@ def ask_ai(
 
 
     try:
-        return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url)
+        return _ask_legacy(prompt, cancel_event=cancel_event, provider_route="fallback", max_output_tokens=output_limit, image_data_url=image_data_url, image_data_urls=image_data_urls)
     except ProviderCallError as legacy_error:
         raise ProviderCallError(
             "OpenRouter, Groq, dan Ai.sumopod gagal memproses permintaan.",
@@ -1050,6 +1071,7 @@ def master_agent(
     max_output_tokens: int = 4096,
     image_data_url: str | None = None,
     cancel_event=None,
+    image_data_urls: list[str] | None = None,
 ) -> dict:
     """Jalankan Master Agent dengan batas output reservasi."""
     prepared = prepared or prepare_master_prompt(
@@ -1072,6 +1094,7 @@ def master_agent(
         file_text=file_text,
         document_mode=document_mode,
         image_data_url=image_data_url,
+        image_data_urls=image_data_urls,
     )
     _raw_q = (user_message or "").strip()
     _is_contextual = bool(
@@ -1085,6 +1108,7 @@ def master_agent(
         _raw_q
         if (
             not image_data_url
+            and not image_data_urls
             and not document_mode
             and not use_sumopod
             and not (file_text or "").strip()
@@ -1099,6 +1123,7 @@ def master_agent(
         model_id=model_id,
         max_output_tokens=min(max_output_tokens, 16000),
         image_data_url=image_data_url,
+        image_data_urls=image_data_urls,
         prefer_sumopod=use_sumopod,
         cancel_event=cancel_event,
         cache_key=_clean_cache_key if _clean_cache_key else None,

@@ -520,10 +520,16 @@ export default function Home() {
       }
       if (!res.ok) throw new Error(data.detail || "Gagal memproses");
       if (data.file_context?.filename) {
+        const figureNote =
+          typeof data.file_context.figures === "number" && data.file_context.figures > 0
+            ? ` · ${data.file_context.figures} gambar ditinjau dengan vision`
+            : data.file_context.figures === 0
+              ? " · tidak ada gambar tertanam terdeteksi"
+              : "";
         setFileNotice(
-          data.file_context.auto
+          (data.file_context.auto
             ? `Server otomatis melampirkan file terakhir untuk jawaban ini: ${data.file_context.filename}`
-            : `Jawaban ini berdasarkan file: ${data.file_context.filename}`
+            : `Jawaban ini berdasarkan file: ${data.file_context.filename}`) + figureNote
         );
       }
       setMessages((m) => [

@@ -203,7 +203,7 @@ def _parse_usage(resp, prompt: str, answer: str) -> tuple[int, int]:
     return max(1, len(prompt) // 4), max(1, len(answer) // 4)
 
 
-def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_data_url: str | None = None, cancel_event=None) -> dict:
+def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_data_url: str | None = None, cancel_event=None, image_data_urls: list[str] | None = None) -> dict:
     if cancel_event is not None and cancel_event.is_set():
         raise RouterCancelledError(0, 0, "openrouter", OR_MODEL, "primary")
     if not OPENROUTER_API_KEY:
@@ -218,9 +218,21 @@ def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_dat
             + "\n\n[... Potongan tengah dokumen panjang diringkas agar sesuai batas konteks model gratis ...]\n\n"
             + safe_prompt[-11500:]
         )
-    cands = [OR_VISION_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"] if image_data_url else [OR_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"]
+    _all_urls: list[str] = []
+    if image_data_url:
+        _all_urls.append(image_data_url)
+    for _u in (image_data_urls or []):
+        if _u and _u not in _all_urls:
+            _all_urls.append(_u)
+    cands = [OR_VISION_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"] if _all_urls else [OR_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"]
     models = list(dict.fromkeys(cands))[:4]
-    msgs = [{"role": "user", "content": [{"type": "text", "text": safe_prompt}, {"type": "image_url", "image_url": {"url": image_data_url}}]}] if image_data_url else [{"role": "user", "content": safe_prompt}]
+    if _all_urls:
+        _blocks: list[dict] = [{"type": "text", "text": safe_prompt}]
+        for _u in _all_urls:
+            _blocks.append({"type": "image_url", "image_url": {"url": _u}})
+        msgs = [{"role": "user", "content": _blocks}]
+    else:
+        msgs = [{"role": "user", "content": safe_prompt}]
     last_err, last_reason = None, "cooldown"
     for m in models:
         if tracker.in_cooldown(f"or:{m}"):

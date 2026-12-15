@@ -402,6 +402,22 @@ def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[st
         if getattr(msg, "role", "") == "assistant" and str(getattr(msg, "content", "") or "").strip()
     ][:3]
 
+    # Prioritas: opsi review gambar di akhir pesan (dari build_figure_offer).
+    # Daftar bernomor di badan review bisa berisi baris "1. ..." lain yang
+    # lebih dulu muncul — balasan "1"/"2" atas pertanyaan penutup ini harus
+    # menang dari daftar isi tersebut.
+    _figure_offer_lines = {
+        1: "Ya, review semua gambar/grafik di dokumen ini",
+        2: "Tidak, cukup review teksnya saja",
+    }
+    if idx in _figure_offer_lines:
+        for msg in assistant_msgs:
+            content = getattr(msg, "content", "") or ""
+            if "review semua gambar/grafik di dokumen ini" in content:
+                chosen = _figure_offer_lines[idx]
+                expanded = f"{raw} (Melanjutkan pilihan nomor {idx} dari jawaban sebelumnya: {chosen})"
+                return expanded, chosen
+
     for msg in assistant_msgs:
         chosen = _numbered_line_for_index(getattr(msg, "content", "") or "", idx)
         if chosen:
@@ -420,6 +436,48 @@ def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[st
             expanded = f"{raw} (Memilih nomor {idx} dari daftar opsi sebelumnya: {joined})"
             return expanded, None
     return raw, None
+
+
+_FIGURE_NOUN_RE = r"(?:gambar|grafik|chart|diagram|ilustrasi|figure|visualisasi)"
+_FIGURE_VERB_RE = r"(?:review|reviu|analisis|analisa|cek|periksa|bedah|jelaskan|ulas(?:kan)?|koreksi|tampilkan|buatkan)"
+
+
+def _is_figure_review_request(message: str) -> bool:
+    """True bila pesan meminta review gambar/grafik tertanam di dokumen.
+
+    Mencakup frasa tombol ("review gambar/grafik di dokumen ini") dan teks
+    ekspansi resolver angka ("1 ... Ya, review semua gambar/grafik ...").
+    TIDAK cocok untuk penolakan ("Tidak, cukup review teksnya saja").
+    """
+    text = (message or "").lower()
+    if re.search(_FIGURE_VERB_RE + r"\b.{0,45}?\b" + _FIGURE_NOUN_RE + r"(?:nya)?\b", text, flags=re.DOTALL):
+        return True
+    if re.search(
+        r"\b" + _FIGURE_NOUN_RE + r"(?:nya)?\b.{0,30}?\b(?:di|dalam|pada|dari)\s+"
+        r"(?:dokumen|file|pdf|docx|xlsx|pptx|skripsi|proposal|makalah|berkas)\b",
+        text,
+        flags=re.DOTALL,
+    ):
+        return True
+    return False
+
+
+def _latest_document_file_id(user_id: str) -> str | None:
+    """File unggahan figure-capable terbaru milik user (fallback review gambar)."""
+    try:
+        from app.services.embedded_figures import FIGURE_CAPABLE_EXTENSIONS
+        from app.services.workspace_service import list_files
+
+        files = list_files(user_id, limit=100)
+        uploads = [
+            item for item in files
+            if not str(item.get("folder_path") or "").strip().lower().startswith("hasil ai")
+            and str(item.get("extension") or "").lower() in FIGURE_CAPABLE_EXTENSIONS
+        ]
+        uploads.sort(key=lambda item: float(item.get("modified_at") or 0.0), reverse=True)
+        return str(uploads[0]["id"]) if uploads else None
+    except Exception:
+        return None
 
 
 def _chat_impl(
@@ -590,9 +648,19 @@ def _chat_impl(
     if not effective_file_id and is_web_chat:
         effective_file_id = automatic_upload_context_file_id(str(current_user.id), data.message)
 
+    # Review gambar tertanam: frasa tombol / balasan "1" pasca-review teks.
+    figure_request = _is_figure_review_request(effective_user_message)
+    if figure_request and not effective_file_id:
+        effective_file_id = _latest_document_file_id(str(current_user.id))
+
     file_block = ""
     image_data_url = None
+    image_data_urls: list[str] | None = None
     file_context: dict | None = None
+    figure_review_done = False
+    figure_inventory: list[dict] = []
+    attached_ext = ""
+    attached_filename = ""
     if effective_file_id:
         from app.services.workspace_service import read_file, read_image_data_url, WorkspaceError
 
@@ -603,12 +671,15 @@ def _chat_impl(
                 max_chars=120000,
             )
             ext = str(file_result.get("extension") or "").lower()
+            attached_ext = ext
+            attached_filename = file_result.get("filename") or ""
             file_context = {
                 "id": str(effective_file_id),
-                "filename": file_result.get("filename") or "",
+                "filename": attached_filename,
                 "auto": str(effective_file_id) != str(data.file_id or ""),
             }
             from app.api.routes_files import IMAGE_EXTENSIONS
+            from app.services.embedded_figures import FIGURE_CAPABLE_EXTENSIONS
 
             if ext in IMAGE_EXTENSIONS:
                 image_data_url = read_image_data_url(str(current_user.id), effective_file_id)
@@ -620,6 +691,44 @@ def _chat_impl(
                     "DILARANG KERAS menebak, mengarang, atau mengambil konteks dari dokumen PDF/skripsi/chat sebelumnya.\n"
                     f"Nama file gambar: {file_result.get('filename', 'gambar.jpg')}\n"
                 )
+            elif figure_request and ext in FIGURE_CAPABLE_EXTENSIONS:
+                from app.services.embedded_figures import get_workspace_figures
+
+                figure_review_done = True
+                figures = get_workspace_figures(str(current_user.id), effective_file_id)
+                file_context["figures"] = len(figures)
+                if figures:
+                    image_data_urls = [f["data_url"] for f in figures if f.get("data_url")]
+                    labels = "\n".join(
+                        f"- Gambar {i}: {f['source']} ({f['width']}×{f['height']})"
+                        for i, f in enumerate(figures, start=1)
+                    )
+                    doc_text = _compact_document_with_audit(
+                        file_result.get("content") or ""
+                    )[:20000]
+                    file_block = (
+                        "INSTRUKSI WAJIB REVIEW GAMBAR TERTANAM: Pengguna meminta review "
+                        "gambar/grafik/diagram yang tertanam di dalam dokumen. "
+                        f"{len(figures)} gambar terlampir mengikuti pesan ini secara berurutan.\n"
+                        f"Daftar gambar:\n{labels}\n"
+                        "Untuk SETIAP gambar (sebutkan sebagai Gambar 1, Gambar 2, dst. sesuai urutan): "
+                        "jelaskan isi visualnya secara akurat — jenis grafik/gambar, judul & label sumbu, "
+                        "nilai/tren/angka yang terbaca, dan kesimpulan dari gambar tersebut. "
+                        "Bila ada caption atau rujukan gambar itu di teks dokumen, kaitkan. "
+                        "DILARANG mengarang angka atau isi gambar yang tidak terlihat.\n\n"
+                        "--- AWAL TEKS DOKUMEN (konteks caption/rujukan) ---\n"
+                        f"{doc_text}\n--- AKHIR TEKS DOKUMEN ---\n"
+                    )
+                else:
+                    file_block = (
+                        "INSTRUKSI WAJIB: Pengguna meminta review gambar/grafik di dalam dokumen, "
+                        "tetapi sistem TIDAK menemukan gambar tertanam yang cukup besar pada file berikut. "
+                        f"Nama file: {file_result.get('filename', 'File')}\n"
+                        "Jawab singkat dan jujur bahwa tidak ada gambar/grafik/diagram tertanam yang "
+                        "terdeteksi pada dokumen tersebut, lalu sarankan pengguna mengunggah tangkapan "
+                        "layar halaman/grafiknya sebagai file gambar terpisah pada pesan berikutnya. "
+                        "DILARANG membahas atau mengarang isi gambar apa pun.\n"
+                    )
             else:
                 text = _compact_document_with_audit(file_result.get("content") or "")
                 file_block = (
@@ -630,6 +739,15 @@ def _chat_impl(
                     "--- AWAL DOKUMEN ---\n"
                     f"{text}\n--- AKHIR DOKUMEN ---\n"
                 )
+                if ext in FIGURE_CAPABLE_EXTENSIONS and not document_mode:
+                    try:
+                        from app.services.embedded_figures import get_workspace_figures
+
+                        figure_inventory = get_workspace_figures(
+                            str(current_user.id), effective_file_id, with_data_url=False,
+                        )
+                    except Exception:
+                        figure_inventory = []
         except (WorkspaceError, OSError, ValueError):
             raise HTTPException(
                 status_code=404,
@@ -754,6 +872,7 @@ def _chat_impl(
                 else (12000 if document_mode else 8192)
             ),
             image_data_url=image_data_url,
+            image_data_urls=image_data_urls,
             cancel_event=cancel_event,
         )
     except ProviderCallError as exc:
@@ -1048,6 +1167,27 @@ def _chat_impl(
             except Exception:
                 logger.exception("Auto-create dokumen dari prompt web chat gagal.")
 
+    # Opsi pasca-review teks: tawarkan review gambar/grafik tertanam.
+    response_actions = doc_actions
+    if figure_inventory and not figure_review_done and not document_mode:
+        try:
+            from app.services.embedded_figures import FIGURE_REVIEW_ACTION, build_figure_offer
+
+            offer = build_figure_offer(figure_inventory, attached_filename or "dokumen ini")
+            if "review semua gambar/grafik di dokumen ini" not in final_answer:
+                final_answer = final_answer.rstrip() + offer
+                try:
+                    assistant_message.content = final_answer
+                    db.commit()
+                except Exception:
+                    db.rollback()
+            response_actions = [
+                *((doc_actions or [])),
+                dict(FIGURE_REVIEW_ACTION),
+            ]
+        except Exception:
+            logger.exception("Penyisipan opsi review gambar gagal.")
+
     return ChatResponse(
         conversation_id=conv.id,
         skill=result["skill"],
@@ -1056,5 +1196,5 @@ def _chat_impl(
         reservation_id=reservation.id if reservation is not None else None,
         document_content=result.get("document_content"),
         file_context=file_context,
-            actions=doc_actions,
+            actions=response_actions,
     )

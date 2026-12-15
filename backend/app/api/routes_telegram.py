@@ -58,7 +58,11 @@ from app.services.master_agent import (
     ProviderCallError,
 )
 # Resolusi balasan angka ("1") sama persis dengan web chat (kasus opsi bernomor).
-from app.api.routes_chat import _resolve_numbered_option_reply
+from app.api.routes_chat import (
+    _is_figure_review_request,
+    _latest_document_file_id,
+    _resolve_numbered_option_reply,
+)
 from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
@@ -1478,6 +1482,10 @@ async def telegram_webhook(
         return {"ok": True, "command": "update", "sent": sent}
 
     file_text = ""
+    image_data_urls: list[str] | None = None
+    figure_file_id: str | None = None
+    figure_filename = ""
+    figure_review_done = False
 
     if media is not None:
         token = decrypt_bot_token(account)
@@ -1526,6 +1534,8 @@ async def telegram_webhook(
             f"{extracted_text[:12000]}\n"
             "--- AKHIR DOKUMEN ---"
         )
+        figure_file_id = file_id
+        figure_filename = original_name
 
     else:
         user_message = text.strip()
@@ -1569,6 +1579,47 @@ async def telegram_webhook(
     user_message, _chosen_option = _resolve_numbered_option_reply(
         history, user_message
     )
+
+    # Review gambar tertanam (paritas web): frasa "review gambar..." atau
+    # balasan "1" atas opsi pasca-review teks -> ekstrak gambar dokumen
+    # terakhir dan kirim ke jalur vision multi-image.
+    if _is_figure_review_request(user_message):
+        if figure_file_id is None:
+            figure_file_id = _latest_document_file_id(str(user.id))
+            figure_filename = figure_filename or "dokumen terakhir"
+        if figure_file_id:
+            try:
+                from app.services.embedded_figures import get_workspace_figures
+
+                _figures = get_workspace_figures(str(user.id), figure_file_id)
+            except Exception:
+                _figures = []
+            figure_review_done = True
+            if _figures:
+                image_data_urls = [f["data_url"] for f in _figures if f.get("data_url")]
+                _labels = "\n".join(
+                    f"- Gambar {i}: {f['source']} ({f['width']}×{f['height']})"
+                    for i, f in enumerate(_figures, start=1)
+                )
+                _fig_instruction = (
+                    "INSTRUKSI WAJIB REVIEW GAMBAR TERTANAM: Pengguna meminta review "
+                    "gambar/grafik/diagram yang tertanam di dalam dokumen. "
+                    f"{len(_figures)} gambar terlampir mengikuti pesan ini secara berurutan.\n"
+                    f"Daftar gambar:\n{_labels}\n"
+                    "Untuk SETIAP gambar (sebutkan sebagai Gambar 1, Gambar 2, dst. sesuai urutan): "
+                    "jelaskan isi visualnya secara akurat — jenis grafik/gambar, judul & label sumbu, "
+                    "nilai/tren/angka yang terbaca, dan kesimpulan dari gambar tersebut. "
+                    "DILARANG mengarang angka atau isi gambar yang tidak terlihat.\n"
+                )
+                file_text = f"{_fig_instruction}\n{file_text}" if file_text else _fig_instruction
+            elif not file_text:
+                file_text = (
+                    "INSTRUKSI WAJIB: Pengguna meminta review gambar/grafik di dalam dokumen, "
+                    "tetapi sistem TIDAK menemukan gambar tertanam yang cukup besar pada dokumen "
+                    "terakhir. Jawab singkat dan jujur bahwa tidak ada gambar tertanam yang "
+                    "terdeteksi, lalu sarankan pengguna mengirim tangkapan layar halaman/grafiknya "
+                    "sebagai foto/gambar terpisah. DILARANG mengarang isi gambar apa pun.\n"
+                )
 
     # Giliran ber-dokumen: riwayat dipersempit & dipangkas lebih agresif
     # agar isi file lama tidak mencampuri analisis dokumen terbaru.
@@ -1655,6 +1706,7 @@ async def telegram_webhook(
                 if reservation is not None
                 else 4096
             ),
+            image_data_urls=image_data_urls,
         )
 
     except ProviderCallError as exc:
@@ -1738,6 +1790,25 @@ async def telegram_webhook(
 
         db.commit()
         return {"ok": True, "status": update.status}
+
+    # Opsi pasca-review teks: tawarkan review gambar/grafik tertanam.
+    if figure_file_id and not figure_review_done and isinstance(result, dict) and result.get("answer"):
+        try:
+            from app.services.embedded_figures import (
+                build_figure_offer,
+                get_workspace_figures,
+            )
+
+            _inventory = get_workspace_figures(
+                str(user.id), figure_file_id, with_data_url=False,
+            )
+            if _inventory:
+                result["answer"] = (
+                    str(result["answer"]).rstrip()
+                    + build_figure_offer(_inventory, figure_filename or "dokumen ini")
+                )
+        except Exception:
+            pass
 
     # Simpan jawaban sebelum settlement dan sebelum mengirim ke Telegram.
     assistant_message = Message(

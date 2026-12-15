@@ -108,9 +108,18 @@ class ProviderFallbackTests(unittest.TestCase):
 
         self.assertFalse(context.exception.safe_to_refund)
 
+    @patch("app.services.llm_router.ask_openrouter_primary")
+    @patch("app.services.llm_router.ask_groq_buffer")
     @patch("app.services.master_agent._ask_legacy")
     @patch("app.services.master_agent._ask_groq")
-    def test_06_manual_legacy_does_not_call_groq(self, groq, legacy):
+    def test_06_manual_legacy_does_not_call_groq(self, groq, legacy, groq_buffer, openrouter):
+        # Rantai prod saat ini untuk "default": Groq buffer -> OpenRouter ->
+        # Sumopod legacy. Paksa kedua lapis gratis gagal agar legacy terpakai
+        # (tanpa ini tes bergantung key asli/circuit-breaker lingkungan).
+        from app.services.llm_router import RouterFallbackError
+
+        groq_buffer.side_effect = RouterFallbackError("tes", "test_no_groq")
+        openrouter.side_effect = RouterFallbackError("tes", "test_no_openrouter")
         legacy.return_value = {
             "text": "Jawaban manual",
             "prompt_tokens": 10,
