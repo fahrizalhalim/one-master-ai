@@ -22,6 +22,8 @@ ALLOWED_EXTENSIONS = {
     ".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac",
     ".opus", ".aac", ".wma", ".aif", ".aiff", ".oga",
     ".mp4", ".mov", ".mkv", ".avi", ".3gp",
+    ".tex", ".bib", ".py", ".js", ".ts", ".jsx", ".tsx",
+    ".sql", ".yaml", ".yml", ".xml", ".log", ".css", ".sh", ".toml",
 }
 FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 

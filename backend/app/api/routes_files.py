@@ -54,12 +54,16 @@ MAX_SIZE = 5 * 1024 * 1024
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
 }
+TEXT_EXTENSIONS = {
+    ".tex", ".bib", ".py", ".js", ".ts", ".jsx", ".tsx",
+    ".sql", ".yaml", ".yml", ".xml", ".log", ".css", ".sh", ".toml",
+}
 ALLOWED_EXT = {
     ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json",
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".odt", ".ods", ".odp", ".rtf",
     ".zip", ".html", ".htm", ".epub", ".eml",
-} | IMAGE_EXTENSIONS | MEDIA_EXTENSIONS
+} | IMAGE_EXTENSIONS | MEDIA_EXTENSIONS | TEXT_EXTENSIONS
 
 _OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
 _ZIP_MAX_ENTRIES = 1000
@@ -231,7 +235,7 @@ def _validate_upload_content(ext: str, content: bytes) -> None:
         known_headers = {"from", "to", "subject", "date", "mime-version", "received", "return-path", "message-id"}
         if not (set(header_lines) & known_headers):
             reject()
-    elif ext in {".txt", ".md", ".csv"}:
+    elif ext in {".txt", ".md", ".csv"} | TEXT_EXTENSIONS:
         if b"\x00" in content:
             reject()
     elif ext == ".json":
@@ -390,7 +394,7 @@ def extract_text(
         if ext in MEDIA_EXTENSIONS:
             return transcribe_audio_bytes(handle.read(), path.name)
 
-        if ext in {".txt", ".md", ".csv", ".json"}:
+        if ext in {".txt", ".md", ".csv", ".json"} | TEXT_EXTENSIONS:
             raw_txt = handle.read().decode("utf-8", errors="ignore")
             if ext == ".json":
                 import json

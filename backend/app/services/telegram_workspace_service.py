@@ -10,9 +10,16 @@ import uuid
 from pathlib import Path
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.api.routes_files import ALLOWED_EXT, IMAGE_EXTENSIONS, MAX_SIZE, extract_text
+from app.api.routes_files import (
+    ALLOWED_EXT,
+    IMAGE_EXTENSIONS,
+    MAX_SIZE,
+    _validate_upload_content,
+    extract_text,
+)
 from app.services.audio_transcription_service import MEDIA_EXTENSIONS
 
 MAX_TELEGRAM_AUDIO_DOWNLOAD = 20 * 1024 * 1024
@@ -94,7 +101,8 @@ def _clean_filename(filename: str) -> str:
             "Format belum didukung. Format diizinkan: "
             "PDF, DOCX, DOC, TXT, MD, CSV, JSON, XLSX, XLS, PPTX, PPT, ODT, ODS, ODP, RTF, ZIP, HTML, EPUB, EML, "
             "JPG, JPEG, PNG, WEBP, GIF, BMP, TIFF, HEIC, "
-            "MP3, WAV, M4A, OGG, WEBM, FLAC, OPUS, AAC, WMA, AIF, OGA, MP4, MOV, MKV, AVI, 3GP."
+            "MP3, WAV, M4A, OGG, WEBM, FLAC, OPUS, AAC, WMA, AIF, OGA, MP4, MOV, MKV, AVI, 3GP, "
+            "TEX, BIB, PY, JS, TS, JSX, TSX, SQL, YAML, YML, XML, LOG, CSS, SH, TOML."
         )
     return name
 
@@ -357,6 +365,13 @@ async def upload_telegram_document(
         raise WorkspaceError("File kosong atau tidak dapat diunduh.")
 
     content = b"".join(chunks)
+
+    # B5: validasi magic-byte isi terhadap ekstensi sebelum disimpan,
+    # sama seperti jalur upload web (routes_files._validate_upload_content).
+    try:
+        _validate_upload_content(ext, content)
+    except HTTPException as exc:
+        raise WorkspaceError(str(exc.detail)) from exc
 
     user_dir = _validated_user_dir(user.id, upload_root=UPLOAD_DIR, create=True)
     with user_storage_lock(user.id):

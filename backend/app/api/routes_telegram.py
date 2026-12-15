@@ -33,7 +33,14 @@ from app.models.token_reservation_result import TokenReservationResult
 from app.models.telegram_account import TelegramAccount
 from app.models.telegram_update import TelegramUpdate
 from app.models.user import User
-from app.api.routes_files import MAX_SIZE, _user_dir, extract_text
+from app.api.routes_files import (
+    ALLOWED_EXT,
+    MAX_SIZE,
+    TEXT_EXTENSIONS,
+    _user_dir,
+    _validate_upload_content,
+    extract_text,
+)
 from app.services.storage_service import (
     calculate_storage_usage,
     get_storage_policy,
@@ -60,9 +67,11 @@ from app.services.token_service import (
 router = APIRouter(prefix="/api/v1/telegram", tags=["telegram"])
 
 # Ekstensi yang dapat diekstrak teksnya untuk dibaca AI.
-TEXT_EXTRACT_EXT = {".pdf", ".docx", ".txt", ".md"}
+TEXT_EXTRACT_EXT = {".pdf", ".docx", ".txt", ".md"} | TEXT_EXTENSIONS
 # Ekstensi yang ditolak disimpan (mencegah penyalahgunaan).
-BLOCKED_EXT = {".exe", ".bat", ".cmd", ".sh", ".scr", ".dll", ".com", ".msi"}
+# Catatan: ".sh" kini diizinkan sebagai teks (P3) — file hanya dibaca
+# sebagai teks, tidak pernah dieksekusi.
+BLOCKED_EXT = {".exe", ".bat", ".cmd", ".scr", ".dll", ".com", ".msi"}
 # Ekstensi default untuk media Telegram non-dokumen.
 _MEDIA_EXT = {
     "photo": ".jpg",
@@ -176,6 +185,16 @@ async def _download_telegram_document(
         raise ValueError("Dokumen yang dikirim kosong.")
 
     content = b"".join(chunks)
+
+    # B5: validasi magic-byte isi terhadap ekstensi sebelum disimpan,
+    # sama seperti jalur upload web. Ekstensi di luar ALLOWED_EXT tetap
+    # mengikuti perilaku lama jalur ini (hanya BLOCKED_EXT yang ditolak).
+    if ext in ALLOWED_EXT:
+        try:
+            _validate_upload_content(ext, content)
+        except HTTPException as exc:
+            raise ValueError(str(exc.detail)) from exc
+
     local_id = secrets.token_hex(6)
     user_dir = _user_dir(user_id)
 
