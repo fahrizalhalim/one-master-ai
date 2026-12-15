@@ -854,6 +854,10 @@ def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
         r"gambar\s+(?:ini|tadi|tersebut|di\s*atas)|"
         r"foto\s+(?:ini|tadi|tersebut|di\s*atas)|"
         r"screenshot|tangkapan\s+layar|"
+        # Kata kerja review/analisis + kata tunjuk ("review ini", "cek itu")
+        r"(?:review|reviu|periksa|cek(?:kan)?|bedah|koreksi|ulas(?:kan)?|ringkas(?:kan)?|analisis(?:a)?|tanggapi)\s+(?:ini|itu|yang\s+(?:diunggah|terlampir|di\s*atas))\b|"
+        # Imperatif review polos di akhir pesan ("tolong review", "mohon direview ya")
+        r"(?:tolong\s+|mohon\s+|bantu\s+)?(?:direview|di-review|review|reviu)\s*(?:ya|dong)?\s*$|"
         r"audio\s+(?:ini|tadi|tersebut)|rekaman\s+(?:ini|tadi|tersebut)|voice\s*note|transkrip)\b",
         msg_clean,
         flags=re.IGNORECASE,
@@ -871,7 +875,7 @@ def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
             return None
         review_target = re.search(
             r"\b(review|reviu|ulas(?:an)?|koreksi|periksa|audit|bedah|parafrase)\s+"
-            r"(?:draft|draf|skripsi|proposal|tesis|disertasi|makalah|naskah|jurnal|laporan|file|dokumen|berkas)\b",
+            r"(?:draft|draf|skripsi|proposal|tesis|disertasi|makalah|naskah|jurnal|laporan|file|dokumen|berkas)(?:nya)?\b",
             msg_clean,
             flags=re.IGNORECASE,
         )
@@ -902,7 +906,7 @@ def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
             try:
                 contents = read_file(user_id, file_id, max_chars=30000)
                 ext = str(contents.get("extension") or "").lower()
-                if ext in {".jpg", ".jpeg", ".png"}:
+                if ext in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic"}:
                     return file_id
                 if not image_only_query and str(contents.get("content") or "").strip():
                     return file_id

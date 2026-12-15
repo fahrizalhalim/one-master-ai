@@ -333,6 +333,7 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [attached, setAttached] = useState<AttachedFile | null>(null);
+  const [fileNotice, setFileNotice] = useState<string | null>(null);
   const [quota, setQuota] = useState<{
     unlimited: boolean;
     daily_used: number;
@@ -489,6 +490,7 @@ export default function Home() {
     setInput("");
     const fileId = attached?.id;
     setAttached(null);
+    setFileNotice(null);
     setBusy(true);
 
     try {
@@ -499,7 +501,7 @@ export default function Home() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          message: text || (attached && /\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : "Analisis dokumen ini."),
+          message: text || (attached && /\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : attached && /\.(mp3|wav|m4a|ogg|webm|flac|opus|aac|wma|aif|aiff|oga|mp4|mov|mkv|avi|3gp)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini."),
           conversation_id: activeId,
           file_id: fileId,
           model_id: "default",
@@ -517,6 +519,13 @@ export default function Home() {
         throw new Error("Respons server tidak valid.");
       }
       if (!res.ok) throw new Error(data.detail || "Gagal memproses");
+      if (data.file_context?.filename) {
+        setFileNotice(
+          data.file_context.auto
+            ? `Server otomatis melampirkan file terakhir untuk jawaban ini: ${data.file_context.filename}`
+            : `Jawaban ini berdasarkan file: ${data.file_context.filename}`
+        );
+      }
       setMessages((m) => [
         ...m,
         { role: "assistant", content: data.answer, skill: data.skill, actions: data.actions },
@@ -620,6 +629,12 @@ export default function Home() {
           <div className="mb-2.5 flex items-center justify-between rounded-xl border border-gray-800 bg-black px-3 py-1.5 text-xs text-gray-300">
             <span className="truncate">📎 {attached.filename}</span>
             <button type="button" onClick={() => setAttached(null)} className="ml-2 text-gray-500 hover:text-gray-200">✕</button>
+          </div>
+        )}
+        {fileNotice && (
+          <div className="mb-2.5 flex items-center justify-between rounded-xl border border-amber-900/60 bg-amber-950/30 px-3 py-1.5 text-xs text-amber-200">
+            <span className="truncate">📎 {fileNotice}</span>
+            <button type="button" onClick={() => setFileNotice(null)} className="ml-2 text-amber-400 hover:text-amber-100">✕</button>
           </div>
         )}
         <textarea

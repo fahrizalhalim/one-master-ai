@@ -57,6 +57,8 @@ from app.services.master_agent import (
     prepare_master_prompt,
     ProviderCallError,
 )
+# Resolusi balasan angka ("1") sama persis dengan web chat (kasus opsi bernomor).
+from app.api.routes_chat import _resolve_numbered_option_reply
 from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
@@ -1515,7 +1517,15 @@ async def telegram_webhook(
             f"\n\n[Dokumen terlampir: {original_name}; "
             f"ID file: {file_id}; ukuran: {file_size} byte]"
         )
-        file_text = extracted_text[:6000]
+        file_text = (
+            "INSTRUKSI WAJIB ANALISIS DOKUMEN: Pengguna melampirkan dokumen "
+            "terbaru di bawah ini. Fokus HANYA pada dokumen ini dan ABAIKAN "
+            "dokumen/file lain dari percakapan sebelumnya.\n"
+            f"Nama file: {original_name}\n\n"
+            "--- AWAL DOKUMEN ---\n"
+            f"{extracted_text[:12000]}\n"
+            "--- AKHIR DOKUMEN ---"
+        )
 
     else:
         user_message = text.strip()
@@ -1553,10 +1563,32 @@ async def telegram_webhook(
     )
     history = list(reversed(history))
 
-    history_text = "\n".join(
-        f"{'User' if item.role == 'user' else 'Asisten'}: {item.content[:500]}"
-        for item in history
+    # Balasan angka singkat ("1") dipetakan ke opsi jawaban asisten
+    # sebelumnya — sama seperti web chat — BUKAN untuk pesan ber-caption
+    # dokumen (regex hanya cocok bila seluruh pesan berupa angka).
+    user_message, _chosen_option = _resolve_numbered_option_reply(
+        history, user_message
     )
+
+    # Giliran ber-dokumen: riwayat dipersempit & dipangkas lebih agresif
+    # agar isi file lama tidak mencampuri analisis dokumen terbaru.
+    if file_text:
+        history = history[-6:]
+        history_text = "\n".join(
+            f"{'User' if item.role == 'user' else 'Asisten'}: {item.content[:300]}"
+            for item in history
+        )
+        if history_text:
+            history_text = (
+                "Catatan konteks: riwayat berikut dapat membahas file/topik LAIN. "
+                "Dokumen terlampir pada pesan ini adalah fokus utama; abaikan isi "
+                "file lama di riwayat.\n" + history_text
+            )
+    else:
+        history_text = "\n".join(
+            f"{'User' if item.role == 'user' else 'Asisten'}: {item.content[:500]}"
+            for item in history
+        )
 
     prepared = prepare_master_prompt(
         user_message=user_message,

@@ -104,6 +104,9 @@ class ChatResponse(BaseModel):
     reservation_id: str | None = None
     document_content: str | None = None
     actions: list[dict] | None = None
+    # Konteks file yang benar-benar terlampir pada giliran ini (termasuk
+    # auto-attach server) agar frontend dapat menampilkannya ke pengguna.
+    file_context: dict | None = None
 
 
 def _get_own_conversation(
@@ -363,7 +366,24 @@ def chat(
 # === NUMBERED_OPTION_RESOLUTION_HELPER ===
 _WS_RE = re.compile(r"\s+")
 _NUM_REPLY_RE = re.compile(r"^\s*(?:opsi\s+|pilihan\s+|nomor\s+|no\.?\s*)?(\d{1,2})\s*[.)]?\s*$", flags=re.IGNORECASE)
-_ANY_NUM_LINE_RE = re.compile(r"(?m)^\s*(?:\*\*)?\d{1,2}(?:\*\*)?[.)]\s+(.+)$")
+# Baris opsi bernomor: dukung "1. Teks", "1) Teks", "1: Teks", "- 1. Teks",
+# "Opsi 1: Teks", "Pilihan nomor 2 - Teks", "**1. Teks**", "### 1. Teks".
+_ANY_NUM_LINE_RE = re.compile(
+    r"(?m)^\s*(?:[-*•]\s*)?(?:#{1,3}\s*)?(?:\*\*)?(?:opsi|pilihan(?:\s+nomor)?|nomor|no\.?)?\s*\d{1,2}(?:\*\*)?\s*[.)\]:\-–—]\s+(.+)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _numbered_line_for_index(content: str, idx: int) -> str | None:
+    line_re = re.compile(
+        rf"(?m)^\s*(?:[-*•]\s*)?(?:#{{1,3}}\s*)?(?:\*\*)?(?:opsi|pilihan(?:\s+nomor)?|nomor|no\.?)?\s*{idx}(?:\*\*)?\s*[.)\]:\-–—]\s+(.+)$",
+        flags=re.IGNORECASE,
+    )
+    found = line_re.findall(content or "")
+    if not found:
+        return None
+    return _WS_RE.sub(" ", found[0]).strip(" *`")
+
 
 def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[str, str | None]:
     """Jika user membalas dengan angka singkat (mis. '1'), petakan ke opsi bernomor pada balasan asisten terakhir."""
@@ -375,19 +395,22 @@ def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[st
     if idx < 1 or not history:
         return raw, None
 
-    for msg in reversed(history):
-        if getattr(msg, "role", "") != "assistant":
-            continue
-        content = getattr(msg, "content", "") or ""
-        if not content.strip():
-            continue
-        idx_line_re = re.compile(rf"(?m)^\s*(?:\*\*)?{idx}(?:\*\*)?[.)]\s+(.+)$")
-        found = idx_line_re.findall(content)
-        if found:
-            chosen = _WS_RE.sub(" ", found[0]).strip(" *`")
+    # Periksa hingga 3 pesan asisten terakhir (opsi bisa tertutup pesan
+    # klarifikasi singkat sesudahnya).
+    assistant_msgs = [
+        msg for msg in reversed(history)
+        if getattr(msg, "role", "") == "assistant" and str(getattr(msg, "content", "") or "").strip()
+    ][:3]
+
+    for msg in assistant_msgs:
+        chosen = _numbered_line_for_index(getattr(msg, "content", "") or "", idx)
+        if chosen:
             expanded = f"{raw} (Melanjutkan pilihan nomor {idx} dari jawaban sebelumnya: {chosen})"
             return expanded, chosen
-        any_numbered = _ANY_NUM_LINE_RE.findall(content)
+
+    # Fallback generik dari pesan asisten terbaru yang memuat daftar bernomor.
+    for msg in assistant_msgs:
+        any_numbered = _ANY_NUM_LINE_RE.findall(getattr(msg, "content", "") or "")
         if any_numbered:
             parts = []
             for i, t in enumerate(any_numbered[:8]):
@@ -396,7 +419,6 @@ def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[st
             joined = " | ".join(parts)
             expanded = f"{raw} (Memilih nomor {idx} dari daftar opsi sebelumnya: {joined})"
             return expanded, None
-        break
     return raw, None
 
 
@@ -570,6 +592,7 @@ def _chat_impl(
 
     file_block = ""
     image_data_url = None
+    file_context: dict | None = None
     if effective_file_id:
         from app.services.workspace_service import read_file, read_image_data_url, WorkspaceError
 
@@ -580,7 +603,14 @@ def _chat_impl(
                 max_chars=120000,
             )
             ext = str(file_result.get("extension") or "").lower()
-            if ext in {".jpg", ".jpeg", ".png"}:
+            file_context = {
+                "id": str(effective_file_id),
+                "filename": file_result.get("filename") or "",
+                "auto": str(effective_file_id) != str(data.file_id or ""),
+            }
+            from app.api.routes_files import IMAGE_EXTENSIONS
+
+            if ext in IMAGE_EXTENSIONS:
                 image_data_url = read_image_data_url(str(current_user.id), effective_file_id)
                 if not image_data_url:
                     raise WorkspaceError("File gambar tidak valid atau rusak.")
@@ -635,6 +665,18 @@ def _chat_impl(
                 )
         except Exception:
             logger.exception("Retrieval RAG dokumen gagal.")
+
+    # Bila file terlampir, riwayat dapat membahas file/topik LAIN dari
+    # giliran sebelumnya — tandai eksplisit agar model tidak mencampur
+    # isi file lama ke jawaban atas file terbaru.
+    if effective_file_id and history_text:
+        history_text = (
+            "Catatan konteks: riwayat berikut dapat membahas file/topik LAIN "
+            "dari pesan sebelumnya. File terlampir pada pesan ini adalah fokus "
+            "utama; abaikan isi file lama di riwayat dan gunakan riwayat hanya "
+            "untuk memahami maksud percakapan (pilihan nomor, kelanjutan, koreksi).\n"
+            + history_text
+        )
 
     persona_block = build_user_persona_prompt_block(str(current_user.id))
     active_skill_labels: list[str] = []
@@ -1013,5 +1055,6 @@ def _chat_impl(
         assistant_message_id=assistant_message.id,
         reservation_id=reservation.id if reservation is not None else None,
         document_content=result.get("document_content"),
+        file_context=file_context,
             actions=doc_actions,
     )
