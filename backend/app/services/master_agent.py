@@ -1133,6 +1133,12 @@ def master_agent(
     total_pt = int(result["prompt_tokens"])
     total_ct = int(result["completion_tokens"])
 
+    # Cache hit tetap ditagihkan: prompt diestimasi dari panjang prompt
+    # terprepare penuh, completion dari panjang jawaban tersimpan.
+    if result.get("provider_route") == "semantic_cache":
+        total_pt = max(1, (len(prepared.get("prompt") or "") + 2) // 3)
+        total_ct = max(1, (len(answer or "") + 2) // 3)
+
     # Jika dokumen panjang terpotong sebelum <<<END_DOCUMENT>>>, lanjutkan
     # secara otomatis selama sisa kuota output reservasi masih mencukupi.
     cont_round = 0

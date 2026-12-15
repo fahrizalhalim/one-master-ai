@@ -894,6 +894,7 @@ def delete_user_file(
 async def transcribe_web_audio(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """Transkripsi cepat rekaman suara / Voice Note dari Web App menggunakan Groq Whisper."""
     if not current_user.is_active or current_user.status != "active":
@@ -915,13 +916,45 @@ async def transcribe_web_audio(
 
     _validate_upload_content(ext, audio_bytes)
 
+    # Billing transkripsi: reservasi dulu, settlement proporsional panjang
+    # transkrip (Whisper tidak melaporkan token, estimasi len//4 konsisten
+    # dengan fallback estimasi di llm_router).
+    from app.services.token_service import (
+        cancel_reservation,
+        complete_reservation,
+        reserve_tokens,
+    )
+
+    reservation = reserve_tokens(
+        db=db,
+        user=current_user,
+        estimated_tokens=1025,
+        estimated_prompt_tokens=1,
+        requested_output_tokens=1024,
+        reference=f"transcribe:{current_user.id}",
+        description="Transkripsi audio AI",
+    )
     try:
         raw_transcript = transcribe_audio_bytes(audio_bytes, fname)
     except Exception as exc:
+        try:
+            cancel_reservation(db, reservation.id)
+        except Exception:
+            db.rollback()
         raise HTTPException(status_code=502, detail=f"Transkripsi audio gagal: {exc}") from None
 
     import re as _re
     clean_text = _re.sub(r"^\[Transkrip Audio:[^\]]*\]\s*", "", str(raw_transcript or ""), flags=_re.IGNORECASE).strip()
+    actual_tokens = max(1, (len(clean_text) + 3) // 4) if clean_text else 1
+    complete_reservation(
+        db=db,
+        reservation_id=reservation.id,
+        actual_tokens=actual_tokens,
+        prompt_tokens=0,
+        completion_tokens=actual_tokens,
+        skill="transcription",
+        model="whisper",
+    )
     return {
         "ok": True,
         "filename": fname,

@@ -146,10 +146,12 @@ def lookup_semantic_cache(prompt: str) -> dict | None:
                     cur.execute("UPDATE semantic_cache SET hit_count = hit_count + 1 WHERE id = %s;", (cid,))
                     conn.commit()
                     print(f"[semantic_cache] CACHE_HIT id={cid} sim={sim:.4f} asal={prov}:{mod}", flush=True)
+                    # Cache hit tetap ditagihkan ke kuota user secara proporsional
+                    # (estimasi dari panjang prompt & jawaban), bukan 0 token.
                     return {
                         "text": ans,
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
+                        "prompt_tokens": max(1, (len(prompt) + 2) // 3),
+                        "completion_tokens": max(1, (len(ans) + 2) // 3),
                         "provider": f"cache:{prov}",
                         "model": mod,
                         "provider_route": "semantic_cache",

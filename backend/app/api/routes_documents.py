@@ -3,8 +3,10 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.models.database import get_db
 from app.models.user import User
 from app.services.document_service import (
     create_docx,
@@ -92,17 +94,56 @@ class ThesisReviewRequest(BaseModel):
 def thesis_revision_review_endpoint(
     data: ThesisReviewRequest,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     from app.services.academic_service import run_thesis_revision_review
+    from app.services.token_service import (
+        cancel_reservation,
+        complete_reservation,
+        reserve_tokens,
+    )
+
+    # Billing sama seperti chat: reservasi dulu, settlement sesuai token
+    # aktual provider (termasuk bila jatuh ke model gratis).
+    estimated_prompt = (min(len(data.draft_text), 14000) + 1500) // 3
+    reservation = reserve_tokens(
+        db=db,
+        user=current_user,
+        estimated_tokens=estimated_prompt + 4096,
+        estimated_prompt_tokens=estimated_prompt,
+        requested_output_tokens=4096,
+        reference=f"thesis-review:{current_user.id}",
+        description="Pra-review skripsi AI",
+    )
     try:
-        return run_thesis_revision_review(
+        res = run_thesis_revision_review(
             user_id=str(current_user.id),
             title=data.title,
             draft_text=data.draft_text,
             thesis_key=data.thesis_key,
         )
     except Exception as exc:
+        try:
+            cancel_reservation(db, reservation.id)
+        except Exception:
+            db.rollback()
         raise HTTPException(status_code=500, detail=f"Gagal memproses pra-review skripsi: {exc}")
+
+    actual_pt = int(res.get("prompt_tokens") or 0)
+    actual_ct = int(res.get("completion_tokens") or 0)
+    if actual_pt + actual_ct <= 0:
+        actual_pt = estimated_prompt
+        actual_ct = max(1, len(str(res.get("review_notes") or "")) // 4)
+    complete_reservation(
+        db=db,
+        reservation_id=reservation.id,
+        actual_tokens=actual_pt + actual_ct,
+        prompt_tokens=actual_pt,
+        completion_tokens=actual_ct,
+        skill="thesis_review",
+        model=res.get("model") or res.get("provider"),
+    )
+    return res
 
 
 @router.post("/generate-academic")

@@ -109,6 +109,10 @@ def run_thesis_revision_review(
         "diff_summary": diff_text if version_num > 1 else None,
         "review_notes": review_notes,
         "provider": ai_res.get("provider"),
+        "model": ai_res.get("model"),
+        "prompt_tokens": int(ai_res.get("prompt_tokens") or 0),
+        "completion_tokens": int(ai_res.get("completion_tokens") or 0),
+        "total_tokens": int(ai_res.get("prompt_tokens") or 0) + int(ai_res.get("completion_tokens") or 0),
     }
 
 

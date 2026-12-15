@@ -1044,11 +1044,11 @@ def _chat_impl(
         )
         db.commit()
 
-        # Semantic Cache Hit = 0 token terpakai (kuota pengguna dikembalikan utuh).
-        is_cache_hit = result.get("provider_route") == "semantic_cache"
-        billed_total = 0 if is_cache_hit else result["total_tokens"]
-        billed_prompt = 0 if is_cache_hit else result["prompt_tokens"]
-        billed_comp = 0 if is_cache_hit else result["completion_tokens"]
+        # Semua rute provider ditagihkan sesuai pemakaian aktual tercatat,
+        # termasuk model gratis (Groq/OpenRouter) dan semantic cache hit.
+        billed_total = result["total_tokens"]
+        billed_prompt = result["prompt_tokens"]
+        billed_comp = result["completion_tokens"]
 
         # Jika settlement gagal, hasil AI tetap tersimpan dengan status received.
         try:
