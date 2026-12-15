@@ -1,8 +1,9 @@
-from collections import defaultdict
+import hashlib
 import ipaddress
 import logging
 import math
 import os
+from datetime import timedelta
 from threading import Lock
 import time
 
@@ -11,6 +12,7 @@ import re
 
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -19,6 +21,7 @@ from app.api.dependencies import (
     get_current_user_token,
 )
 from app.models.database import get_db
+from app.models.rate_limit import LoginRateLimitAttempt
 from app.models.user import User
 from app.models.subscription import SubscriptionPlan, UserSubscription, TokenWallet
 from app.services.storage_service import _has_successful_topup
@@ -33,8 +36,8 @@ from app.services.auth_service import (
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 logger = logging.getLogger("uvicorn.error")
 
-_ATTEMPTS: dict[str, list[float]] = defaultdict(list)
-_RATE_LOCK = Lock()
+_SWEEP_LOCK = Lock()
+_LAST_SWEEP_MONOTONIC = 0.0
 MAX_ATTEMPTS = 5
 WINDOW_SECONDS = 60
 
@@ -71,28 +74,79 @@ def _get_client_ip(request: Request) -> str:
     return peer
 
 
-def _enforce_rate_limit(key: str) -> None:
-    now = time.monotonic()
-    with _RATE_LOCK:
-        if len(_ATTEMPTS) > 10000:
-            # Sapu hanya bucket kedaluwarsa; jangan kosongkan semua
-            # (me-reset counter penyerang yang justru ingin dibatasi).
-            stale = [
-                k for k, v in _ATTEMPTS.items()
-                if all(now - t >= WINDOW_SECONDS for t in v)
-            ]
-            for k in stale:
-                del _ATTEMPTS[k]
-        recent = [t for t in _ATTEMPTS[key] if now - t < WINDOW_SECONDS]
-        if len(recent) >= MAX_ATTEMPTS:
-            _ATTEMPTS[key] = recent
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Terlalu banyak percobaan. Silakan coba lagi dalam 1 menit.",
-                headers={"Retry-After": str(WINDOW_SECONDS)},
+def _enforce_rate_limit(key: str, db: Session) -> None:
+    """Batas percobaan auth persisten di DB (B7).
+
+    Percobaan dicatat sebagai baris di login_rate_limit_attempts dengan
+    kunci ter-hash SHA-256, sehingga counter dibagi semua proses/worker
+    dan bertahan melewati restart backend. Jendela bergulir
+    WINDOW_SECONDS; baris kedaluwarsa untuk kunci ini dibersihkan di
+    setiap panggilan, dan sapuan global dijalankan paling sering sekali
+    per jendela per proses. Dua percobaan serentak lintas proses bisa
+    sama-sama lolos di batas (overshoot kecil), tetapi tidak dapat
+    me-reset counter.
+    """
+    key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    now = utc_now()
+    cutoff = now - timedelta(seconds=WINDOW_SECONDS)
+
+    def count_and_record() -> int:
+        recent_count = (
+            db.query(LoginRateLimitAttempt)
+            .filter(
+                LoginRateLimitAttempt.key_hash == key_hash,
+                LoginRateLimitAttempt.created_at >= cutoff,
             )
-        recent.append(now)
-        _ATTEMPTS[key] = recent
+            .count()
+        )
+        db.query(LoginRateLimitAttempt).filter(
+            LoginRateLimitAttempt.key_hash == key_hash,
+            LoginRateLimitAttempt.created_at < cutoff,
+        ).delete(synchronize_session=False)
+        if recent_count < MAX_ATTEMPTS:
+            db.add(LoginRateLimitAttempt(key_hash=key_hash, created_at=now))
+        db.commit()
+        return recent_count
+
+    try:
+        recent_count = count_and_record()
+    except SQLAlchemyError:
+        db.rollback()
+        # Tabel belum ada (mis. create_all startup dilewati): buat lalu
+        # coba sekali lagi. Kegagalan kedua = fail-closed 503 agar
+        # proteksi tidak diam-diam nonaktif.
+        try:
+            LoginRateLimitAttempt.__table__.create(db.get_bind(), checkfirst=True)
+            recent_count = count_and_record()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Rate-limit DB tidak tersedia untuk key_hash=%s", key_hash)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Layanan autentikasi sementara tidak tersedia. Silakan coba lagi sebentar.",
+            )
+
+    if recent_count >= MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Terlalu banyak percobaan. Silakan coba lagi dalam 1 menit.",
+            headers={"Retry-After": str(WINDOW_SECONDS)},
+        )
+
+    # Sapuan global baris lewat jendela, maks sekali per jendela per proses.
+    global _LAST_SWEEP_MONOTONIC
+    monotonic_now = time.monotonic()
+    if monotonic_now - _LAST_SWEEP_MONOTONIC >= WINDOW_SECONDS:
+        with _SWEEP_LOCK:
+            if monotonic_now - _LAST_SWEEP_MONOTONIC >= WINDOW_SECONDS:
+                _LAST_SWEEP_MONOTONIC = monotonic_now
+                try:
+                    db.query(LoginRateLimitAttempt).filter(
+                        LoginRateLimitAttempt.created_at < cutoff
+                    ).delete(synchronize_session=False)
+                    db.commit()
+                except SQLAlchemyError:
+                    db.rollback()
 
 
 def _cookie_secure(request: Request) -> bool:
@@ -285,7 +339,7 @@ def register(
     data: RegisterRequest,
     db: Session = Depends(get_db),
 ):
-    _enforce_rate_limit(f"register:{_get_client_ip(request)}")
+    _enforce_rate_limit(f"register:{_get_client_ip(request)}", db)
     # Cek email sudah terdaftar
     existing = (
         db.query(User).filter(User.email == data.email.lower()).first()
@@ -361,7 +415,7 @@ def login(
     client_ip = _get_client_ip(request)
     identifier = form.username.lower().strip()
     user_agent = request.headers.get("user-agent", "-")
-    _enforce_rate_limit(f"login_ip:{client_ip}")
+    _enforce_rate_limit(f"login_ip:{client_ip}", db)
 
     if "@" in identifier:
         user = db.query(User).filter(User.email == identifier).first()
@@ -375,7 +429,7 @@ def login(
     # Counter per akun (ID bila ditemukan, identifier ternormalisasi bila
     # tidak) sehingga variasi format nomor HP/email tidak melewati batas.
     _enforce_rate_limit(
-        _login_account_key(identifier, str(user.id) if user else None)
+        _login_account_key(identifier, str(user.id) if user else None), db
     )
 
     if user is None or not verify_password(form.password, user.password_hash):
