@@ -145,7 +145,7 @@ def pin_rag_file(user_id: str, file_id: str) -> tuple[bool, str]:
         return False, "File tidak ditemukan di File Saya."
 
     ext = str(target.get("extension") or Path(str(target.get("filename") or "")).suffix).lower()
-    if ext not in {".pdf", ".docx", ".doc", ".txt", ".md", ".xlsx", ".xls", ".pptx", ".ppt"}:
+    if ext not in {".pdf", ".docx", ".doc", ".txt", ".md", ".xlsx", ".xls", ".pptx", ".ppt", ".odt", ".ods", ".odp", ".rtf"}:
         return False, "Format file ini belum dapat diindeks sebagai referensi teks RAG."
 
     _, max_rag = _resolve_user_plan_limits(user_id)

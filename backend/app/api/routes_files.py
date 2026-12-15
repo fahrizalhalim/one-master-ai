@@ -45,17 +45,20 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Batas ukuran 5 MB, ekstensi diizinkan
 from app.services.audio_transcription_service import (
-    AUDIO_EXTENSIONS,
     AUDIO_MAX_BYTES,
+    MEDIA_EXTENSIONS,
     transcribe_audio_bytes,
 )
 
 MAX_SIZE = 5 * 1024 * 1024
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
+}
 ALLOWED_EXT = {
     ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json",
     ".xlsx", ".xls", ".pptx", ".ppt",
-    ".jpg", ".jpeg", ".png",
-} | AUDIO_EXTENSIONS
+    ".odt", ".ods", ".odp", ".rtf",
+} | IMAGE_EXTENSIONS | MEDIA_EXTENSIONS
 
 _OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
 _ZIP_MAX_ENTRIES = 1000
@@ -94,11 +97,51 @@ def _validate_upload_content(ext: str, content: bytes) -> None:
     elif ext in {".doc", ".xls", ".ppt"}:
         if not content.startswith(_OLE_MAGIC):
             reject()
+    elif ext in {".odt", ".ods", ".odp"}:
+        expected_mimetype = {
+            ".odt": b"application/vnd.oasis.opendocument.text",
+            ".ods": b"application/vnd.oasis.opendocument.spreadsheet",
+            ".odp": b"application/vnd.oasis.opendocument.presentation",
+        }[ext]
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                infos = zf.infolist()
+                if len(infos) > _ZIP_MAX_ENTRIES:
+                    reject()
+                if sum(info.file_size for info in infos) > _ZIP_MAX_UNCOMPRESSED:
+                    reject()
+                mimetype = zf.read("mimetype")
+        except HTTPException:
+            raise
+        except Exception:
+            reject()
+        if not mimetype.startswith(expected_mimetype):
+            reject()
+    elif ext == ".rtf":
+        if not content.startswith(b"{\\rtf"):
+            reject()
     elif ext in {".jpg", ".jpeg"}:
         if not content.startswith(b"\xff\xd8\xff"):
             reject()
     elif ext == ".png":
         if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            reject()
+    elif ext == ".webp":
+        if not (content[:4] == b"RIFF" and content[8:12] == b"WEBP"):
+            reject()
+    elif ext == ".gif":
+        if not (content.startswith(b"GIF87a") or content.startswith(b"GIF89a")):
+            reject()
+    elif ext == ".bmp":
+        if not content.startswith(b"BM"):
+            reject()
+    elif ext in {".tiff", ".tif"}:
+        if not (content.startswith(b"II*\x00") or content.startswith(b"MM\x00*")):
+            reject()
+    elif ext == ".heic":
+        if not (content[4:8] == b"ftyp" and content[8:12] in {
+            b"heic", b"heix", b"heif", b"mif1", b"mif2", b"msf1", b"heim", b"heis",
+        }):
             reject()
     elif ext == ".mp3":
         if not (
@@ -112,8 +155,29 @@ def _validate_upload_content(ext: str, content: bytes) -> None:
     elif ext == ".m4a":
         if content[4:8] != b"ftyp":
             reject()
-    elif ext == ".ogg":
+    elif ext in {".ogg", ".oga", ".opus"}:
         if not content.startswith(b"OggS"):
+            reject()
+    elif ext == ".aac":
+        if not (
+            content.startswith(b"ID3")
+            or (len(content) >= 2 and content[0] == 0xFF and content[1] & 0xF6 == 0xF0)
+        ):
+            reject()
+    elif ext == ".wma":
+        if not content.startswith(bytes.fromhex("3026B2758E66CF11A6D900AA0062CE6C")):
+            reject()
+    elif ext in {".aif", ".aiff"}:
+        if not (content[:4] == b"RIFF" and content[8:12] in {b"AIFF", b"AIFC"}):
+            reject()
+    elif ext in {".mp4", ".mov", ".3gp"}:
+        if content[4:8] not in {b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"styp"}:
+            reject()
+    elif ext == ".mkv":
+        if not content.startswith(b"\x1a\x45\xdf\xa3"):
+            reject()
+    elif ext == ".avi":
+        if not (content[:4] == b"RIFF" and content[8:12] == b"AVI "):
             reject()
     elif ext == ".flac":
         if not content.startswith(b"fLaC"):
@@ -160,14 +224,18 @@ def extract_text(
         raise HTTPException(status_code=400, detail="Tipe file tidak didukung.")
 
     # Gambar diolah melalui jalur Vision multimodal.
-    if ext in {".jpg", ".jpeg", ".png"}:
+    if ext in IMAGE_EXTENSIONS:
         return ""
 
-    # Konversi format Office lama (.doc, .xls, .ppt) via LibreOffice agar teksnya terbaca AI.
-    if ext in {".doc", ".xls", ".ppt"}:
+    # Konversi format Office lama/ODF (.doc, .xls, .ppt, .odt, .ods, .odp, .rtf)
+    # via LibreOffice agar teksnya terbaca AI.
+    if ext in {".doc", ".xls", ".ppt", ".odt", ".ods", ".odp", ".rtf"}:
         import subprocess
         import tempfile
-        target_map = {".doc": "docx", ".xls": "xlsx", ".ppt": "pptx"}
+        target_map = {
+            ".doc": "docx", ".xls": "xlsx", ".ppt": "pptx",
+            ".odt": "docx", ".ods": "xlsx", ".odp": "pptx", ".rtf": "docx",
+        }
         target_ext = target_map[ext]
         try:
             if user_dir is None:
@@ -208,7 +276,7 @@ def extract_text(
         handle = os.fdopen(fd, "rb")
 
     with handle:
-        if ext in AUDIO_EXTENSIONS:
+        if ext in MEDIA_EXTENSIONS:
             return transcribe_audio_bytes(handle.read(), path.name)
 
         if ext in {".txt", ".md", ".csv", ".json"}:
@@ -384,8 +452,8 @@ async def upload_file(
         )
 
     content = await file.read()
-    max_bytes = AUDIO_MAX_BYTES if ext in AUDIO_EXTENSIONS else MAX_SIZE
-    max_mb = 25 if ext in AUDIO_EXTENSIONS else 5
+    max_bytes = AUDIO_MAX_BYTES if ext in MEDIA_EXTENSIONS else MAX_SIZE
+    max_mb = 25 if ext in MEDIA_EXTENSIONS else 5
     if len(content) > max_bytes:
         raise HTTPException(status_code=413, detail=f"Ukuran file maksimal {max_mb} MB.")
 
@@ -642,17 +710,17 @@ async def transcribe_web_audio(
 
     fname = Path(file.filename or "voice_note.webm").name
     ext = Path(fname).suffix.lower() or ".webm"
-    if ext not in AUDIO_EXTENSIONS:
+    if ext not in MEDIA_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="Format audio tidak didukung. Gunakan MP3, WAV, M4A, OGG, WEBM, atau FLAC.",
+            detail="Format media tidak didukung. Gunakan audio (MP3, WAV, M4A, OGG, WEBM, FLAC, OPUS, AAC, WMA, AIF, OGA) atau video (MP4, MOV, MKV, AVI, 3GP).",
         )
 
     audio_bytes = await file.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="File audio kosong.")
     if len(audio_bytes) > AUDIO_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Ukuran audio maksimal 25 MB.")
+        raise HTTPException(status_code=413, detail="Ukuran media maksimal 25 MB.")
 
     _validate_upload_content(ext, audio_bytes)
 

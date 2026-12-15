@@ -483,7 +483,7 @@ export default function Home() {
     if ((!text && !attached) || busy || !token) return;
 
     const displayText = attached
-      ? `📎 ${attached.filename}\n${text || (/\.(jpg|jpeg|png)$/i.test(attached.filename) ? "Analisis gambar ini." : /\.(mp3|wav|m4a|ogg|webm|flac)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini.")}`
+      ? `📎 ${attached.filename}\n${text || (/\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : /\.(mp3|wav|m4a|ogg|webm|flac|opus|aac|wma|aif|aiff|oga|mp4|mov|mkv|avi|3gp)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini.")}`
       : text;
     setMessages((m) => [...m, { role: "user", content: displayText }]);
     setInput("");
@@ -499,7 +499,7 @@ export default function Home() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          message: text || (attached && /\.(jpg|jpeg|png)$/i.test(attached.filename) ? "Analisis gambar ini." : "Analisis dokumen ini."),
+          message: text || (attached && /\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : "Analisis dokumen ini."),
           conversation_id: activeId,
           file_id: fileId,
           model_id: "default",

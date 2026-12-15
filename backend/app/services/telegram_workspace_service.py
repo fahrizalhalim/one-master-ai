@@ -12,8 +12,8 @@ from pathlib import Path
 import httpx
 from sqlalchemy.orm import Session
 
-from app.api.routes_files import ALLOWED_EXT, MAX_SIZE, extract_text
-from app.services.audio_transcription_service import AUDIO_EXTENSIONS
+from app.api.routes_files import ALLOWED_EXT, IMAGE_EXTENSIONS, MAX_SIZE, extract_text
+from app.services.audio_transcription_service import MEDIA_EXTENSIONS
 
 MAX_TELEGRAM_AUDIO_DOWNLOAD = 20 * 1024 * 1024
 from app.core.config import OMAI_TELEGRAM_BOT_TOKEN
@@ -92,7 +92,9 @@ def _clean_filename(filename: str) -> str:
     if Path(name).suffix.lower() not in ALLOWED_EXT:
         raise WorkspaceError(
             "Format belum didukung. Format diizinkan: "
-            "PDF, DOCX, DOC, TXT, MD, CSV, JSON, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG, MP3, WAV, M4A, OGG, WEBM, FLAC."
+            "PDF, DOCX, DOC, TXT, MD, CSV, JSON, XLSX, XLS, PPTX, PPT, ODT, ODS, ODP, RTF, "
+            "JPG, JPEG, PNG, WEBP, GIF, BMP, TIFF, HEIC, "
+            "MP3, WAV, M4A, OGG, WEBM, FLAC, OPUS, AAC, WMA, AIF, OGA, MP4, MOV, MKV, AVI, 3GP."
         )
     return name
 
@@ -289,8 +291,8 @@ async def upload_telegram_document(
 
     filename = _clean_filename(telegram_document.get("file_name") or "")
     ext = Path(filename).suffix.lower()
-    max_tg_bytes = MAX_TELEGRAM_AUDIO_DOWNLOAD if ext in AUDIO_EXTENSIONS else MAX_TELEGRAM_DOWNLOAD
-    max_tg_mb = 20 if ext in AUDIO_EXTENSIONS else 5
+    max_tg_bytes = MAX_TELEGRAM_AUDIO_DOWNLOAD if ext in MEDIA_EXTENSIONS else MAX_TELEGRAM_DOWNLOAD
+    max_tg_mb = 20 if ext in MEDIA_EXTENSIONS else 5
 
     declared_size = telegram_document.get("file_size")
     if declared_size is not None:
@@ -603,6 +605,14 @@ def _compress_image_bytes_for_telegram(
         import io
         from PIL import Image, ImageOps
 
+        if filename.lower().endswith(".heic"):
+            try:
+                from pillow_heif import register_heif_opener
+
+                register_heif_opener()
+            except Exception:
+                pass
+
         with Image.open(io.BytesIO(raw_bytes)) as im_raw:
             im = ImageOps.exif_transpose(im_raw)
             w, h = im.size
@@ -646,7 +656,7 @@ def _optimize_media_for_telegram(
     low_name = filename.lower()
     if mime == "application/pdf" or low_name.endswith(".pdf"):
         opt_bytes = _compress_pdf_bytes_for_telegram(raw_bytes)
-    elif mime in ("image/jpeg", "image/png") or low_name.endswith((".jpg", ".jpeg", ".png")):
+    elif mime in ("image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/tiff", "image/heic") or Path(low_name).suffix in IMAGE_EXTENSIONS:
         opt_bytes, opt_name, opt_mime = _compress_image_bytes_for_telegram(raw_bytes, filename, mime)
 
     new_size = len(opt_bytes)

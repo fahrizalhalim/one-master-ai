@@ -14,10 +14,13 @@ from app.services.document_service import STORAGE_DIR
 UPLOAD_ROOT = STORAGE_DIR / "uploads"
 GENERATED_ROOT = STORAGE_DIR / "generated"
 ALLOWED_EXTENSIONS = {
-    ".pdf", ".docx", ".doc", ".txt", ".md",
+    ".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json",
     ".xlsx", ".xls", ".pptx", ".ppt",
-    ".jpg", ".jpeg", ".png",
+    ".odt", ".ods", ".odp", ".rtf",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
     ".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac",
+    ".opus", ".aac", ".wma", ".aif", ".aiff", ".oga",
+    ".mp4", ".mov", ".mkv", ".avi", ".3gp",
 }
 FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
@@ -667,10 +670,21 @@ def read_image_data_url(user_id: str, file_id: str) -> str | None:
 
     with user_storage_lock(user_id):
         _, _, original = _find_file_with_root(user_id, file_id)
-        if original.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+        if original.suffix.lower() not in {
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
+        }:
             return None
         try:
+            if original.suffix.lower() == ".heic":
+                try:
+                    from pillow_heif import register_heif_opener
+
+                    register_heif_opener()
+                except Exception:
+                    pass
             with Image.open(original) as img:
+                if getattr(img, "is_animated", False):
+                    img.seek(0)
                 if img.mode != "RGB":
                     img = img.convert("RGB")
                 max_side = 1280
