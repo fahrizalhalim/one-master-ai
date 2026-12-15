@@ -104,3 +104,26 @@ def test_catalog_includes_layer1_highlights():
         assert title in text
     html_text = format_available_skills_text(is_html=True)
     assert "SKILL OTOMATIS LAINNYA" in html_text
+
+
+# --- surat-menyurat dinas ASN: jenis naskah lengkap ---
+
+@pytest.mark.parametrize(
+    "msg,needle",
+    [
+        ("buatkan SPPD perjalanan dinas ke Jakarta", "SPPD"),
+        ("siapkan memori serah terima jabatan camat", "Memori jabatan"),
+        ("buatkan lembar disposisi pimpinan untuk berkas ini", "disposisi"),
+        ("nomor naskah dinas formatnya bagaimana?", "Nomor naskah"),
+        ("apa arti klasifikasi surat rahasia terbatas?", "Rahasia Terbatas"),
+        ("bagaimana tanda tangan elektronik tersertifikasi BSrE?", "SRIKANDI"),
+        ("cara pakai SRIKANDI untuk surat masuk", "SRIKANDI"),
+        ("susun surat perintah apel pagi", "Surat perintah"),
+    ],
+)
+def test_dinas_document_types_route_to_surat_menyurat(msg, needle):
+    skill = route_skill(msg, profession="asn")
+    assert skill == "surat_menyurat", (msg, skill)
+    ins = _ins(skill, msg, profession="asn")
+    assert needle.lower() in ins.lower()
+    assert len(ins) > 6000

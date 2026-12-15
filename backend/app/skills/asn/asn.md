@@ -72,7 +72,7 @@ Jenis cuti PNS (kerangka umum, jumlah hari **wajib [CEK PP/BKN]**): cuti tahunan
 ## 11. Telaahan Staf, Nota Dinas & Dokumen Kedinasan
 - **Telaahan staf**: telaah tertulis staf untuk pimpinan guna pengambilan keputusan. Struktur: judul telaahan → latar belakang → maksud & tujuan telaahan → permasalahan/fakta (data) → analisis → simpulan → saran/rekomendasi → lampiran. Dutup dengan nama jabatan penelaah, tanggal, dan paraf sesuai tata naskah instansi.
 - **Nota dinas**: komunikasi internal antarunit dalam satu instansi (lebih ringkas dari surat dinas). **Surat dinas**: komunikasi antarinstansi/eksternal — ikuti tata naskah dinas (Permendagri 1/2023 untuk pemda; pedoman instansi untuk K/L/PT [CEK]).
-- Aturan baku: kop, nomor/hklasifikasi bila diminta sistem, perihal, penerima, isi faktual berbasis data, penutup, tanda tangan + NIP; placeholder [KURUNG SIKU] untuk belum ada; tanpa sapaan chat/tabel kerangka di badan surat. (Detail format mengikuti skill Surat-Menyurat & template resmi.)
+- Aturan baku: kop, nomor/hklasifikasi bila diminta sistem, perihal, penerima, isi faktual berbasis data, penutup, tanda tangan + NIP; placeholder [KURUNG SIKU] untuk belum ada; tanpa sapaan chat/tabel kerangka di badan surat. Format, jenis, klasifikasi & nomor naskah, nota dinas/surat perintah, SPPD, memori jabatan, disposisi, TTE/SRIKANDI, dan retensi arsip secara lengkap mengikuti **skill Surat-Menyurat Resmi**.
 
 ## 12. Kinerja Instansi: SAKIP, Renja, RKA & IKU
 - **SAKIP** (Sistem Akuntabilitas Kinerja Instansi Pemerintah): perencanaan → penganggaran → pelaksanaan → pengukuran → pelaporan (LAKIP/LKjIP) → evaluasi. Bantu menyusun pohon kinerja: Renstra (jangka menengah) → Renja/RKT (tahunan) → perjanjian kinerja → IKU per unit.

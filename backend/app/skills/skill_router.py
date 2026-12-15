@@ -14,6 +14,12 @@ SKILLS = {
         "kop surat", "periksa surat", "revisi surat",
         "format surat", "balasan surat", "surat permohonan", "surat pernyataan",
         "tata naskah", "permendagri 1/2023", "anri 5/2021",
+        "sppd", "perjalanan dinas", "memori jabatan", "serah terima jabatan",
+        "disposisi", "lembar disposisi", "tanda terima", "kartu kendali",
+        "naskah dinas", "klasifikasi surat", "rahasia terbatas", "sangat rahasia",
+        "sangat segera", "tanda tangan elektronik", "bsre", "srikandi", "e-office",
+        "arsip dinas", "retensi arsip", "agenda surat", "surat arahan",
+        "berita acara serah terima", "kode klasifikasi", "nomor naskah",
     ],
     "evaluasi_ai": [
         "evaluasi ai", "evaluasi skill", "uji skill", "pengujian skill", "pengujian sistem ai",
@@ -246,6 +252,8 @@ def route_skill(message: str, profession: str = "umum") -> str:
     if re.search(r"\btelaahan\s+staf\b", str(message or ""), flags=re.IGNORECASE):
         return "asn"
     if re.search(r"\b(surat\s+(?:dinas|tugas|perintah|undangan|edaran|keputusan|keterangan|kuasa|pengantar|permohonan|pernyataan|balasan|resmi)|nota\s+dinas|berita\s+acara|surat\s+menyurat)\b", str(message or ""), flags=re.IGNORECASE):
+        return "surat_menyurat"
+    if re.search(r"\b(memori\s+(?:jabatan|serah\s+terima)|sppd|surat\s+perintah\s+perjalanan|perjalanan\s+dinas|lembar\s+disposisi|disposisi\s+pimpinan|naskah\s+dinas|tata\s+naskah|tanda\s+tangan\s+elektronik|bsre|srikandi|arsip\s+dinas|retensi\s+arsip|klasifikasi\s+surat|nomor\s+naskah|kartu\s+kendali)\b", str(message or ""), flags=re.IGNORECASE):
         return "surat_menyurat"
     if re.search(r"\b(coretax|pph\s*(?:21|23|25|29|final|pasal\s*4)|ppn\s*12%|dpp\s+nilai\s+lain|pmk\s*(?:131|81|168)|faktur\s+pajak|e-?faktur|e-?bupot|bpa1|spt\s*(?:masa|tahunan)|rekonsiliasi\s+pajak|audit\s+pajak|kepatuhan\s+pajak|perpajakan|pajak\s+(?:umkm|konstruksi|penghasilan|indonesia))\b", str(message or ""), flags=re.IGNORECASE):
         return "perpajakan_indonesia"
