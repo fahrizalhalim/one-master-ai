@@ -999,5 +999,80 @@ def try_export_last_assistant_message(
     }
 
 
-detect_document_request = _detect_export_request
-_detect_document_request = _detect_export_request
+def detect_document_request(message: str) -> tuple[str, str] | None:
+    """Deteksi permintaan pembuatan dokumen dan format output (Web & Telegram)."""
+    value = str(message or "").strip()
+    if not value:
+        return None
+
+    intent = re.search(
+        r"\b(buat(?:kan|lah)?|bikin(?:kan|lah)?|susun(?:kan|lah)?|siapkan|hasilkan|jadikan(?:kan)?|"
+        r"jadi(?:kan)?|ekspor|export|convert|konversi|ubah(?:kan)?|"
+        r"simpan(?:kan)?|review|reviu|ulas|analisis|analisa|ringkas|rangkum|koreksi|evaluasi|bedah|rekap|tulis(?:kan|lah)?|"
+        r"tambah(?:kan)?|sisip(?:kan)?|lengkapi|perbaiki|revisi|update|perbarui|masukkan|sertakan)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+    document = re.search(
+        r"\b(dokumen|laporan|surat|proposal|makalah|"
+        r"artikel|notulen|resume|cv|daftar|tabel|"
+        r"presentasi|slide|salindia|spreadsheet|brosur|file|berkas)(?:nya)?\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+    format_only = re.search(
+        r"\b(chat di atas|isi chat|jawaban (?:di )?atas|hasil (?:di )?atas|"
+        r"dokumen (?:di )?atas|file (?:di )?atas|makalah (?:di )?atas|laporan (?:di )?atas|proposal (?:di )?atas|"
+        r"percakapan (?:di )?atas|balasan (?:di )?atas)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+    explicit_format = re.search(
+        r"\b(pdf|docx|word|doc|xlsx|excel|xls|pptx|powerpoint|power\s*point|ppt|markdown|md|txt|jpeg|jpg|png)\b",
+        value,
+        flags=re.IGNORECASE,
+    )
+
+    pure_export = bool(explicit_format) and is_pure_export_command(value)
+    if not pure_export and (not intent or not (document or format_only or explicit_format)):
+        return None
+
+    if re.match(r"^\s*(cara|bagaimana|tutorial|langkah)", value, flags=re.IGNORECASE):
+        return None
+
+    if not explicit_format and not format_only:
+        explicit_file_verb = re.search(
+            r"\b(buat(?:kan|lah)?|bikin(?:kan|lah)?|susun(?:kan|lah)?|siapkan|hasilkan|simpan(?:kan)?|ekspor|export)\b",
+            value,
+            flags=re.IGNORECASE,
+        )
+        explicit_file_noun = re.search(
+            r"\b(file|berkas|dokumen|presentasi|slide|salindia|spreadsheet)(?:nya)?\b",
+            value,
+            flags=re.IGNORECASE,
+        )
+        if not (explicit_file_verb and explicit_file_noun):
+            return None
+
+    selected_format = _match_document_format(value) or "docx"
+
+    explicit_title = re.search(r"\bjudul\s*:\s*(.+)", value, flags=re.IGNORECASE)
+    from app.services.document_title_helper import extract_title_from_prompt
+
+    prompt_topic = None if pure_export else extract_title_from_prompt(value)
+    if explicit_title:
+        title = explicit_title.group(1).strip().splitlines()[0][:100]
+    elif prompt_topic:
+        title = prompt_topic
+    elif document:
+        title_match = document.group(1)
+        title = title_match.capitalize()
+        if title.lower() in {"dokumen", "file", "berkas"}:
+            title = "Dokumen_AI"
+    else:
+        title = "Jawaban_Chat"
+
+    return selected_format, title
+
+
+_detect_document_request = detect_document_request

@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       libreoffice-writer \
+       libreoffice-writer ffmpeg poppler-utils tesseract-ocr tesseract-ocr-ind tesseract-ocr-eng \
        libreoffice-calc \
        libreoffice-impress \
        fonts-liberation \
