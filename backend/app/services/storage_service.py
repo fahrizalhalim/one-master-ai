@@ -134,8 +134,8 @@ def get_storage_policy(
     """Menghasilkan status kebijakan penyimpanan seorang pengguna.
 
     Status:
-      exempt                : admin atau akun uji coba sebelum kebijakan
-      not_eligible          : akun baru belum pernah Top Up berhasil
+      exempt                : admin
+      no_topup              : belum pernah Top Up berhasil (upload terkunci)
       active                : masa paket masih aktif
       grace                 : tujuh hari setelah paket berakhir
       upload_locked         : hari ke-8 sampai sebelum hari ke-30

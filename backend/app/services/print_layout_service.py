@@ -655,7 +655,8 @@ def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
                 p.paragraph_format.space_after = Pt(3); _docx_runs(p, _clean_txt(item))
         elif kind == "ol":
             after_ol = True
-            for idx, item in enumerate(content, start=1):
+            start_num, ol_items = content if isinstance(content, tuple) else (1, content)
+            for idx, item in enumerate(ol_items, start_num):
                 p = doc.add_paragraph()
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p.paragraph_format.widow_control = True
                 p.paragraph_format.left_indent = Cm(0.75)
@@ -980,7 +981,8 @@ def build_xlsx_print_ready(title: str, body_text: str, path: Path) -> None:
                 _, item = entry if isinstance(entry, tuple) else (False, entry)
                 c = ws.cell(row_i, 1, f"• {item}"); c.alignment = Alignment(wrap_text=True, vertical="top"); row_i += 1
         elif kind == "ol":
-            for idx, item in enumerate(content, start=1):
+            start_num, ol_items = content if isinstance(content, tuple) else (1, content)
+            for idx, item in enumerate(ol_items, start_num):
                 c = ws.cell(row_i, 1, f"{idx}. {item}"); c.alignment = Alignment(wrap_text=True, vertical="top"); row_i += 1
         elif kind == "table" and content:
             xmeta = _analyze_table(content)
