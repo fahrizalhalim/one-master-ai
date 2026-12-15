@@ -18,10 +18,34 @@ export type ConvMessage = {
   created_at: string;
 };
 
+function tokenAccountKey(token: string | null): string | null {
+  if (!token) return null;
+  try {
+    const payloadPart = token.split(".")[1];
+    if (!payloadPart) return token;
+    const normalized = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    const data = JSON.parse(atob(padded)) as {
+      sub?: unknown;
+      id?: unknown;
+      user_id?: unknown;
+    };
+    const sub = data?.sub ?? data?.id ?? data?.user_id;
+    return sub ? String(sub) : token;
+  } catch {
+    return token;
+  }
+}
+
 export function useConversations(token: string | null) {
   const [conversations, setConversations] = useState<ConvItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [loadedForToken, setLoadedForToken] = useState<string | null>(null);
+  const [loadedForAccount, setLoadedForAccount] = useState<string | null>(null);
+
+  // Reset hanya saat akun berganti, bukan setiap token berganti.
+  const accountKey = tokenAccountKey(token);
+  const accountKeyRef = useRef(accountKey);
+  accountKeyRef.current = accountKey;
 
   const tokenRef = useRef(token);
   tokenRef.current = token;
@@ -31,11 +55,11 @@ export function useConversations(token: string | null) {
     [token]
   );
 
-  // Reset histori setiap kali akun/token berubah.
+  // Reset histori setiap kali akun berubah.
   useEffect(() => {
     setConversations([]);
     setActiveId(null);
-    setLoadedForToken(null);
+    setLoadedForAccount(null);
 
     if (!token) return;
 
@@ -52,7 +76,7 @@ export function useConversations(token: string | null) {
 
         if (res.ok) {
           setConversations(await res.json());
-          setLoadedForToken(token);
+          setLoadedForAccount(accountKey);
         }
       } catch {
         if (active && tokenRef.current === token) {
@@ -66,7 +90,10 @@ export function useConversations(token: string | null) {
     return () => {
       active = false;
     };
-  }, [token]);
+    // Sengaja hanya bergantung pada identitas akun: rotasi token dalam akun
+    // yang sama tidak boleh mengosongkan histori/chat aktif.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountKey]);
 
   const refresh = useCallback(async () => {
     if (!token) return;
@@ -79,7 +106,7 @@ export function useConversations(token: string | null) {
 
       if (res.ok && tokenRef.current === token) {
         setConversations(await res.json());
-        setLoadedForToken(token);
+        setLoadedForAccount(accountKeyRef.current);
       }
     } catch {
       // Histori akan dimuat ulang pada kesempatan berikutnya.
@@ -173,9 +200,9 @@ export function useConversations(token: string | null) {
   );
 
   return {
-    conversations: loadedForToken === token ? conversations : [],
-    conversationsLoaded: Boolean(token) && loadedForToken === token,
-    activeId: loadedForToken === token ? activeId : null,
+    conversations: loadedForAccount === accountKey ? conversations : [],
+    conversationsLoaded: Boolean(token) && loadedForAccount === accountKey,
+    activeId: loadedForAccount === accountKey ? activeId : null,
     setActiveId,
     refresh,
     loadConversation,

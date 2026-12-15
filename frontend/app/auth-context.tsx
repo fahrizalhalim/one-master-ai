@@ -132,7 +132,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const data = await res.json();
           const { access_token: freshToken, ...freshUser } = data;
           setUser(freshUser);
-          if (freshToken) {
+          // Jangan rotasi token yang masih valid pada polling berkala:
+          // perubahan token memicu reset state di banyak komponen.
+          // Cookie tetap diperbarui oleh respons /auth/me untuk bootstrap berikutnya.
+          if (freshToken && !tokenRef.current) {
             tokenRef.current = freshToken;
             setToken(freshToken);
           }

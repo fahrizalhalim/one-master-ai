@@ -344,10 +344,11 @@ export default function Home() {
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
 
   // Pastikan sidebar tertutup setelah login atau pergantian akun.
+  // Kunci ke identitas akun, bukan token: token dapat berganti tanpa pergantian akun.
   useEffect(() => {
     setSidebarOpen(false);
     setSidebarCollapsed(true);
-  }, [token]);
+  }, [user?.id]);
 
 
   // Jangan tampilkan pesan dari akun sebelumnya saat sesi berubah.
@@ -357,7 +358,7 @@ export default function Home() {
     setAttached(null);
     setQuota(null);
     setBusy(false);
-  }, [token]);
+  }, [user?.id]);
 
 
   // Muat statistik pemakaian dan saldo token
