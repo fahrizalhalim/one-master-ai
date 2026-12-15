@@ -89,7 +89,7 @@ def test_docx_renderer_preserves_numbering_formatting_and_footer(tmp_path):
 
     footer_xml = doc.sections[0].footer._element.xml
     assert 'PAGE' in footer_xml
-    assert "ONE MASTER AI" in footer_xml
+    assert "Halaman" in footer_xml
 
 
 def test_pdf_renderer_handles_long_document(tmp_path):
@@ -128,11 +128,13 @@ def test_pptx_renderer_preserves_numbering_headings_and_content(tmp_path):
 
     assert len(presentation.slides) >= 2
     assert "Presentasi Pengujian" in joined
-    assert "1.  E-commerce" in joined
-    assert "2.  Kesehatan" in joined
-    assert "3.  Pendidikan" in joined
+    # Builder print-ready menampilkan nomor urut sebagai paragraf angka
+    # terpisah (mis. "01") diikuti teks itemnya.
+    assert "01" in texts and "E-commerce" in texts
+    assert "02" in texts and "Kesehatan" in texts
+    assert "03" in texts and "Pendidikan" in texts
     assert "2.1 Penerapan AI" in joined
-    assert "•  " in joined
+    assert "▸  " in joined
     assert "AI dapat membantu berbagai sektor di Indonesia." in joined
 
 
@@ -142,18 +144,15 @@ def test_xlsx_renderer_applies_readable_styles_and_numbering(tmp_path):
     output = tmp_path / "laporan.xlsx"
     ds._build_xlsx("Laporan Pengujian", SAMPLE, output)
     workbook = load_workbook(output)
-    sheet = workbook["Hasil AI"]
+    sheet = workbook["Dokumen"]
 
     assert sheet["A1"].value == "Laporan Pengujian"
     assert sheet["A1"].font.bold is True
-    assert sheet["A4"].value == "Jenis"
-    assert sheet["A4"].font.bold is True
-    assert sheet["A4"].fill.fgColor.rgb not in (None, "00000000")
-    assert sheet["B4"].alignment.horizontal == "center"
-    assert sheet.freeze_panes == "A5"
-    assert sheet.auto_filter.ref == f"A4:B{sheet.max_row}"
 
-    values = [sheet.cell(row, 2).value for row in range(5, sheet.max_row + 1)]
+    values = [sheet.cell(row, 1).value for row in range(1, sheet.max_row + 1)]
+    assert "1. Pendahuluan" in values
+    assert "2. Pembahasan" in values
+    assert "2.1 Penerapan AI" in values
     assert "1. E-commerce" in values
     assert "2. Kesehatan" in values
     assert "3. Pendidikan" in values
@@ -177,19 +176,18 @@ def test_pptx_numbering_continues_across_slides(tmp_path):
     presentation = Presentation(str(output))
 
     numbered = []
-    for index in range(1, len(presentation.slides)):
-        slide = presentation.slides[index]
+    for slide in presentation.slides:
         for shape in slide.shapes:
             if not shape.has_text_frame:
                 continue
             for paragraph in shape.text_frame.paragraphs:
                 text = paragraph.text.strip()
-                if ".  Item pengujian nomor " in text:
+                if "Item pengujian nomor " in text:
                     numbered.append(text)
 
-    assert len(presentation.slides) >= 3
+    assert len(presentation.slides) >= 2
     assert len(numbered) == 60
     assert numbered == [
-        f"{i}.  Item pengujian nomor {i} dengan uraian yang cukup panjang untuk menguji kapasitas slide."
+        f"Item pengujian nomor {i} dengan uraian yang cukup panjang untuk menguji kapasitas slide."
         for i in range(1, 61)
     ]

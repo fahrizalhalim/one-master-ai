@@ -551,7 +551,12 @@ class TelegramCentralIsolatedTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(generated_path.is_file())
                     self.assertGreater(generated_path.stat().st_size, 0)
 
-                    message_mock.assert_awaited_once()
+                    # Dua pesan teks: jawaban AI + konfirmasi file terkirim.
+                    self.assertEqual(message_mock.await_count, 2)
+                    self.assertIn(
+                        "File terkirim",
+                        message_mock.await_args_list[1].args[1],
+                    )
                     document_mock.assert_awaited_once_with(
                         chat_id=update.telegram_user_id,
                         user_id=user.id,
@@ -570,7 +575,7 @@ class TelegramCentralIsolatedTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                     self.assertTrue(duplicate_result)
-                    message_mock.assert_awaited_once()
+                    self.assertEqual(message_mock.await_count, 2)
                     document_mock.assert_awaited_once()
 
         print(

@@ -103,7 +103,9 @@ def test_upload_reject_bad_ext():
 
 
 def test_upload_requires_token():
-    r = client.post(
+    # Client baru tanpa cookie sesi dari login/register sebelumnya.
+    anon = TestClient(app)
+    r = anon.post(
         "/api/v1/files/upload",
         files={"file": ("a.txt", io.BytesIO(b"x"), "text/plain")},
     )
@@ -614,7 +616,8 @@ def test_download_rejects_original_symlink(tmp_path):
 
 
 def test_download_requires_token():
-    response = client.get("/api/v1/files/012345abcdef/download")
+    anon = TestClient(app)
+    response = anon.get("/api/v1/files/012345abcdef/download")
     assert response.status_code in (401, 403)
 
 

@@ -1,15 +1,17 @@
 """Tes pencatatan dan statistik token historis."""
 
 import uuid
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.database import Base, engine, SessionLocal
 from app.models.token_usage import TokenUsage
-from app.models.subscription import TokenTransaction
+from app.models.subscription import SubscriptionPlan, TokenTransaction, UserSubscription
 from app.models.user import User
 from app.services.auth_service import hash_password
+from app.services.token_service import wit_now
 
 client = TestClient(app)
 PW = "password1234"
@@ -47,6 +49,31 @@ def _login(email):
     return {
         "Authorization": f"Bearer {response.json()['access_token']}"
     }
+
+
+def _grant_starter(user_id):
+    """Beri paket starter aktif agar daily_limit bukan 0."""
+    db = SessionLocal()
+    try:
+        plan = db.query(SubscriptionPlan).filter(SubscriptionPlan.code == "starter").first()
+        if plan is None:
+            plan = SubscriptionPlan(
+                id=str(uuid.uuid4()), code="starter", name="Starter",
+                token_amount=100000, daily_token_limit=75000,
+                duration_days=30, sort_order=1, is_active=True,
+            )
+            db.add(plan)
+            db.flush()
+        now_wit = wit_now()
+        db.add(UserSubscription(
+            id=str(uuid.uuid4()), user_id=user_id, plan_id=plan.id,
+            status="active", daily_token_limit=75000,
+            current_period_start=now_wit - timedelta(days=1),
+            current_period_end=now_wit + timedelta(days=29),
+        ))
+        db.commit()
+    finally:
+        db.close()
 
 
 def _insert_usage(user_id, prompt=100, completion=50, total=150):
@@ -99,6 +126,7 @@ def test_tokens_per_user():
     headers = _login(admin_email)
 
     email, user_id = _create_user()
+    _grant_starter(user_id)
     _insert_usage(user_id)
 
     response = client.get(
@@ -122,7 +150,7 @@ def test_tokens_per_user():
 
     # Statistik historis dan kuota paket harian harus terpisah.
     assert target["daily_used"] == 0
-    assert target["daily_limit"] == 50000
+    assert target["daily_limit"] == 75000
 
 
 def test_tokens_summary():

@@ -77,7 +77,9 @@ def test_document_response_parser():
         "<<<DOCUMENT_CONTENT>>>\n"
         "# Laporan\n\n"
         "## Pendahuluan\n"
-        "Isi laporan lengkap.\n"
+        "Isi laporan lengkap yang ditulis cukup panjang agar memenuhi "
+        "syarat panjang minimum dokumen yang dapat diterima oleh parser "
+        "respons dokumen dari master agent pada sistem ini.\n"
         "<<<END_DOCUMENT>>>"
     )
 
@@ -85,7 +87,7 @@ def test_document_response_parser():
 
     assert reply == "Dokumen berhasil disiapkan."
     assert document.startswith("# Laporan")
-    assert "Isi laporan lengkap." in document
+    assert "Isi laporan lengkap yang ditulis cukup panjang" in document
 
 
 def test_document_response_parser_rejects_incomplete_output():

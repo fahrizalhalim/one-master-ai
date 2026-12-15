@@ -76,9 +76,9 @@ def test_generate_docx():
     data = r.json()
     assert data["filename"].endswith(".docx")
 
-    # unduh
+    # unduh — filename adalah nama tampil; file tersimpan diakses via download_url
     r2 = client.get(
-        f"/api/v1/documents/download/{data['filename']}",
+        data["download_url"],
         headers={"Authorization": f"Bearer {t}"},
     )
     assert r2.status_code == 200
@@ -98,7 +98,7 @@ def test_generate_pdf():
     assert data["filename"].endswith(".pdf")
 
     r2 = client.get(
-        f"/api/v1/documents/download/{data['filename']}",
+        data["download_url"],
         headers={"Authorization": f"Bearer {t}"},
     )
     assert r2.status_code == 200
@@ -106,7 +106,9 @@ def test_generate_pdf():
 
 
 def test_download_requires_token():
-    r = client.get("/api/v1/documents/download/apa_aja.docx")
+    # Client baru tanpa cookie sesi dari login/register sebelumnya.
+    anon = TestClient(app)
+    r = anon.get("/api/v1/documents/download/apa_aja.docx")
     assert r.status_code in (401, 403)
 
 
@@ -143,7 +145,7 @@ def test_user_cannot_download_another_users_document():
         headers={"Authorization": f"Bearer {token_a}"},
     )
     assert generated.status_code == 200, generated.text
-    filename = generated.json()["filename"]
+    download_url = generated.json()["download_url"]
 
     # Buat atau login User B dengan identitas berbeda.
     email_b = "doc-other@test.ac.id"
@@ -168,14 +170,14 @@ def test_user_cannot_download_another_users_document():
 
     # User A tetap dapat mengunduh dokumennya.
     download_a = client.get(
-        f"/api/v1/documents/download/{filename}",
+        download_url,
         headers={"Authorization": f"Bearer {token_a}"},
     )
     assert download_a.status_code == 200
 
     # User B tidak boleh mengunduh dokumen milik User A.
     download_b = client.get(
-        f"/api/v1/documents/download/{filename}",
+        download_url,
         headers={"Authorization": f"Bearer {token_b}"},
     )
     assert download_b.status_code == 404

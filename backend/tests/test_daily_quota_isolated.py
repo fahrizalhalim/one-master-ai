@@ -60,6 +60,36 @@ def make_wallet(db, user, balance=1000):
     db.flush()
 
 
+def make_starter_subscription(db, user):
+    """Paket starter aktif (limit harian 75000) seperti hasil Top Up asli."""
+    plan = db.query(SubscriptionPlan).filter_by(code="starter").first()
+    if plan is None:
+        plan = SubscriptionPlan(
+            id=str(uuid.uuid4()),
+            code="starter",
+            name="Starter",
+            description="Tes",
+            price_idr=0,
+            token_amount=100000,
+            daily_token_limit=75000,
+            duration_days=30,
+            is_active=True,
+        )
+        db.add(plan)
+        db.flush()
+    now_wit = datetime.now(WIT).replace(tzinfo=None)
+    db.add(UserSubscription(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        plan_id=plan.id,
+        status="active",
+        daily_token_limit=75000,
+        current_period_start=now_wit - timedelta(days=1),
+        current_period_end=now_wit + timedelta(days=29),
+    ))
+    db.flush()
+
+
 def add_usage(db, user, package_tokens, total_tokens=None):
     start, _ = current_day_utc_range()
     db.add(TokenUsage(
@@ -96,14 +126,15 @@ def test_daily_limits_and_admin_unlimited():
     try:
         starter = make_user(db)
         make_wallet(db, starter, balance=1000)
+        make_starter_subscription(db, starter)
         admin = make_user(db, "admin")
 
         limit, used = daily_token_usage(db, starter)
-        assert limit == 50000
+        assert limit == 75000
         assert used == 0
 
         limit, used = daily_token_usage(db, admin)
-        assert limit is None
+        assert limit == 250000
         assert used == 0
     finally:
         db.close()
@@ -152,6 +183,7 @@ def test_pending_and_needs_review_count_but_topup_does_not():
     try:
         user = make_user(db)
         make_wallet(db, user, balance=1000)
+        make_starter_subscription(db, user)
 
         add_usage(db, user, 100)
         add_pending(db, user, daily=200, topup=500, status="pending")
@@ -160,7 +192,7 @@ def test_pending_and_needs_review_count_but_topup_does_not():
 
         limit, used = daily_token_usage(db, user)
 
-        assert limit == 50000
+        assert limit == 75000
         assert used == 600
     finally:
         db.close()
@@ -171,8 +203,9 @@ def test_reservation_rejected_when_daily_limit_insufficient():
     try:
         user = make_user(db)
         make_wallet(db, user, balance=100)
+        make_starter_subscription(db, user)
 
-        add_usage(db, user, 49990)
+        add_usage(db, user, 74990)
         db.commit()
 
         try:
@@ -194,8 +227,8 @@ def test_reservation_rejected_when_daily_limit_insufficient():
         assert wallet.topup_balance == 100
 
         limit, used = daily_token_usage(db, user)
-        assert limit == 50000
-        assert used == 49990
+        assert limit == 75000
+        assert used == 74990
     finally:
         db.close()
 

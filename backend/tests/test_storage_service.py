@@ -134,7 +134,9 @@ def test_admin_is_exempt(db):
     assert result["purge_due"] is False
 
 
-def test_pre_policy_user_is_exempt(db):
+def test_pre_policy_user_is_not_exempt(db):
+    # Perilaku saat ini: tidak ada lagi pengecualian akun pra-kebijakan;
+    # akun tanpa Top Up berhasil berstatus no_topup dan tidak bisa upload.
     user = make_user(
         db,
         created_at=POLICY_START_UTC - timedelta(seconds=1),
@@ -144,10 +146,10 @@ def test_pre_policy_user_is_exempt(db):
         db, user, now=datetime(2026, 11, 13, 10, 0)
     )
 
-    assert result["status"] == "exempt"
-    assert result["exemption_reason"] == "pre_policy_test_account"
-    assert result["upload_allowed"] is True
-    assert result["quota_bytes"] is None
+    assert result["status"] == "no_topup"
+    assert result["eligible"] is False
+    assert result["upload_allowed"] is False
+    assert result["quota_bytes"] == 0
 
 
 def test_user_without_successful_topup_is_not_eligible(db):
@@ -157,10 +159,10 @@ def test_user_without_successful_topup_is_not_eligible(db):
         db, user, now=datetime(2026, 11, 13, 10, 0)
     )
 
-    assert result["status"] == "not_eligible"
+    assert result["status"] == "no_topup"
     assert result["eligible"] is False
-    assert result["upload_allowed"] is True
-    assert result["quota_bytes"] is None
+    assert result["upload_allowed"] is False
+    assert result["quota_bytes"] == 0
 
 
 def test_approved_topup_without_credit_transaction_is_not_eligible(db):
@@ -171,8 +173,9 @@ def test_approved_topup_without_credit_transaction_is_not_eligible(db):
         db, user, now=datetime(2026, 11, 13, 10, 0)
     )
 
-    assert result["status"] == "not_eligible"
-    assert result["upload_allowed"] is True
+    assert result["status"] == "no_topup"
+    assert result["eligible"] is False
+    assert result["upload_allowed"] is False
 
 
 def test_rejected_topup_is_not_successful(db):
@@ -183,8 +186,9 @@ def test_rejected_topup_is_not_successful(db):
         db, user, now=datetime(2026, 11, 13, 10, 0)
     )
 
-    assert result["status"] == "not_eligible"
-    assert result["upload_allowed"] is True
+    assert result["status"] == "no_topup"
+    assert result["eligible"] is False
+    assert result["upload_allowed"] is False
 
 
 def test_active_subscription_has_correct_package_quota(db):

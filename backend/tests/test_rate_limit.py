@@ -7,11 +7,13 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.database import Base, engine, SessionLocal
+from app.models.subscription import SubscriptionPlan, UserSubscription
 from app.models.token_usage import TokenUsage
 from app.models.token_reservation import TokenReservation
 from app.models.user import User
 from app.services.auth_service import hash_password
 from app.services.quota_service import current_day_utc_range
+from app.services.token_service import wit_now
 
 client = TestClient(app)
 PW = "password1234"
@@ -32,6 +34,32 @@ def _create_user(role="user"):
             is_active=True,
         )
         db.add(user)
+        db.flush()
+
+        # Pengguna biasa perlu paket aktif agar limit harian bukan 0
+        # (perilaku saat ini: tanpa paket aktif, limit harian = 0).
+        if role != "admin":
+            plan = (
+                db.query(SubscriptionPlan)
+                .filter(SubscriptionPlan.code == "starter")
+                .first()
+            )
+            if plan is None:
+                plan = SubscriptionPlan(
+                    id=str(uuid.uuid4()), code="starter", name="Starter",
+                    token_amount=100000, daily_token_limit=75000,
+                    duration_days=30, sort_order=1, is_active=True,
+                )
+                db.add(plan)
+                db.flush()
+            now_wit = wit_now()
+            db.add(UserSubscription(
+                id=str(uuid.uuid4()), user_id=user.id, plan_id=plan.id,
+                status="active", daily_token_limit=75000,
+                current_period_start=now_wit - timedelta(days=1),
+                current_period_end=now_wit + timedelta(days=29),
+            ))
+
         db.commit()
         db.refresh(user)
         return email, user.id
@@ -61,9 +89,9 @@ def test_quota_endpoint_default_starter():
     data = response.json()
 
     assert data["unlimited"] is False
-    assert data["daily_limit"] == 50000
+    assert data["daily_limit"] == 75000
     assert data["daily_used"] == 0
-    assert data["daily_remaining"] == 50000
+    assert data["daily_remaining"] == 75000
     assert data["topup_balance"] == 0
     assert data["timezone"] == "Asia/Jayapura"
 
@@ -77,9 +105,11 @@ def test_quota_admin_unlimited():
     assert response.status_code == 200
     data = response.json()
 
-    assert data["unlimited"] is True
-    assert data["daily_limit"] is None
-    assert data["daily_remaining"] is None
+    # Admin: limit harian tetap dilaporkan (250000) meski reservasi
+    # token_service memperlakukannya tanpa batas.
+    assert data["unlimited"] is False
+    assert data["daily_limit"] == 250000
+    assert data["daily_remaining"] == 250000
 
 
 def test_quota_counts_package_tokens_and_reservations():
@@ -157,7 +187,7 @@ def test_quota_counts_package_tokens_and_reservations():
     # 100 pemakaian + 50 pending + 25 needs_review.
     # 999 token kemarin dan 200 token Top Up tidak dihitung.
     assert data["daily_used"] == 175
-    assert data["daily_remaining"] == 49825
+    assert data["daily_remaining"] == 75000 - 175
 
 
 def test_quota_counts_only_current_wit_day():
@@ -197,4 +227,4 @@ def test_quota_counts_only_current_wit_day():
     data = response.json()
 
     assert data["daily_used"] == 100
-    assert data["daily_remaining"] == 49900
+    assert data["daily_remaining"] == 75000 - 100

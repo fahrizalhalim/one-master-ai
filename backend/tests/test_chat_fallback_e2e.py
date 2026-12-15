@@ -17,7 +17,12 @@ os.close(fd)
 from app.models.database import Base, get_db
 from app.models.user import User
 from app.models.conversation import Conversation, Message
-from app.models.subscription import TokenWallet, TokenTransaction
+from app.models.subscription import (
+    SubscriptionPlan,
+    TokenWallet,
+    TokenTransaction,
+    UserSubscription,
+)
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
 from app.models.token_usage import TokenUsage
@@ -67,6 +72,33 @@ class ChatFallbackE2ETests(unittest.TestCase):
             topup_balance=10000,
         )
         self.db.add(self.wallet)
+
+        # Paket starter aktif: tanpa paket, batas harian pengguna = 0
+        # dan reservasi chat ditolak sebelum provider dipanggil.
+        from datetime import datetime, timedelta
+
+        from app.services.token_service import wit_now
+
+        plan = (
+            self.db.query(SubscriptionPlan)
+            .filter(SubscriptionPlan.code == "starter")
+            .first()
+        )
+        if plan is None:
+            plan = SubscriptionPlan(
+                id=str(uuid.uuid4()), code="starter", name="Starter",
+                token_amount=100000, daily_token_limit=75000,
+                duration_days=30, sort_order=1, is_active=True,
+            )
+            self.db.add(plan)
+            self.db.flush()
+        now_wit = wit_now()
+        self.db.add(UserSubscription(
+            id=str(uuid.uuid4()), user_id=self.user.id, plan_id=plan.id,
+            status="active", daily_token_limit=75000,
+            current_period_start=now_wit - timedelta(days=1),
+            current_period_end=now_wit + timedelta(days=29),
+        ))
         self.db.commit()
 
         def override_db():
@@ -89,7 +121,12 @@ class ChatFallbackE2ETests(unittest.TestCase):
 
     def test_groq_definitive_failure_falls_back_and_settles_once(self):
         # Jalankan master_agent dan ask_ai yang asli.
-        # Hanya dua provider eksternal yang disimulasikan.
+        # Hanya provider eksternal yang disimulasikan.
+        # Routing saat ini: model_id chat selalu dinormalisasi ke
+        # "default" oleh route, dengan rantai Groq buffer ->
+        # OpenRouter (:free) -> Ai.sumopod legacy sebagai fallback.
+        from app.services.llm_router import RouterFallbackError
+
         fallback_result = {
             "text": "Jawaban dari Ai.sumopod melalui fallback.",
             "prompt_tokens": 120,
@@ -100,13 +137,16 @@ class ChatFallbackE2ETests(unittest.TestCase):
         }
 
         with patch(
-            "app.services.master_agent._ask_groq",
-            side_effect=ProviderCallError(
-                "Groq menolak permintaan",
-                safe_to_refund=True,
-                reason="groq_rejected",
+            "app.services.llm_router.ask_groq_buffer",
+            side_effect=RouterFallbackError(
+                "Groq menolak permintaan", "groq_rejected"
             ),
         ) as mocked_groq, patch(
+            "app.services.llm_router.ask_openrouter_primary",
+            side_effect=RouterFallbackError(
+                "OpenRouter menolak permintaan", "openrouter_rejected"
+            ),
+        ) as mocked_openrouter, patch(
             "app.services.master_agent._ask_legacy",
             return_value=fallback_result,
         ) as mocked_legacy:
@@ -126,9 +166,11 @@ class ChatFallbackE2ETests(unittest.TestCase):
 
         # Pastikan keputusan fallback benar-benar dijalankan.
         mocked_groq.assert_called_once()
-        mocked_legacy.assert_called_once_with(
-            unittest.mock.ANY,
-            provider_route="fallback",
+        mocked_openrouter.assert_called_once()
+        mocked_legacy.assert_called_once()
+        self.assertEqual(
+            mocked_legacy.call_args.kwargs.get("provider_route"),
+            "fallback",
         )
 
         reservations = self.db.query(TokenReservation).filter_by(

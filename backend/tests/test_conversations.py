@@ -1,13 +1,15 @@
 """Tes riwayat percakapan dengan data pengguna unik."""
 
 import uuid
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.database import Base, engine, SessionLocal
 from app.models.user import User
-from app.models.subscription import TokenWallet
+from app.models.subscription import SubscriptionPlan, TokenWallet, UserSubscription
+from app.services.token_service import wit_now
 
 client = TestClient(app)
 PASSWORD = "password1234"
@@ -49,6 +51,38 @@ def _register(email):
 
         # Simulasi pengguna yang telah berhasil melakukan Top Up.
         wallet.topup_balance = 100000
+
+        # Paket starter aktif agar batas harian tidak 0 (chat butuh kuota
+        # harian; tanpa paket aktif reservasi ditolak 429).
+        plan = (
+            db.query(SubscriptionPlan)
+            .filter(SubscriptionPlan.code == "starter")
+            .first()
+        )
+        if plan is None:
+            plan = SubscriptionPlan(
+                id=str(uuid.uuid4()),
+                code="starter",
+                name="Starter",
+                token_amount=100000,
+                daily_token_limit=75000,
+                duration_days=30,
+                sort_order=1,
+                is_active=True,
+            )
+            db.add(plan)
+            db.flush()
+
+        now_wit = wit_now()
+        db.add(UserSubscription(
+            id=str(uuid.uuid4()),
+            user_id=user.id,
+            plan_id=plan.id,
+            status="active",
+            daily_token_limit=75000,
+            current_period_start=now_wit - timedelta(days=1),
+            current_period_end=now_wit + timedelta(days=29),
+        ))
 
         db.commit()
     finally:

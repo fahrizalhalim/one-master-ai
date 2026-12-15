@@ -42,34 +42,74 @@ def _register(email):
     )
 
 
-def test_register_creates_pending_user():
+def _seed_pending(email):
+    """Buat akun pending langsung di DB (registrasi kini auto-aktif).
+
+    Alur approval tetap ada untuk akun legacy yang statusnya pending:
+    login ditolak dan admin dapat approve/reject melalui endpointnya.
+    Mengembalikan ID user.
+    """
+    db = SessionLocal()
+    try:
+        existing = db.query(User).filter(User.email == email).first()
+        if existing is not None:
+            return existing.id
+        user = User(
+            email=email,
+            password_hash=hash_password(PW),
+            full_name="Calon User",
+            role="user",
+            status="pending",
+            is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        return user.id
+    finally:
+        db.close()
+
+
+def test_register_creates_active_user():
+    # Perilaku saat ini: pendaftaran langsung aktif, bukan pending.
     r = _register("pending1@test.ac.id")
     assert r.status_code == 201
-    assert r.json()["user"]["status"] == "pending"
+    assert r.json()["user"]["status"] == "active"
 
-    # login ditolak dengan pesan jelas
     r2 = client.post(
         "/api/v1/auth/login",
         data={"username": "pending1@test.ac.id", "password": "password1234"},
+    )
+    assert r2.status_code == 200
+
+
+def test_pending_user_cannot_login():
+    _seed_pending("pending2@test.ac.id")
+
+    r2 = client.post(
+        "/api/v1/auth/login",
+        data={"username": "pending2@test.ac.id", "password": "password1234"},
     )
     assert r2.status_code == 403
     assert "MENUNGGU PERSETUJUAN" in r2.json()["detail"]
 
 
 def test_chat_blocked_for_pending():
-    r = _register("pending2@test.ac.id")
-    t = r.json()["access_token"]
+    uid = _seed_pending("pending3@test.ac.id")
+    from app.services.auth_service import create_access_token
+
+    t = create_access_token({"sub": uid, "sv": 0})
     r2 = client.post(
         "/api/v1/chat",
         json={"message": "halo"},
         headers={"Authorization": f"Bearer {t}"},
     )
+    # Chat route menolak akun non-aktif (pending) sebelum reservasi.
     assert r2.status_code == 403
 
 
 def test_admin_approve_flow():
-    r = _register("approve@test.ac.id")
-    uid = r.json()["user"]["id"]
+    uid = _seed_pending("approve@test.ac.id")
 
     # pending list berisi user ini
     h = _admin_headers()
@@ -95,8 +135,7 @@ def test_admin_approve_flow():
 
 
 def test_admin_reject_flow():
-    r = _register("reject@test.ac.id")
-    uid = r.json()["user"]["id"]
+    uid = _seed_pending("reject@test.ac.id")
     h = _admin_headers()
 
     r2 = client.post(
