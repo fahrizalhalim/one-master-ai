@@ -24,6 +24,7 @@ ALLOWED_EXTENSIONS = {
     ".mp4", ".mov", ".mkv", ".avi", ".3gp",
     ".tex", ".bib", ".py", ".js", ".ts", ".jsx", ".tsx",
     ".sql", ".yaml", ".yml", ".xml", ".log", ".css", ".sh", ".toml",
+    ".7z", ".rar", ".parquet", ".gz", ".dwg", ".psd",
 }
 FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
@@ -674,7 +675,7 @@ def read_image_data_url(user_id: str, file_id: str) -> str | None:
     with user_storage_lock(user_id):
         _, _, original = _find_file_with_root(user_id, file_id)
         if original.suffix.lower() not in {
-            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".psd",
         }:
             return None
         try:
@@ -685,6 +686,22 @@ def read_image_data_url(user_id: str, file_id: str) -> str | None:
                     register_heif_opener()
                 except Exception:
                     pass
+            if original.suffix.lower() == ".psd":
+                # PSD berlapis: ratakan kompositnya menjadi gambar biasa
+                # sebelum dinormalisasi JPEG untuk model vision (C15).
+                from psd_tools import PSDImage
+
+                psd_img = PSDImage.open(str(original)).composite()
+                if psd_img is None:
+                    return None
+                img = psd_img if psd_img.mode == "RGB" else psd_img.convert("RGB")
+                max_side = 1280
+                if max(img.size) > max_side:
+                    img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
             with Image.open(original) as img:
                 if getattr(img, "is_animated", False):
                     img.seek(0)

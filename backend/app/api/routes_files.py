@@ -52,7 +52,7 @@ from app.services.audio_transcription_service import (
 
 MAX_SIZE = 5 * 1024 * 1024
 IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".psd",
 }
 TEXT_EXTENSIONS = {
     ".tex", ".bib", ".py", ".js", ".ts", ".jsx", ".tsx",
@@ -63,6 +63,7 @@ ALLOWED_EXT = {
     ".xlsx", ".xls", ".pptx", ".ppt",
     ".odt", ".ods", ".odp", ".rtf",
     ".zip", ".html", ".htm", ".epub", ".eml",
+    ".7z", ".rar", ".parquet", ".gz", ".dwg",
 } | IMAGE_EXTENSIONS | MEDIA_EXTENSIONS | TEXT_EXTENSIONS
 
 _OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
@@ -243,6 +244,27 @@ def _validate_upload_content(ext: str, content: bytes) -> None:
             json.loads(content.decode("utf-8"))
         except Exception:
             reject()
+    elif ext == ".7z":
+        if not content.startswith(b"7z\xbc\xaf\x27\x1c"):
+            reject()
+    elif ext == ".rar":
+        if not (
+            content.startswith(b"Rar!\x1a\x07\x00")
+            or content.startswith(b"Rar!\x1a\x07\x01\x00")
+        ):
+            reject()
+    elif ext == ".parquet":
+        if len(content) < 8 or not content.startswith(b"PAR1") or not content.endswith(b"PAR1"):
+            reject()
+    elif ext == ".gz":
+        if not content.startswith(b"\x1f\x8b"):
+            reject()
+    elif ext == ".dwg":
+        if not content.startswith(b"AC10"):
+            reject()
+    elif ext == ".psd":
+        if not content.startswith(b"8BPS"):
+            reject()
 
 
 class FileInfo(BaseModel):
@@ -326,6 +348,97 @@ def _extract_zip_entry_texts(data: bytes, outer_name: str) -> str:
                 total_chars += len(text)
                 if total_chars >= 200_000:
                     break
+    return "\n\n".join(chunks)[:200_000]
+
+
+def _extract_archive_entry_texts(data: bytes, ext: str) -> str:
+    """Ekstrak teks dari arsip .7z/.rar via p7zip (C13), paritas ZIP:
+    batas entri & ukuran dekompresi sama persis, entri bersarang dilewati,
+    path traversal pada listing membatalkan seluruh ekstraksi. Arsip
+    terenkripsi tidak didukung (gagal -> teks kosong, file tetap tersimpan)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    binary = shutil.which("7z")
+    if not binary:
+        return ""
+    chunks: list[str] = []
+    total_chars = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="omai-ar-") as td:
+            root = Path(td)
+            archive_path = root / f"arsip{ext}"
+            archive_path.write_bytes(data)
+            env = {**os.environ, "HOME": td}
+            list_res = subprocess.run(
+                [binary, "l", "-slt", "-ba", str(archive_path)],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+            if list_res.returncode != 0:
+                return ""
+            entries: list[tuple[str, int]] = []
+            cur: dict[str, str] = {}
+
+            def _flush() -> None:
+                p = cur.get("Path", "").strip()
+                if p:
+                    try:
+                        size = int(cur.get("Size", "0"))
+                    except ValueError:
+                        size = 0
+                    entries.append((p, size))
+
+            for line in list_res.stdout.splitlines():
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key == "Path" and cur:
+                    _flush()
+                    cur = {}
+                cur[key] = value.strip()
+            _flush()
+
+            if not entries or len(entries) > _ZIP_MAX_ENTRIES:
+                return ""
+            if sum(size for _p, size in entries) > _ZIP_MAX_UNCOMPRESSED:
+                return ""
+            for entry_name, _size in entries:
+                entry_path = Path(entry_name)
+                if entry_path.is_absolute() or ".." in entry_path.parts:
+                    return ""
+
+            out_dir = root / "out"
+            out_dir.mkdir()
+            x_res = subprocess.run(
+                [binary, "x", "-y", f"-o{out_dir}", str(archive_path)],
+                capture_output=True, text=True, timeout=120, env=env,
+            )
+            if x_res.returncode != 0:
+                return ""
+
+            for entry_file in sorted(out_dir.rglob("*")):
+                if not entry_file.is_file() or entry_file.is_symlink():
+                    continue
+                rel_name = str(entry_file.relative_to(out_dir))
+                entry_ext = entry_file.suffix.lower()
+                if entry_ext not in ALLOWED_EXT or entry_ext in {".zip", ".7z", ".rar"}:
+                    continue
+                entry_cap = AUDIO_MAX_BYTES if entry_ext in MEDIA_EXTENSIONS else MAX_SIZE
+                if entry_file.stat().st_size > entry_cap:
+                    continue
+                try:
+                    text = extract_text(entry_file, entry_ext, user_dir=None)
+                except Exception:
+                    text = ""
+                if text.strip():
+                    chunks.append(f"[File dalam arsip: {rel_name}]\n{text.strip()}")
+                    total_chars += len(text)
+                    if total_chars >= 200_000:
+                        break
+    except Exception:
+        return ""
     return "\n\n".join(chunks)[:200_000]
 
 
@@ -490,6 +603,84 @@ def extract_text(
 
         if ext == ".zip":
             return _extract_zip_entry_texts(handle.read(), path.name)
+
+        if ext in {".7z", ".rar"}:
+            return _extract_archive_entry_texts(handle.read(), ext)
+
+        if ext == ".gz":
+            # .gz tunggal: dekompresi teks dengan batas baca 10 MB; konten
+            # biner (mis. tar.gz) menghasilkan teks kosong.
+            import gzip
+
+            try:
+                parts: list[bytes] = []
+                total = 0
+                with gzip.GzipFile(fileobj=io.BytesIO(handle.read())) as gz:
+                    while total <= 10 * 1024 * 1024:
+                        block = gz.read(65536)
+                        if not block:
+                            break
+                        parts.append(block)
+                        total += len(block)
+                raw = b"".join(parts)
+            except Exception:
+                return ""
+            if b"\x00" in raw:
+                return ""
+            return raw.decode("utf-8", errors="ignore")[:200_000]
+
+        if ext == ".parquet":
+            try:
+                import pyarrow.parquet as pq
+
+                pf = pq.ParquetFile(io.BytesIO(handle.read()))
+                schema = pf.schema_arrow
+                lines_out = [
+                    f"# Kolom ({len(schema)}): "
+                    + ", ".join(f"{field.name} ({field.type})" for field in schema),
+                    f"# Jumlah baris: {pf.metadata.num_rows if pf.metadata else '?'}",
+                ]
+                batch = next(pf.iter_batches(batch_size=200), None)
+                if batch is not None:
+                    lines_out.append(" | ".join(batch.column_names))
+                    for row in batch.to_pylist():
+                        lines_out.append(
+                            " | ".join(
+                                "" if value is None else str(value)[:200]
+                                for value in row.values()
+                            )
+                        )
+                return "\n".join(lines_out)[:200_000]
+            except Exception:
+                return ""
+
+        if ext == ".dwg":
+            # DWG adalah biner CAD proprietari tanpa renderer teks yang
+            # setia — ekstraksi terbatas pada rangkaian teks yang terbaca
+            # (nama layer/entitas/teks anotasi), dinyatakan apa adanya.
+            import re as _re
+
+            raw = handle.read()
+            found: list[str] = []
+            seen: set[str] = set()
+            for match in _re.finditer(rb"[\x20-\x7e]{4,}", raw):
+                s = match.group(0).decode("ascii", errors="ignore").strip()
+                if s in seen or not any(ch.isalpha() for ch in s):
+                    continue
+                if _re.fullmatch(r"[0-9a-fA-F\s]{4,}", s):
+                    continue
+                seen.add(s)
+                found.append(s)
+                if len(found) >= 500:
+                    break
+            if not found:
+                return ""
+            header = (
+                "[Ekstraksi teks terbatas dari DWG: hanya rangkaian teks yang "
+                "terbaca dari biner (nama layer/entitas/anotasi); geometri CAD "
+                "tidak ter-render.]"
+            )
+            return header + "\n\n" + "\n".join(found)[:200_000]
 
         if ext in {".html", ".htm"}:
             return _strip_html_text(handle.read().decode("utf-8", errors="ignore"))

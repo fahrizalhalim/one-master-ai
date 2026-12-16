@@ -772,6 +772,36 @@ def _chat_impl(
                     "--- AWAL DOKUMEN ---\n"
                     f"{text}\n--- AKHIR DOKUMEN ---\n"
                 )
+                # C14: video turut disertakan frame visualnya (vision) bersama
+                # transkrip audio — maks 8 frame tersebar merata, dideduplikasi.
+                from app.services.audio_transcription_service import VIDEO_EXTENSIONS
+
+                if ext in VIDEO_EXTENSIONS:
+                    try:
+                        from app.services.video_frames_service import (
+                            get_workspace_video_frames,
+                        )
+
+                        _video_frames = get_workspace_video_frames(
+                            str(current_user.id), effective_file_id
+                        )
+                    except Exception:
+                        _video_frames = []
+                    if _video_frames:
+                        image_data_urls = _video_frames
+                        file_context["frames"] = len(_video_frames)
+                        _frame_labels = "\n".join(
+                            f"- Frame {i}" for i in range(1, len(_video_frames) + 1)
+                        )
+                        file_block += (
+                            f"\nCATATAN VIDEO VISION: {len(_video_frames)} frame dari video "
+                            f"terlampir mengikuti pesan ini secara berurutan:\n{_frame_labels}\n"
+                            "Frame di atas adalah cuplikan visual nyata dari video (yang tampak "
+                            "di layar: slide, papan tulis, objek, teks). Gabungkan isi visual "
+                            "frame dengan transkrip audio pada dokumen di atas bila membahas "
+                            "video ini, sebutkan sebagai Frame 1, Frame 2, dst. sesuai urutan. "
+                            "DILARANG mengarang isi frame yang tidak terlihat.\n"
+                        )
                 if ext in FIGURE_CAPABLE_EXTENSIONS and not document_mode:
                     try:
                         from app.services.embedded_figures import get_workspace_figures

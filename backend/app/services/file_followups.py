@@ -15,9 +15,9 @@ from app.services.embedded_figures import (
 UNIFIED_OPTIONS_MARKER = "Tindakan selanjutnya"
 
 _IMAGE_EXTS = {
-    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".psd",
 }
-_SPREADSHEET_EXTS = {".xlsx", ".xls", ".csv", ".ods"}
+_SPREADSHEET_EXTS = {".xlsx", ".xls", ".csv", ".ods", ".parquet"}
 _PRESENTATION_EXTS = {".pptx", ".ppt", ".odp"}
 _CODE_EXTS = {
     ".py", ".js", ".ts", ".jsx", ".tsx", ".sql", ".sh", ".css",
@@ -28,7 +28,7 @@ _AUDIO_EXTS = {
     ".wma", ".aif", ".aiff", ".oga", ".amr",
 }
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".3gp"}
-_ARCHIVE_EXTS = {".zip"}
+_ARCHIVE_EXTS = {".zip", ".7z", ".rar"}
 _DATA_TEXT_EXTS = {".json", ".log", ".bib"}
 
 

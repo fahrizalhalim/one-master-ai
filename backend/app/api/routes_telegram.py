@@ -74,7 +74,7 @@ from app.services.token_service import (
 router = APIRouter(prefix="/api/v1/telegram", tags=["telegram"])
 
 # Ekstensi yang dapat diekstrak teksnya untuk dibaca AI.
-TEXT_EXTRACT_EXT = {".pdf", ".docx", ".txt", ".md"} | TEXT_EXTENSIONS
+TEXT_EXTRACT_EXT = {".pdf", ".docx", ".txt", ".md", ".7z", ".rar", ".parquet", ".gz", ".dwg"} | TEXT_EXTENSIONS
 # Paritas allowlist web (poin 5b): bot akun hanya menerima ekstensi yang
 # sama dengan upload web (ALLOWED_EXT routes_files: dokumen/gambar/media/
 # teks terdaftar) dan isi divalidasi magic-byte terhadap ekstensinya.
@@ -1543,6 +1543,23 @@ async def telegram_webhook(
             f"{extracted_text[:12000]}\n"
             "--- AKHIR DOKUMEN ---"
         )
+        # C14: video dari Telegram turut disertakan frame visualnya.
+        _media_ext = Path(original_name).suffix.lower()
+        if _media_ext in {".mp4", ".mov", ".mkv", ".avi", ".3gp"}:
+            try:
+                from app.services.video_frames_service import get_workspace_video_frames
+
+                _video_frames = get_workspace_video_frames(str(user.id), file_id)
+            except Exception:
+                _video_frames = []
+            if _video_frames:
+                image_data_urls = _video_frames
+                file_text += (
+                    f"\nCATATAN VIDEO VISION: {len(_video_frames)} frame dari video terlampir "
+                    "mengikuti pesan ini secara berurutan (Frame 1, Frame 2, dst.). "
+                    "Gabungkan isi visual frame dengan transkrip audio pada dokumen di atas "
+                    "bila membahas video ini. DILARANG mengarang isi frame yang tidak terlihat.\n"
+                )
         figure_file_id = file_id
         figure_filename = original_name
 

@@ -906,7 +906,7 @@ def automatic_upload_context_file_id(user_id: str, message: str) -> str | None:
             try:
                 contents = read_file(user_id, file_id, max_chars=30000)
                 ext = str(contents.get("extension") or "").lower()
-                if ext in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic"}:
+                if ext in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif", ".heic", ".psd"}:
                     return file_id
                 if not image_only_query and str(contents.get("content") or "").strip():
                     return file_id
