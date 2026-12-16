@@ -4,6 +4,7 @@
 gamalama-mht.my.id {
 	# API backend -> FastAPI (port 8000)
 	handle /api/* {
+		header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 		reverse_proxy 127.0.0.1:8000
 	}
 
@@ -15,7 +16,8 @@ gamalama-mht.my.id {
 	# Kompresi otomatis
 	encode gzip
 
-	# Header keamanan (satu blok; CSP tanpa 'unsafe-eval')
+	# Header keamanan (satu blok; CSP halaman dipasang Next.js per-request
+	# lewat proxy.ts dengan nonce — B6, bukan lagi statis di sini)
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
@@ -25,6 +27,5 @@ gamalama-mht.my.id {
 		-Server
 		-Via
 		-X-Powered-By
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self';"
 	}
 }

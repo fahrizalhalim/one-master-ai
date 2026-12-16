@@ -2,8 +2,9 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  // CSP nonce (proxy.ts) tidak kompatibel dengan PPR/cacheComponents:
+  // shell statis tidak mendapat nonce per-request. Halaman dirender
+  // dinamis per-request (lihat connection() di RootLayout).
   turbopack: {
     rules: {
       "*.css": {
