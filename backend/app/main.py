@@ -120,7 +120,7 @@ else:
         lifespan=lifespan,
     )
 
-# CORS — izinkan frontend dev server & domain produksi
+# CORS — izinkan frontend dev server & domain produksi (B10: metode/header eksplisit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -128,8 +128,8 @@ app.add_middleware(
         "http://127.0.0.1:3000",
         "https://gamalama-mht.my.id",
     ],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 app.include_router(auth_router)
@@ -154,7 +154,6 @@ app.include_router(telegram_router)
 def home():
     return {
         "app": APP_NAME,
-        "version": APP_VERSION,
         "status": "running",
     }
 

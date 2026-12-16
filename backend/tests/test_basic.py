@@ -16,6 +16,7 @@ def test_home():
     r = client.get("/")
     assert r.status_code == 200
     assert r.json()["app"] == "ONE MASTER AI"
+    assert "version" not in r.json()  # B10: versi tidak diekspos publik
 
 
 def test_health():
