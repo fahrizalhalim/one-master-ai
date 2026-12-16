@@ -320,7 +320,16 @@ def _sanitize_history_content(raw_text: str, max_chars: int = 1800) -> str:
     cleaned = re.sub(r"<<<[A-Z0-9_]+>>>", "", str(raw_text or ""))
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     if len(cleaned) > max_chars:
-        cleaned = cleaned[:max_chars].rstrip() + "... [dipangkas]"
+        # Potong TENGAH (head+tail), bukan ujung: blok opsi tindak lanjut
+        # dan penutup jawaban berada di EKOR pesan — memotong dari awal
+        # saja menghilangkan konteks yang dirujuk balasan angka pengguna.
+        head_len = int(max_chars * 0.6)
+        tail_len = max_chars - head_len
+        cleaned = (
+            cleaned[:head_len].rstrip()
+            + "\n[... bagian tengah dipangkas ...]\n"
+            + cleaned[-tail_len:].lstrip()
+        )
     return cleaned
 
 

@@ -59,6 +59,7 @@ from app.services.master_agent import (
 )
 # Resolusi balasan angka ("1") sama persis dengan web chat (kasus opsi bernomor).
 from app.api.routes_chat import (
+    _build_bounded_conversation_history,
     _is_figure_review_request,
     _latest_document_file_id,
     _resolve_numbered_option_reply,
@@ -1621,24 +1622,20 @@ async def telegram_webhook(
                     "sebagai foto/gambar terpisah. DILARANG mengarang isi gambar apa pun.\n"
                 )
 
-    # Giliran ber-dokumen: riwayat dipersempit & dipangkas lebih agresif
-    # agar isi file lama tidak mencampuri analisis dokumen terbaru.
-    if file_text:
-        history = history[-6:]
-        history_text = "\n".join(
-            f"{'User' if item.role == 'user' else 'Asisten'}: {item.content[:300]}"
-            for item in history
-        )
-        if history_text:
-            history_text = (
-                "Catatan konteks: riwayat berikut dapat membahas file/topik LAIN. "
-                "Dokumen terlampir pada pesan ini adalah fokus utama; abaikan isi "
-                "file lama di riwayat.\n" + history_text
-            )
-    else:
-        history_text = "\n".join(
-            f"{'User' if item.role == 'user' else 'Asisten'}: {item.content[:500]}"
-            for item in history
+    # Riwayat dibangun dengan helper yang sama seperti web chat (batas
+    # 1800 char/pesan dengan potong-tengah head+tail) agar blok opsi di
+    # EKOR pesan asisten dan isi yang dirujuk opsi tetap terbaca model.
+    # Pemangkasan lama [:500] dari awal pesan menghilangkan ekor opsi
+    # sehingga balasan angka kehilangan rujukannya (kasus nyata 15 Des:
+    # opsi "Jelaskan isi gambar ini secara detail" dijawab soal lain).
+    history_text = _build_bounded_conversation_history(
+        history, has_file=bool(file_text)
+    )
+    if file_text and history_text:
+        history_text = (
+            "Catatan konteks: riwayat berikut dapat membahas file/topik LAIN. "
+            "Dokumen terlampir pada pesan ini adalah fokus utama; abaikan isi "
+            "file lama di riwayat.\n" + history_text
         )
 
     prepared = prepare_master_prompt(
