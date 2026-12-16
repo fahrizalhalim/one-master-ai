@@ -509,6 +509,25 @@ if (tu.ok) {
     return () => window.clearInterval(timer);
   }, [token, user?.role, load]);
 
+  // Tangkap error global (termasuk unhandled rejection dari load()) agar
+  // halaman admin tidak crash total saat satu bagian gagal.
+  useEffect(() => {
+    const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
+      ev.preventDefault();
+      setError("Terjadi kesalahan saat memuat data admin. Coba muat ulang halaman.");
+    };
+    const onError = (ev: ErrorEvent) => {
+      ev.preventDefault();
+      setError("Terjadi kesalahan saat memuat data admin. Coba muat ulang halaman.");
+    };
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    window.addEventListener("error", onError);
+    return () => {
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+      window.removeEventListener("error", onError);
+    };
+  }, [setError]);
+
   useEffect(() => {
     return () => {
       if (proofUrl) URL.revokeObjectURL(proofUrl);
@@ -3799,14 +3818,26 @@ function ErrorBoundary({ children, fallback }: { children: React.ReactNode; fall
 }
 
 function SystemOverviewSection({ data, onRefresh }: { data: SystemOverview | null; onRefresh: () => void }) {
+  try {
+    return SystemOverviewSectionRender({ data, onRefresh });
+  } catch {
+    return (
+      <div className="rounded-xl border border-red-700/50 bg-red-900/30 p-4 text-sm text-red-200">
+        <p className="font-semibold">⚠ Bagian sistem tidak dapat dimuat.</p>
+        <p className="mt-1 text-xs text-red-400">Silakan perbarui halaman atau coba lagi nanti.</p>
+      </div>
+    );
+  }
+}
 
+function SystemOverviewSectionRender({ data, onRefresh }: { data: SystemOverview | null; onRefresh: () => void }) {
   const provider = (data?.provider || {}) as Record<string, { configured?: boolean; model?: string; daily_limit?: number; cooldown?: boolean } | undefined>;
   const safe = (v: unknown, suffix = "") => (v === null || v === undefined ? "—" : String(v));
-  const num = (v: number | null | undefined, suffix = "") =>
-    v === null || v === undefined ? "—" : v.toLocaleString("id-ID") + suffix;
-  const riskRows = data?.storage_risk_users || [];
+  const riskRows = Array.isArray(data?.storage_risk_users) ? data.storage_risk_users : [];
   const risks = riskRows.length;
   const loadingEmpty = !data;
+  const errors = Array.isArray(data?.errors) ? data.errors : [];
+  const topLogin = Array.isArray(data?.top_login_attempts_24h) ? data.top_login_attempts_24h : [];
   return (
     <div className="mt-6 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-800 bg-gray-900 p-4">
@@ -3827,24 +3858,24 @@ function SystemOverviewSection({ data, onRefresh }: { data: SystemOverview | nul
         </button>
       </div>
 
-      {data && data.errors.length > 0 && (
+      {errors.length > 0 && (
         <div className="rounded-xl border border-amber-700/50 bg-amber-950/30 p-4 text-xs text-amber-200">
           <p className="font-semibold">⚠ Bagian tidak dapat dibaca</p>
           <ul className="mt-1 list-inside list-disc">
-            {data.errors.map((e, i) => <li key={i}>{e}</li>)}
+            {errors.map((e: unknown, i: number) => <li key={i}>{String(e)}</li>)}
           </ul>
         </div>
       )}
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-        <StatCard icon="🧠" label="Engine Embedding RAG" value={data?.embedding_engine ? 1 : 0} className="col-span-2 xl:col-span-1" />
-        <StatCard icon="📦" label="Chunk RAG terindeks" value={data?.rag_chunks ?? 0} className="xl:col-span-1" />
-        <StatCard icon="👥" label="Pengguna dengan chunk" value={data?.rag_users ?? 0} className="xl:col-span-1" />
-        <StatCard icon="🪙" label="Sesi refresh aktif" value={data?.active_sessions ?? 0} className="xl:col-span-1" />
-        <StatCard icon="🔐" label="Percobaan login 1 jam" value={data?.login_attempts_1h ?? 0} className="xl:col-span-1" />
-        <StatCard icon="💾" label="Baris semantic cache" value={data?.semantic_cache?.row_count ?? 0} className="xl:col-span-1" />
-        <StatCard icon="⚠️" label="Pengguna risiko storage" value={data?.storage_risk_count ?? 0} className="xl:col-span-1" />
-        <StatCard icon="🔁" label="Sesi refresh 30 hari" value={data?.active_sessions_30d ?? 0} className="xl:col-span-1" />
+        <StatCard icon="🧠" label="Engine Embedding RAG" value={typeof data?.embedding_engine === "string" && data.embedding_engine.length > 0 ? 1 : 0} className="col-span-2 xl:col-span-1" />
+        <StatCard icon="📦" label="Chunk RAG terindeks" value={typeof data?.rag_chunks === "number" ? data.rag_chunks : 0} className="xl:col-span-1" />
+        <StatCard icon="👥" label="Pengguna dengan chunk" value={typeof data?.rag_users === "number" ? data.rag_users : 0} className="xl:col-span-1" />
+        <StatCard icon="🪙" label="Sesi refresh aktif" value={typeof data?.active_sessions === "number" ? data.active_sessions : 0} className="xl:col-span-1" />
+        <StatCard icon="🔐" label="Percobaan login 1 jam" value={typeof data?.login_attempts_1h === "number" ? data.login_attempts_1h : 0} className="xl:col-span-1" />
+        <StatCard icon="💾" label="Baris semantic cache" value={typeof data?.semantic_cache?.row_count === "number" ? data.semantic_cache.row_count : 0} className="xl:col-span-1" />
+        <StatCard icon="⚠️" label="Pengguna risiko storage" value={typeof data?.storage_risk_count === "number" ? data.storage_risk_count : 0} className="xl:col-span-1" />
+        <StatCard icon="🔁" label="Sesi refresh 30 hari" value={typeof data?.active_sessions_30d === "number" ? data.active_sessions_30d : 0} className="xl:col-span-1" />
         <div className="col-span-2 flex flex-col justify-between rounded-lg border border-gray-800 bg-gray-900 p-2.5 xl:col-span-2">
           <div className="flex items-center justify-between gap-1.5">
             <span className="text-sm leading-none">🧩</span>
@@ -3896,10 +3927,13 @@ function SystemOverviewSection({ data, onRefresh }: { data: SystemOverview | nul
             Bucket login 24 jam terakhir (hash kunci SHA-256):
           </p>
           <ul className="mt-1 font-mono text-[11px] text-gray-400">
-            {(data?.top_login_attempts_24h || []).slice(0, 5).map((r, i) => (
-              <li key={i}>{r.count} percobaan · {r.key_hash.slice(0, 16)}…</li>
-            ))}
-            {!(data?.top_login_attempts_24h?.length) && <li>Tidak ada data</li>}
+            {topLogin.slice(0, 5).map((r: unknown, i: number) => {
+              const row = r as { count?: number; key_hash?: string } | undefined;
+              return (
+                <li key={i}>{row?.count ?? 0} percobaan · {(row?.key_hash ?? "").slice(0, 16)}…</li>
+              );
+            })}
+            {topLogin.length === 0 && <li>Tidak ada data</li>}
           </ul>
         </div>
         <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
@@ -3917,13 +3951,16 @@ function SystemOverviewSection({ data, onRefresh }: { data: SystemOverview | nul
                   </tr>
                 </thead>
                 <tbody>
-                  {riskRows.map((r, i) => (
-                    <tr key={r.user_id + i} className="border-t border-gray-800">
-                      <td className="py-1 text-amber-300">{r.status}</td>
-                      <td className="py-1 text-gray-300">{r.email}</td>
-                      <td className="py-1 text-right text-gray-400">{r.upload_allowed === false ? "terkunci" : "—"}</td>
-                    </tr>
-                  ))}
+                  {riskRows.map((r: unknown, i: number) => {
+                    const row = r as { status?: string; email?: string; upload_allowed?: boolean } | undefined;
+                    return (
+                      <tr key={i} className="border-t border-gray-800">
+                        <td className="py-1 text-amber-300">{row?.status ?? "—"}</td>
+                        <td className="py-1 text-gray-300">{row?.email ?? "—"}</td>
+                        <td className="py-1 text-right text-gray-400">{row?.upload_allowed === false ? "terkunci" : "—"}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
