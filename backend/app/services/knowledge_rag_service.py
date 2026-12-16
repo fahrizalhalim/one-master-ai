@@ -5,6 +5,7 @@ import json
 import os
 import math
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -300,12 +301,14 @@ def retrieve_rag_context(
         chunks = _chunk_text(content, chunk_size=950, overlap=160)
         used_pg = _sync_doc_chunks_to_pgvector(user_id, fid, fname, folder, chunks)
         if used_pg:
-            for sim_score, p_fname, p_folder, p_ch in _query_pgvector_chunks(user_id, query, [fid], limit=6):
-                p_low = p_ch.lower()
-                phrase_bonus = 0.45 if (q_phrase and len(q_phrase) >= 5 and q_phrase in p_low) else 0.0
-                pin_bonus = 0.35 if is_pinned else 0.0
-                scored_chunks.append((sim_score + phrase_bonus + pin_bonus, p_fname, p_folder, p_ch))
-            continue
+            pg_hits = _query_pgvector_chunks(user_id, query, [fid], limit=6)
+            if pg_hits:
+                for sim_score, p_fname, p_folder, p_ch in pg_hits:
+                    p_low = p_ch.lower()
+                    phrase_bonus = 0.45 if (q_phrase and len(q_phrase) >= 5 and q_phrase in p_low) else 0.0
+                    pin_bonus = 0.35 if is_pinned else 0.0
+                    scored_chunks.append((sim_score + phrase_bonus + pin_bonus, p_fname, p_folder, p_ch))
+                continue
         for idx, ch in enumerate(chunks[:60]):
             ch_low = ch.lower()
             ch_tokens = _tokenize(ch_low)
@@ -359,14 +362,97 @@ def retrieve_rag_context(
 _RAG_EMBED_DIM = 384
 _RAG_PG_READY = False
 
+# E19 — embedding neural lokal (ONNX via fastembed): model multilingual
+# 384-dim (termasuk Bahasa Indonesia), sama dimensi dengan tabel lama
+# sehingga tidak perlu migrasi kolom vector(384) — cukup re-index.
+# Model di-bake ke image saat docker build (RAG_EMBEDDING_CACHE_DIR);
+# runtime tidak butuh jaringan dan aman di rootfs read_only (B8).
+# Bila model neural tidak tersedia, _embed_texts_384 mengembalikan None
+# dan pemanggil jatuh ke pencarian leksikal TF — vektor hashing tidak
+# pernah dicampur ke tabel yang berisi vektor neural (dan sebaliknya):
+# hash konten dokumen menyertakan tag mesin embedding, sehingga ganti
+# mesin otomatis memicu DELETE + re-index pada sinkronisasi berikutnya.
+_RAG_EMBEDDING_MODEL = (
+    os.getenv("RAG_EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2") or ""
+).strip()
+_RAG_EMBEDDING_CACHE_DIR = (os.getenv("RAG_EMBEDDING_CACHE_DIR", "/app/models/fastembed") or "").strip()
+_RAG_EMBEDDING_DISABLED = (os.getenv("RAG_EMBEDDING_DISABLED", "") or "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+_RAG_MODEL_LOCK = threading.Lock()
+_RAG_MODEL = None
+_RAG_MODEL_FAILED = False
 
-def _rag_pg_dsn() -> str:
-    raw = (os.getenv("DATABASE_URL") or "").strip()
-    return raw.replace("postgresql+psycopg://", "postgresql://").replace("postgres://", "postgresql://")
+
+def _rag_engine_tag() -> str:
+    """Namespace mesin embedding aktif — bagian dari hash konten dokumen."""
+    if _RAG_EMBEDDING_DISABLED:
+        return "hashing"
+    return f"neural:{_RAG_EMBEDDING_MODEL}"
 
 
-def _embed_text_384(text: str) -> list[float]:
-    """Vektor semantik deterministik 384-dimensi ternormalisasi (unigram, bigram & char n-gram)."""
+def _rag_embedding_engine():
+    """Singleton model embedding neural; None bila tidak tersedia."""
+    global _RAG_MODEL, _RAG_MODEL_FAILED
+    if _RAG_EMBEDDING_DISABLED or _RAG_MODEL_FAILED:
+        return None
+    if _RAG_MODEL is not None:
+        return _RAG_MODEL
+    with _RAG_MODEL_LOCK:
+        if _RAG_MODEL is not None:
+            return _RAG_MODEL
+        if _RAG_MODEL_FAILED:
+            return None
+        try:
+            from fastembed import TextEmbedding
+
+            kwargs: dict[str, Any] = {}
+            if _RAG_EMBEDDING_CACHE_DIR:
+                kwargs["cache_dir"] = _RAG_EMBEDDING_CACHE_DIR
+            _RAG_MODEL = TextEmbedding(model_name=_RAG_EMBEDDING_MODEL, **kwargs)
+        except Exception:
+            _RAG_MODEL_FAILED = True
+            return None
+    return _RAG_MODEL
+
+
+def _embed_texts_384(texts: list[str]) -> list[list[float]] | None:
+    """Embedding batch 384-dim ternormalisasi; None bila neural tidak tersedia.
+
+    Mode hashing hanya bila operator menyetel RAG_EMBEDDING_DISABLED=1
+    (ruang vektor terpisah oleh tag hash — lihat _rag_engine_tag).
+    """
+    items = [str(t or "") for t in texts]
+    if not items:
+        return None
+    if _RAG_EMBEDDING_DISABLED:
+        return [_embed_text_hashing_384(t) for t in items]
+    engine = _rag_embedding_engine()
+    if engine is None:
+        return None
+    try:
+        vecs = [[float(x) for x in v] for v in engine.embed(items, batch_size=32)]
+    except Exception:
+        return None
+    if len(vecs) != len(items) or any(len(v) != _RAG_EMBED_DIM for v in vecs):
+        return None
+    out: list[list[float]] = []
+    for v in vecs:
+        norm = math.sqrt(sum(x * x for x in v))
+        if norm > 0.0:
+            v = [round(x / norm, 6) for x in v]
+        out.append(v)
+    return out
+
+
+def _embed_text_hashing_384(text: str) -> list[float]:
+    """Vektor deterministik 384-dimensi (unigram, bigram & char n-gram).
+
+    Hanya dipakai pada mode fallback eksplisit RAG_EMBEDDING_DISABLED=1.
+    """
     vec = [0.0] * _RAG_EMBED_DIM
     clean = re.sub(r"[^a-zA-Z0-9_\s-]+", " ", str(text or "").lower())
     words = [w for w in clean.split() if len(w) >= 2 and w not in _STOPWORDS]
@@ -394,6 +480,11 @@ def _embed_text_384(text: str) -> list[float]:
     if norm > 0.0:
         vec = [round(x / norm, 6) for x in vec]
     return vec
+
+
+def _rag_pg_dsn() -> str:
+    raw = (os.getenv("DATABASE_URL") or "").strip()
+    return raw.replace("postgresql+psycopg://", "postgresql://").replace("postgres://", "postgresql://")
 
 
 def _vec_literal(vec: list[float]) -> str:
@@ -458,7 +549,11 @@ def _sync_doc_chunks_to_pgvector(
         return False
 
     limited_chunks = chunks[:60]
-    doc_hash = hashlib.sha256("\n\n".join(limited_chunks).encode("utf-8")).hexdigest()
+    # Tag mesin embedding ikut ke hash: ganti mesin (hashing->neural atau
+    # ganti model) membuat hash lama tidak cocok -> DELETE + re-index penuh.
+    doc_hash = hashlib.sha256(
+        (_rag_engine_tag() + "\n" + "\n\n".join(limited_chunks)).encode("utf-8")
+    ).hexdigest()
 
     try:
         with psycopg.connect(dsn, connect_timeout=3) as conn:
@@ -477,12 +572,18 @@ def _sync_doc_chunks_to_pgvector(
                 if existing_cnt == len(limited_chunks):
                     return True
 
+                # Embedding batch SEBELUM DELETE: bila gagal, baris lama utuh
+                # dan pemanggil jatuh ke pencarian leksikal.
+                vecs = _embed_texts_384(limited_chunks)
+                if vecs is None:
+                    return False
+
                 cur.execute(
                     "DELETE FROM rag_document_chunks WHERE user_id = %s AND file_id = %s",
                     (user_id, file_id),
                 )
                 for idx, ch in enumerate(limited_chunks):
-                    emb_lit = _vec_literal(_embed_text_384(ch))
+                    emb_lit = _vec_literal(vecs[idx])
                     cur.execute(
                         """
                         INSERT INTO rag_document_chunks
@@ -512,7 +613,10 @@ def _query_pgvector_chunks(
     except ImportError:
         return []
 
-    q_lit = _vec_literal(_embed_text_384(query))
+    q_vecs = _embed_texts_384([query])
+    if not q_vecs:
+        return []
+    q_lit = _vec_literal(q_vecs[0])
     try:
         with psycopg.connect(dsn, connect_timeout=3) as conn:
             if not _ensure_rag_pg_table(conn):

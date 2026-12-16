@@ -21,6 +21,8 @@ pytest==9.2.0
 pypdf==7.3.1
 Pillow==13.0.0
 pillow-heif==1.9.0
+# E19: embedding neural lokal ONNX (RAG) — model multilingual 384-dim di-bake ke image
+fastembed==0.10.0
 
 # Validasi input/output workflow automation
 jsonschema==4.26.0

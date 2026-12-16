@@ -2,6 +2,11 @@ services:
   backend:
     build: ./backend
     env_file: .env
+    # B8: rootfs hanya-baca — tulis hanya ke volume storage & tmpfs /tmp
+    # (tempfile, profil LibreOffice, cache font/HF). HOME=/tmp di Dockerfile.
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
     cap_drop:
       - ALL
     security_opt:
@@ -19,6 +24,13 @@ services:
 
   frontend:
     build: ./frontend
+    # B8: rootfs hanya-baca — cache Next.js di tmpfs khusus, sisanya statis.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.next/cache:size=256m,mode=0777
+    environment:
+      HOME: /tmp
     cap_drop:
       - ALL
     security_opt:

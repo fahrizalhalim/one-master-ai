@@ -14,13 +14,21 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir -r requirements.txt
 
+# E19: bake model embedding neural ke image agar runtime offline &
+# aman di rootfs read_only (B8). Cache dibaca dari RAG_EMBEDDING_CACHE_DIR.
+RUN python3 -c "from fastembed import TextEmbedding; TextEmbedding(model_name='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_dir='/app/models/fastembed')" \
+    && chmod -R a+rX /app/models
+
 COPY app ./app
 
 RUN mkdir -p storage \
     && useradd --create-home --uid 1001 appuser \
     && chown -R appuser:appuser /app
 
-ENV HOME=/home/appuser
+ENV HOME=/tmp \
+    PYTHONDONTWRITEBYTECODE=1 \
+    RAG_EMBEDDING_CACHE_DIR=/app/models/fastembed \
+    HF_HUB_OFFLINE=1
 
 USER appuser
 
