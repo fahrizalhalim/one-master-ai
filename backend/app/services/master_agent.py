@@ -948,6 +948,7 @@ Berikut draf surat resmi yang telah disusun rapi dalam format siap cetak. Silaka
         else:
             document_instruction = """- Anda sedang membuat DOKUMEN LENGKAP yang akan langsung dikirim sebagai file ke pengguna.
 - WAJIB LANGSUNG MENULIS ISI DOKUMEN LENGKAP SEKARANG JUGA. DILARANG mengajukan pertanyaan klarifikasi, DILARANG meminta persetujuan outline terlebih dahulu, dan DILARANG menunda penulisan isi dokumen meskipun sub-skill menyarankan bertanya dulu. Jika ada detail opsional (studi kasus, gaya sitasi, atau jumlah halaman), tentukan standar akademik terbaik secara mandiri dan langsung tulis naskah lengkapnya.
+- Untuk data pribadi atau spesifik yang TIDAK diberikan pengguna (nama, NIM/NIP, tanggal, tempat, instansi, jabatan, judul spesifik), tulis placeholder kurung siku bersih seperti `[Nama Lengkap]`, `[NIM]`, `[NIP]`, `[Tanggal]`, `[Nama Instansi]`, `[Jabatan]` lalu lanjutkan menulis — DILARANG berhenti untuk menanyakannya. Data yang sudah diberikan pengguna atau tersedia dari profil/konteks wajib dipakai apa adanya.
 - Awali bagian isi dokumen dengan judul utama spesifik sesuai topik permintaan menggunakan heading Markdown `# Judul Dokumen`.
 - WAJIB MENULIS NASKAH LENGKAP BERISI URAIAN PARAGRAF SUBSTANTIF PADA SETIAP BAB DAN SUBBAB (minimal 2-3 paragraf analitis per subbab). DILARANG berhenti pada kerangka/outline atau daftar isi saja.
 - Buat bagian pembuka (identitas/kata pengantar/daftar isi bila diperlukan) secara ringkas dan efisien agar sebagian besar kapasitas tulisan terfokus pada isi pembahasan utama, analisis teknis, contoh konkret, kesimpulan, dan daftar pustaka hingga tuntas.
@@ -1002,7 +1003,7 @@ Aturan memahami percakapan dan konteks:
 - Perhatikan variasi ejaan, salah ketik, singkatan, dan istilah yang maknanya sama jika konteks mendukungnya.
 - Jika asisten sebelumnya mengajukan beberapa pertanyaan, tentukan pertanyaan mana yang dijawab oleh pesan terbaru. Jangan menganggap pertanyaan lainnya sudah terjawab.
 - Gunakan hanya informasi yang benar-benar diberikan pengguna. Jangan mengarang jawaban untuk pertanyaan yang belum terjawab.
-- Jika masih ada informasi penting yang belum diberikan, tanyakan bagian yang belum terjawab secara jelas dan seperlunya.
+- Jika masih ada informasi penting yang belum diberikan, tanyakan bagian yang belum terjawab secara jelas dan seperlunya. PENGECUALIAN MUTLAK UNTUK MODE DOKUMEN: bila pengguna meminta buatkan dokumen/file/surat dalam format apa pun, JANGAN tanyakan data apa pun — langsung buat draft dokumen LENGKAP sekarang juga dan tulis kekosongan data sebagai placeholder kurung siku yang bisa diedit pengguna, misalnya [Nama Lengkap], [NIM], [NIP], [Tanggal], [Nama Instansi], [Judul]. Dokumen yang bertanya tidak pernah terbuat; draft ber-placeholder selalu bisa dilengkapi belakangan.
 - Jika pesan terbaru jelas membahas topik yang berbeda, jawab topik baru tersebut tanpa membawa konteks lama yang tidak relevan.
 - Jika pengguna kembali membahas topik lama, gunakan riwayat lama yang relevan apabila tersedia.
 - Jika hubungan pesan terbaru dengan riwayat tidak cukup jelas, minta klarifikasi daripada memaksakan hubungan.
@@ -1014,6 +1015,43 @@ Permintaan pengguna:
 {user_message}"""
 
     return {"skill": skill, "prompt": instruction}
+
+
+_CLARIFY_ASK_RE = re.compile(
+    r"(mohon|silakan|tolong|harap|bolehkah|bisakah)\s+(berikan|memberikan|masukkan|memasukkan|isi|mengisi|sebutkan|menyebutkan|informasikan|disampaikan|diberikan|diisi|diperlukan|dibutuhkan)"
+    r"|sebelum\s+(saya|kami)\s+(membuat|menyusun|menulis|membantu)"
+    r"|agar\s+(saya|kami)\s+(dapat|bisa)\s+(membantu|menyusun|membuat)"
+    r"|(butuh|perlu|membutuhkan|memerlukan)\s+(beberapa|data|informasi)"
+    r"|data\s+apa\s+(saja\s+)?yang\s+(perlu|dibutuhkan|diperlukan)"
+    r"|\b(siapa\s+nama|nama\s+lengkap\s+(anda|kamu|mahasiswa|penulis)|jurusan\s+apa|prodi\s+apa)\b[^?\n]{0,50}\?",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_clarification(text: str) -> bool:
+    """Deteksi jawaban yang berhenti bertanya meminta data, bukan draft dokumen.
+
+    Dokumen asli umumnya berheading Markdown atau memuat penanda
+    <<<DOCUMENT_CONTENT>>>; klarifikasi meminta data berbentuk prosa tanya
+    pendek tanpa struktur. Tanda tanya tunggal pada dokumen berheading
+    (mis. rumusan masalah) tidak dianggap klarifikasi.
+    """
+    t = str(text or "").strip()
+    if not t:
+        return False
+    if "<<<DOCUMENT_CONTENT>>>" in t:
+        return False
+    has_heading = bool(re.search(r"(?m)^#{1,3}\s+\S", t))
+    questions = t.count("?")
+    if has_heading and questions <= 1:
+        return False
+    if has_heading and len(t) > 2500:
+        return False
+    if _CLARIFY_ASK_RE.search(t) and (questions >= 1 or len(t) < 1200):
+        return True
+    if not has_heading and questions >= 2 and len(t) < 1500:
+        return True
+    return False
 
 
 def _parse_document_response(raw_text: str) -> tuple[str, str | None]:
@@ -1181,6 +1219,7 @@ def master_agent(
 
     document_content = None
     if document_mode:
+        raw_answer = answer
         answer, document_content = _parse_document_response(answer)
         is_letter_req = bool(
             re.search(
@@ -1189,27 +1228,49 @@ def master_agent(
                 flags=re.IGNORECASE,
             )
         )
-        has_python_code = bool(re.search(r"```python|from\s+reportlab|SimpleDocTemplate\(", str(answer or "") + str(document_content or "")))
-        if is_letter_req and (not document_content or has_python_code):
-            clean_letter_prompt = (
-                "Buatlah naskah SURAT RESMI INDONESIA yang utuh, bersih, dan siap cetak sesuai permintaan berikut:\n"
-                f"Permintaan: {user_message}\n\n"
-                "ATURAN MUTLAK:\n"
-                "1. DILARANG menulis kode Python, skrip reportlab, tutorial, sapaan pembuka (Halo...), catatan penggunaan, atau checklist.\n"
-                "2. Langsung mulai dari KOP SURAT INSTANSI, lalu Tempat & Tanggal Surat, Blok Identitas (Nomor, Sifat, Lampiran, Perihal), "
-                "Alamat Tujuan (Kepada Yth. ... di Tempat), Paragraf Pembuka, Dasar Hukum (daftar bernomor), Rincian Permintaan/Isi (daftar poin bersih, bukan tabel), "
-                "Jadwal & Cara Penyampaian, Paragraf Penutup, Blok Tanda Tangan Pejabat, dan Tembusan.\n"
-                "3. Gunakan placeholder kurung siku bersih seperti [Nama Instansi], [Nomor Surat], [Tanggal], [Nama Pejabat], [NIP] untuk data yang belum disebutkan.\n"
-                "4. Keluarkan dengan format persis:\n"
-                "<<<TELEGRAM_REPLY>>>\n"
-                "Berikut dokumen surat resmi yang telah disusun rapi dalam format siap cetak.\n"
-                "<<<DOCUMENT_CONTENT>>>\n"
-                "[Naskah surat resmi utuh]\n"
-                "<<<END_DOCUMENT>>>"
-            )
+        has_python_code = bool(re.search(r"```python|from\s+reportlab|SimpleDocTemplate\(", str(answer or "") + str(document_content or "") + str(raw_answer or "")))
+        _doc_is_bad = bool(
+            has_python_code
+            or (document_content and _looks_like_clarification(document_content))
+            or (not document_content and _looks_like_clarification(answer))
+            or (is_letter_req and not document_content)
+        )
+        if _doc_is_bad:
+            if is_letter_req:
+                retry_prompt = (
+                    "Buatlah naskah SURAT RESMI INDONESIA yang utuh, bersih, dan siap cetak sesuai permintaan berikut:\n"
+                    f"Permintaan: {user_message}\n\n"
+                    "ATURAN MUTLAK:\n"
+                    "1. DILARANG menulis kode Python, skrip reportlab, tutorial, sapaan pembuka (Halo...), catatan penggunaan, atau checklist.\n"
+                    "2. DILARANG bertanya atau meminta data apa pun (nama, jabatan, tanggal, instansi, NIP, dst.). Mulai LANGSUNG dari KOP SURAT INSTANSI, lalu Tempat & Tanggal Surat, Blok Identitas (Nomor, Sifat, Lampiran, Perihal), "
+                    "Alamat Tujuan (Kepada Yth. ... di Tempat), Paragraf Pembuka, Dasar Hukum (daftar bernomor), Rincian Permintaan/Isi (daftar poin bersih, bukan tabel), "
+                    "Jadwal & Cara Penyampaian, Paragraf Penutup, Blok Tanda Tangan Pejabat, dan Tembusan.\n"
+                    "3. Gunakan placeholder kurung siku bersih seperti [Nama Instansi], [Nomor Surat], [Tanggal], [Nama Pejabat], [NIP] untuk data yang belum disebutkan.\n"
+                    "4. Keluarkan dengan format persis:\n"
+                    "<<<TELEGRAM_REPLY>>>\n"
+                    "Berikut dokumen surat resmi yang telah disusun rapi dalam format siap cetak.\n"
+                    "<<<DOCUMENT_CONTENT>>>\n"
+                    "[Naskah surat resmi utuh]\n"
+                    "<<<END_DOCUMENT>>>"
+                )
+            else:
+                retry_prompt = (
+                    "Buatlah DRAFT DOKUMEN LENGKAP sekarang juga sesuai permintaan berikut:\n"
+                    f"Permintaan: {user_message}\n\n"
+                    "ATURAN MUTLAK:\n"
+                    "1. DILARANG bertanya, DILARANG meminta data apa pun (nama, NIM/NIP, tanggal, instansi, judul, dst.), DILARANG meminta persetujuan outline. Langsung tulis isi dokumen yang utuh dan substantif hingga tuntas.\n"
+                    "2. Data yang tidak diberikan pengguna WAJIB ditulis sebagai placeholder kurung siku yang bisa diedit pengguna setelah file dibuat — misalnya [Nama Lengkap], [NIM], [NIP], [Tanggal], [Nama Instansi], [Judul Spesifik]. Data yang sudah diberikan pengguna wajib dipakai apa adanya.\n"
+                    "3. Gunakan heading Markdown (# Judul, ## Bab/Subbab) dan paragraf utuh; jangan berhenti pada kerangka/outline.\n"
+                    "4. Keluarkan dengan format persis:\n"
+                    "<<<TELEGRAM_REPLY>>>\n"
+                    "Berikut draft dokumen yang telah dibuat. Silakan lengkapi bagian bertanda [kurung siku] sesuai data Anda.\n"
+                    "<<<DOCUMENT_CONTENT>>>\n"
+                    "[Isi dokumen lengkap]\n"
+                    "<<<END_DOCUMENT>>>"
+                )
             try:
                 retry_res = ask_ai(
-                    clean_letter_prompt,
+                    retry_prompt,
                     model_id=model_id,
                     max_output_tokens=min(max_output_tokens, 8000),
                     prefer_sumopod=use_sumopod,
@@ -1219,17 +1280,37 @@ def master_agent(
                 total_ct += int(retry_res.get("completion_tokens", 0))
                 retry_txt = retry_res.get("text") or ""
                 r_ans, r_doc = _parse_document_response(retry_txt)
-                if r_doc:
+                if r_doc and not _looks_like_clarification(r_doc) and "```python" not in r_doc:
                     answer, document_content = r_ans, r_doc
                 else:
                     clean_body = re.sub(r"<<<TELEGRAM_REPLY>>>.*?<<<DOCUMENT_CONTENT>>>", "", retry_txt, flags=re.S)
-                    clean_body = clean_body.replace("<<<DOCUMENT_CONTENT>>>", "").replace("<<<END_DOCUMENT>>>", "").strip()
-                    if clean_body and "```python" not in clean_body:
-                        answer = "Berikut dokumen surat resmi yang telah disusun rapi dalam format siap cetak."
+                    clean_body = clean_body.replace("<<<DOCUMENT_CONTENT>>>", "").replace("<<<END_DOCUMENT>>>", "").replace("<<<TELEGRAM_REPLY>>>", "").strip()
+                    if clean_body and len(clean_body) >= 100 and not _looks_like_clarification(clean_body) and "```python" not in clean_body:
+                        answer = "Berikut draft dokumen yang telah dibuat. Silakan lengkapi bagian bertanda [kurung siku] sesuai data Anda."
                         document_content = clean_body
             except Exception:
                 pass
-        elif not document_content and answer and "```python" not in answer:
+        if document_content and _looks_like_clarification(document_content):
+            # Jangan pernah mengirim teks pertanyaan sebagai file dokumen;
+            # tampilkan pertanyaan aslinya secara transparan.
+            document_content = None
+            cleaned_raw = (
+                str(raw_answer or "")
+                .replace("<<<TELEGRAM_REPLY>>>", "")
+                .replace("<<<DOCUMENT_CONTENT>>>", "")
+                .replace("<<<END_DOCUMENT>>>", "")
+                .strip()
+            )
+            if cleaned_raw:
+                answer = cleaned_raw
+        elif (
+            not document_content
+            and answer
+            and len(answer) >= 100
+            and "belum dapat diproses" not in answer
+            and not _looks_like_clarification(answer)
+            and "```python" not in answer
+        ):
             document_content = answer.strip()
             answer = "Berikut dokumen yang telah disusun rapi dalam format siap cetak."
 

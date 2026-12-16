@@ -1244,7 +1244,7 @@ def build_formal_letter_pdf(title: str, body_text: str, path: Path) -> None:
 def build_formal_letter_docx(title: str, body_text: str, path: Path) -> None:
     from docx import Document
     from docx.enum.section import WD_ORIENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
     from docx.oxml import parse_xml
     from docx.oxml.ns import nsdecls
     from docx.shared import Cm, Pt, RGBColor

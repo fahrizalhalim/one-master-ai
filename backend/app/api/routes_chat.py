@@ -1130,7 +1130,21 @@ def _chat_impl(
     final_answer = result["answer"]
     if is_web_chat and web_doc_request is not None:
         doc_fmt, raw_doc_title = web_doc_request
-        body_text = (result.get("document_content") or result.get("answer") or "").strip()
+        body_text = (result.get("document_content") or "").strip()
+        if not body_text:
+            # Jalur ekspor-murni (tanpa document_content dari agen): teks
+            # jawaban hanya dipakai bila terbukti BUKAN klarifikasi yang
+            # meminta data — teks pertanyaan tidak pernah menjadi file.
+            _ans = (result.get("answer") or "").strip()
+            from app.services.master_agent import _looks_like_clarification
+
+            if (
+                _ans
+                and len(_ans) >= 100
+                and "belum dapat diproses" not in _ans
+                and not _looks_like_clarification(_ans)
+            ):
+                body_text = _ans
         if body_text:
             try:
                 import secrets
