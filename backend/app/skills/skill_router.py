@@ -227,12 +227,12 @@ def _home_skill(profession: str) -> str | None:
 
 def route_skill(message: str, profession: str = "umum") -> str:
     _msg = str(message or "")
-    if re.search(r"\b(skripsi|tesis|disertasi|desertasi|matriks\s+penelitian|tabulasi\s+kuesioner|sempro|semhas|promovendus)\b", _msg, flags=re.IGNORECASE):
+    if re.search(r"\b(skripsi|tesis|disertasi|desertasi|matriks\s+penelitian|tabulasi\s+kuesioner|sempro|semhas|promovendus|bab\s*(?:[1-6]|i{1,3}|iv|vi))\b", _msg, flags=re.IGNORECASE):
         # Niat review/bimbingan atas naskah TIDAK boleh ditelan file generik
         # skripsi: arahkan ke "academic" agar subskill reviewer/bimbingan/
         # pra-integritas yang kaya ikut terpilih oleh loader.
         _review_intent = re.search(
-            r"\b(review|periksa|telaah|koreksi|bimbing\w*|penguji|turnitin|similaritas|indeks kesamaan|plagiarisme|catatan perbaikan)\b",
+            r"\b(review|periksa|telaah|koreksi|bimbing\w*|pembimbing|penguji|turnitin|similaritas|indeks kesamaan|plagiarisme|catatan perbaikan)\b",
             _msg, flags=re.IGNORECASE,
         )
         _jadwal_intent = re.search(r"\b(jadwal|penjadwalan|ruang ujian|pengawas)\b", _msg, flags=re.IGNORECASE)

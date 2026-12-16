@@ -423,8 +423,8 @@ def format_available_skills_text(is_html: bool = False) -> str:
             f"- **Fokus:** {spec['summary']}\n"
             f"- **Contoh:** `{spec['example']}`\n"
         )
-        lines.append("**SKILL OTOMATIS LAINNYA (lapis topik)**")
-        for title, summary in _LAYER1_HIGHLIGHTS:
-            lines.append(f"- **{title}** — {summary}")
-        lines.append("💡 _Tips: Hasil analisis dari setiap skill dapat langsung Anda minta dalam format `.docx`, `.xlsx`, `.pdf`, atau `.pptx`._")
+    lines.append("**SKILL OTOMATIS LAINNYA (lapis topik)**")
+    for title, summary in _LAYER1_HIGHLIGHTS:
+        lines.append(f"- **{title}** — {summary}")
+    lines.append("💡 _Tips: Hasil analisis dari setiap skill dapat langsung Anda minta dalam format `.docx`, `.xlsx`, `.pdf`, atau `.pptx`._")
     return "\n".join(lines).strip()
