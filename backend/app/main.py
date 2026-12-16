@@ -29,6 +29,7 @@ from app.models.sumopod_model_quota import SumopodModelQuota  # noqa: F401
 from app.models.token_reservation import TokenReservation  # noqa: F401
 from app.models.token_reservation_result import TokenReservationResult  # noqa: F401
 from app.models.telegram_account import TelegramAccount  # noqa: F401
+from app.models.telegram_rate_limit import TelegramRateLimit  # noqa: F401
 from app.models.telegram_update import TelegramUpdate  # noqa: F401
 from app.models.telegram_central_link import TelegramCentralLink  # noqa: F401
 from app.models.telegram_central_update import TelegramCentralUpdate  # noqa: F401

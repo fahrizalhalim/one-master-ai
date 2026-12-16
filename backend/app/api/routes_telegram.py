@@ -27,11 +27,13 @@ from app.core.config import (
 )
 from app.models.database import get_db
 from app.models.conversation import Conversation, Message
+from app.models.rate_limit import LoginRateLimitAttempt
+from app.models.telegram_account import TelegramAccount
+from app.models.telegram_rate_limit import TelegramRateLimit
+from app.models.telegram_update import TelegramUpdate
 from app.models.token_usage import TokenUsage
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
-from app.models.telegram_account import TelegramAccount
-from app.models.telegram_update import TelegramUpdate
 from app.models.user import User
 from app.api.routes_files import (
     ALLOWED_EXT,
@@ -68,6 +70,7 @@ from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
     complete_reservation,
+    utc_now,
 )
 
 
@@ -100,6 +103,59 @@ _MEDIA_EXT = {
     "audio": ".mp3",
     "voice": ".ogg",
 }
+
+# Rate limit pesan AI per chat (B-TG1): maksimal 10 pesan AI dalam 60 detik.
+TELEGRAM_RATE_LIMIT_MAX = 10
+TELEGRAM_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _check_telegram_rate_limit(db: Session, chat_id: int) -> str | None:
+    """Periksa rate limit pesan AI per chat_id.
+
+    Mengembalikan pesan penolakan bila melebihi batas, None bila masih
+    diizinkan. Baris diperbarui (count + window_start) untuk setiap
+    pemeriksaan yang lolos.
+    """
+    now = utc_now()
+    row = db.get(TelegramRateLimit, chat_id)
+
+    if row is None:
+        row = TelegramRateLimit(
+            chat_id=chat_id,
+            count=1,
+            window_start=now,
+            updated_at=now,
+        )
+        db.add(row)
+        db.commit()
+        return None
+
+    # Reset jendela bila sudah lewat batas waktu.
+    if (
+        row.window_start is None
+        or (now - row.window_start).total_seconds()
+        > TELEGRAM_RATE_LIMIT_WINDOW_SECONDS
+    ):
+        row.count = 1
+        row.window_start = now
+        row.updated_at = now
+        db.commit()
+        return None
+
+    if row.count >= TELEGRAM_RATE_LIMIT_MAX:
+        sisa = int(
+            TELEGRAM_RATE_LIMIT_WINDOW_SECONDS
+            - (now - row.window_start).total_seconds()
+        )
+        return (
+            f"Terlalu banyak permintaan AI. Silakan tunggu sekitar "
+            f"{max(1, sisa)} detik sebelum mencoba lagi."
+        )
+
+    row.count += 1
+    row.updated_at = now
+    db.commit()
+    return None
 
 
 def _extract_media(message: dict) -> dict | None:
@@ -452,6 +508,30 @@ def send_telegram_message(token: str, chat_id: int, text: str):
                 "chat_id": chat_id,
                 "text": text,
             },
+            timeout=12.0,
+        )
+    except httpx.RequestError:
+        pass
+
+
+def _set_telegram_commands(token: str) -> None:
+    """Daftarkan daftar perintah bot ke Telegram (setMyCommands).
+
+    Gagal secara diam-diam agar tidak memblokir aktivasi bot.
+    """
+    commands = [
+        {"command": "start", "description": "Mulai & sambungkan akun ONE MASTER AI"},
+        {"command": "help", "description": "Bantuan & daftar perintah bot"},
+        {"command": "files", "description": "Lihat file yang tersimpan di akun"},
+        {"command": "download", "description": "Unduh file (gunakan ID dari /files)"},
+        {"command": "delete", "description": "Hapus file (gunakan ID dari /files)"},
+        {"command": "update", "description": "Perbarui file (kirim file baru + caption)"},
+        {"command": "saldo", "description": "Cek saldo token & penyimpanan"},
+    ]
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{token}/setMyCommands",
+            json={"commands": commands},
             timeout=12.0,
         )
     except httpx.RequestError:
@@ -813,7 +893,7 @@ def activate_telegram_account(
             "setWebhook",
             url=webhook_url,
             secret_token=account.webhook_secret,
-            allowed_updates=["message"],
+            allowed_updates=["message", "edited_message"],
             drop_pending_updates=False,
         )
     except HTTPException:
@@ -827,6 +907,9 @@ def activate_telegram_account(
 
         db.commit()
         raise
+
+    # Daftarkan perintah bot agar muncul di menu pencetakan Telegram.
+    _set_telegram_commands(token)
 
     return {
         "status": "waiting_for_owner",
@@ -1264,6 +1347,71 @@ async def telegram_webhook(
 
         return {"ok": True, "linked": linked}
 
+    # Perintah bantu — tersedia tanpa perlu linking pemilik.
+    if command == "/help":
+        token = decrypt_bot_token(account)
+        sent = await _send_telegram_message_checked(
+            token,
+            chat_id,
+            (
+                "📋 *Perintah Bot ONE MASTER AI*\n\n"
+                "/start — Mulai & sambungkan akun\n"
+                "/help — Tampilkan bantuan ini\n"
+                "/files — Lihat file yang tersimpan\n"
+                "/download ID — Unduh file (ID dari /files)\n"
+                "/delete ID — Hapus file (ID dari /files)\n"
+                "/update ID — Perbarui file (kirim file baru + caption)\n"
+                "/saldo — Cek saldo token & penyimpanan\n\n"
+                "Kirim pesan atau file apa pun untuk obrolan dengan AI."
+            ),
+        )
+        update.status = "completed" if sent else "failed"
+        update.error_code = None if sent else "telegram_send_failed"
+        update.completed_at = datetime.utcnow()
+        db.commit()
+        return {"ok": True, "command": "help", "sent": sent}
+
+    if command == "/saldo":
+        token = decrypt_bot_token(account)
+        user = db.get(User, account.user_id)
+        if user is None or not user.is_active or user.status != "active":
+            await _send_telegram_message_checked(
+                token,
+                chat_id,
+                "Akun ONE MASTER AI belum aktif. Silakan hubungi admin.",
+            )
+            update.status = "completed"
+            update.completed_at = datetime.utcnow()
+            db.commit()
+            return {"ok": True, "command": "saldo", "sent": True}
+
+        from app.api.routes_files import _user_dir, calculate_storage_usage
+        from app.services.storage_service import get_storage_policy
+
+        policy = get_storage_policy(db, user)
+        quota = policy.get("quota_bytes")
+        udir = _user_dir(user.id)
+        used = calculate_storage_usage(udir)
+
+        quota_mb = (quota / 1_000_000) if quota else None
+        used_mb = used / 1_000_000
+
+        reply = (
+            "💰 *Saldo & Penyimpanan*\n\n"
+            f"Status paket: {policy.get('status', '—')}\n"
+            f"Upload diizinkan: {'Ya' if policy.get('upload_allowed') else 'Tidak'}\n"
+        )
+        if quota_mb is not None:
+            reply += f"Penyimpanan: {used_mb:.2f} / {quota_mb:.2f} MB\n"
+        else:
+            reply += f"Penyimpanan terpakai: {used_mb:.2f} MB (tidak terbatas)\n"
+
+        await _send_telegram_message_checked(token, chat_id, reply)
+        update.status = "completed"
+        update.completed_at = datetime.utcnow()
+        db.commit()
+        return {"ok": True, "command": "saldo", "sent": True}
+
     # Semua pesan AI hanya boleh berasal dari pemilik bot.
     if (
         account.status != "active"
@@ -1679,6 +1827,16 @@ async def telegram_webhook(
     requested_output_tokens = 4096
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
 
+    # Rate limit pesan AI per chat (mencegah spam membakar token/provider).
+    rate_limit_msg = _check_telegram_rate_limit(db, sender_id)
+    if rate_limit_msg is not None:
+        token = decrypt_bot_token(account)
+        await _send_telegram_message_checked(token, chat_id, rate_limit_msg)
+        update.status = "completed"
+        update.completed_at = datetime.utcnow()
+        db.commit()
+        return {"ok": True, "error": "telegram_rate_limited"}
+
     reservation = None
 
     try:
@@ -1715,6 +1873,16 @@ async def telegram_webhook(
     db.commit()
 
     try:
+        # Indikator "mengetik" agar pengguna tahu bot sedang memproses.
+        try:
+            httpx.post(
+                f"https://api.telegram.org/bot{token}/sendChatAction",
+                json={"chat_id": chat_id, "action": "typing"},
+                timeout=8.0,
+            )
+        except httpx.RequestError:
+            pass
+
         result = await asyncio.to_thread(
             master_agent,
             user_message=user_message,
@@ -1811,6 +1979,13 @@ async def telegram_webhook(
             update.error_code = "unexpected_admin_provider_error"
 
         db.commit()
+        token = decrypt_bot_token(account)
+        await _send_telegram_message_checked(
+            token,
+            chat_id,
+            "Maaf, terjadi kesalahan saat memproses pesan Anda. "
+            "Silakan coba lagi dalam beberapa saat.",
+        )
         return {"ok": True, "status": update.status}
 
     # Opsi tindakan selanjutnya: selalu tampilkan setelah file diproses,
