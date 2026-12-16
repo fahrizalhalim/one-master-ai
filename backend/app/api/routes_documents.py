@@ -43,11 +43,10 @@ def generate_document(
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "pdf": "application/pdf",
     }
-    from app.services.document_title_helper import resolve_document_title
+    from app.services.document_title_helper import resolve_document_title, safe_filename_base
     import re as _re
     smart_title = resolve_document_title(data.title, data.content, prefer_content=True)
-    safe_base = _re.sub(r"[^A-Za-z0-9\s_-]+", "", smart_title or "Dokumen_AI").strip()
-    safe_base = _re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_AI"
+    safe_base = safe_filename_base(smart_title or "Dokumen_AI")
     display_name = f"{safe_base}.{data.format}"
     try:
         path.with_name(f"{path.stem}.name.txt").write_text(display_name, encoding="utf-8")
@@ -152,7 +151,7 @@ def generate_academic_document(
     current_user: User = Depends(get_current_user),
 ):
     from app.services.academic_service import create_academic_docx, create_academic_pdf
-    from app.services.document_title_helper import resolve_document_title
+    from app.services.document_title_helper import resolve_document_title, safe_filename_base
     import re as _re
 
     try:
@@ -165,8 +164,7 @@ def generate_academic_document(
         raise HTTPException(status_code=500, detail=f"Gagal membuat dokumen akademik: {exc}")
 
     smart_title = resolve_document_title(data.title, data.content, prefer_content=True)
-    safe_base = _re.sub(r"[^A-Za-z0-9\s_-]+", "", smart_title or "Dokumen_Akademik").strip()
-    safe_base = _re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_Akademik"
+    safe_base = safe_filename_base(smart_title or "Dokumen_Akademik", fallback="Dokumen_Akademik", max_len=55)
     display_name = f"{safe_base}_Akademik.{data.format}"
     try:
         path.with_name(f"{path.stem}.name.txt").write_text(display_name, encoding="utf-8")

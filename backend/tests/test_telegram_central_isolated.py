@@ -486,7 +486,7 @@ class TelegramCentralIsolatedTests(unittest.IsolatedAsyncioTestCase):
             document_format=file_format,
             document_title="Dokumen Integrasi",
             document_content=(
-                "# Laporan Pengujian\\n\\n"
+                "# Laporan Pengujian\n\n"
                 "Ini isi dokumen yang seharusnya masuk ke PDF atau DOCX."
             ),
             generated_file_id=uuid.uuid4().hex[:12],
@@ -557,12 +557,14 @@ class TelegramCentralIsolatedTests(unittest.IsolatedAsyncioTestCase):
                         "File terkirim",
                         message_mock.await_args_list[1].args[1],
                     )
+                    # Penamaan content-first: judul isi (heading pertama)
+                    # mengalahkan judul tersimpan dari prompt/deteksi.
                     document_mock.assert_awaited_once_with(
                         chat_id=update.telegram_user_id,
                         user_id=user.id,
                         file_id=update.generated_file_id,
                         file_format=file_format,
-                        title="Dokumen Integrasi",
+                        title="Laporan Pengujian",
                     )
 
                     # Simulasi pemanggilan ulang setelah status completed.

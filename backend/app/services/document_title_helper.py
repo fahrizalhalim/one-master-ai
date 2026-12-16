@@ -70,6 +70,20 @@ def sanitize_title(raw, max_len=70):
     return t
 
 
+def safe_filename_base(title, fallback="Dokumen_AI", max_len=64) -> str:
+    """Bangun basis nama file dari judul: huruf/angka/spasi saja, tanpa
+    artefak pemisah (" - " tidak boleh menjadi "_-_"), dan pemotongan
+    pada batas kata agar nama tidak terpenggal di tengah kata."""
+    t = re.sub(r"[^A-Za-z0-9\s_-]+", " ", str(title or ""))
+    t = re.sub(r"\s*-\s*", " ", t)
+    t = re.sub(r"\s+", "_", t.strip())
+    t = re.sub(r"_+", "_", t).strip("_-")
+    if len(t) > max_len:
+        cut = t[:max_len]
+        t = (cut.rsplit("_", 1)[0] if "_" in cut else cut).strip("_-")
+    return t or fallback
+
+
 def _trim_intro_topic(text: str) -> str:
     t = re.split(r"\s+[—–]\s+|\s+-\s+|:\s+", str(text or "").strip(), maxsplit=1)[0]
     t = re.sub(r"\s+(?:yang\s+realistis|untuk\s+skala|lengkap\s+dengan|beserta|secara\s+(?:lengkap|detail|rinci))\b.*$", "", t, flags=re.I)
@@ -83,7 +97,7 @@ def extract_title_from_content(body):
         if s.startswith("```"):
             code = not code
             continue
-        if code or not s or s.startswith("|") or s.startswith(">") or re.fullmatch(r"[-_=*─━]{3,}", s) or re.match(r"^https?://\S+$", s, re.I):
+        if code or not s or s.startswith("|") or s.startswith(">") or re.fullmatch(r"\[.*\]", s) or re.fullmatch(r"[-_=*─━]{3,}", s) or re.match(r"^https?://\S+$", s, re.I):
             continue
         lines.append(s)
         if len(lines) >= 25:
@@ -94,6 +108,13 @@ def extract_title_from_content(body):
             c = sanitize_title(m.group(1))
             if len(c) >= 3 and not _is_generic_section(c):
                 return c
+    # Surat resmi tidak ber-H1: subjek ada di baris metadata Perihal/Hal.
+    for s in lines[:25]:
+        m = re.match(r"^(?:perihal|hal|subjek|subject)\s*[:\-]\s*(.+)$", s, re.I)
+        if m:
+            c = sanitize_title(m.group(1))
+            if len(c) >= 3 and not _is_generic_section(c):
+                return c if re.match(r"^surat\b", c, re.I) else f"Surat {c}"
     fb = None
     for s in lines[:20]:
         m = re.match(r"^(#{1,3})\s+(.+)$", s)
@@ -244,7 +265,7 @@ def extract_explicit_filename_or_title(prompt: str) -> str | None:
     patterns = [
         r"(?:judul|nama\s+(?:file|berkas|dokumen)|filename)\s*[:=]\s*[\"'“”]?([^\n\"'“”]+)[\"'“”]?",
         r"(?:dengan\s+nama(?:\s+file|\s+berkas|\s+dokumen)?|beri\s+nama|namai|simpan\s+(?:sebagai|dengan\s+nama))\s+[\"'“”]?([^\n\"'“”,.;]+)[\"'“”]?",
-        r"\b([A-Za-z0-9][A-Za-z0-9 _.-]{1,80})\.(?:docx|doc)\b",
+        r"\b([A-Za-z0-9][A-Za-z0-9 _.-]{1,79}[A-Za-z0-9])\.(?:docx|doc|pdf|xlsx|xls|pptx|ppt|txt|md)\b",
     ]
     for pat in patterns:
         m = re.search(pat, s, flags=re.IGNORECASE)
@@ -254,7 +275,12 @@ def extract_explicit_filename_or_title(prompt: str) -> str | None:
         raw_name = re.sub(r"\.(?:docx|doc|pdf|xlsx|pptx|txt|md)$", "", raw_name, flags=re.IGNORECASE).strip()
         raw_name = re.sub(r"\s+(?:dalam|ke|jadi|menjadi|format|ekstensi)\s+(?:file\s+)?(?:docx|doc|word)\b.*$", "", raw_name, flags=re.IGNORECASE).strip()
         cleaned = sanitize_title(raw_name, max_len=65)
-        if len(cleaned) >= 3 and not is_generic_title(cleaned) and not _is_generic_section(cleaned):
+        if (
+            len(cleaned) >= 3
+            and cleaned.lower() not in {"format", "file", "berkas", "dokumen", "pdf", "word", "excel", "powerpoint", "markdown", "text", "dokumen ai"}
+            and not is_generic_title(cleaned)
+            and not _is_generic_section(cleaned)
+        ):
             return cleaned
     return None
 

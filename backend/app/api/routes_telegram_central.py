@@ -2815,7 +2815,8 @@ async def _deliver_saved_reply_locked(
             ):
                 raise ValueError("document_content_missing_or_invalid")
 
-            update.document_title = resolve_document_title(update.document_title, update.document_content, conversation_id=getattr(update, "conversation_id", None) or getattr(assistant_message, "conversation_id", None), db=db, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"))
+            _tg_is_surat = bool(re.search(r"\b(surat|nota\s+dinas)\b", f"{update.document_title or ''}\n{(update.document_content or '')[:600]}", flags=re.IGNORECASE))
+            update.document_title = resolve_document_title(update.document_title, update.document_content, conversation_id=getattr(update, "conversation_id", None) or getattr(assistant_message, "conversation_id", None), db=db, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"), prefer_content=not _tg_is_surat)
 
             create_user_document(
                 db=db,
@@ -5542,7 +5543,10 @@ async def central_telegram_webhook(
             try:
                 update.document_content = source_body
                 base_title = source_title or update.document_title
-                update.document_title = resolve_document_title(base_title, source_body, conversation_id=link.conversation_id, db=db, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"))
+                from app.services.document_title_helper import extract_explicit_filename_or_title as _tg_explicit_fn
+                _tg_is_surat = bool(re.search(r"\b(surat|nota\s+dinas)\b", f"{base_title or ''}\n{(source_body or '')[:600]}", flags=re.IGNORECASE))
+                _tg_has_explicit = bool(_tg_explicit_fn(text or ""))
+                update.document_title = resolve_document_title(base_title, source_body, conversation_id=link.conversation_id, db=db, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"), prefer_content=not (_tg_is_surat or _tg_has_explicit))
                 create_user_document(
                     db=db,
                     user=user,
@@ -5773,7 +5777,7 @@ async def central_telegram_webhook(
         from app.services.document_title_helper import is_generic_title, is_revision_command
         if document_request is not None and not locals().get("explicit_title") and final_doc_content:
             if is_generic_title(update.document_title) or is_revision_command(update.document_title):
-                update.document_title = resolve_document_title(update.document_title, final_doc_content, db=db, conversation_id=result.conversation_id, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"))
+                update.document_title = resolve_document_title(update.document_title, final_doc_content, db=db, conversation_id=result.conversation_id, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"), prefer_content=True)
 
         # Simpan identitas jawaban sebelum mencoba mengirim ke Telegram.
         update.assistant_message_id = result.assistant_message_id

@@ -1149,7 +1149,7 @@ def _chat_impl(
             try:
                 import secrets
                 from app.services import telegram_workspace_service as ws_tg
-                from app.services.document_title_helper import resolve_document_title
+                from app.services.document_title_helper import resolve_document_title, safe_filename_base
                 from app.services.template_registry import _normalize_key
                 from app.services.web_chat_commands import build_template_switch_actions, extract_template_from_text
                 from app.services.workspace_service import WorkspaceError
@@ -1177,8 +1177,7 @@ def _chat_impl(
                     conv_model=Conversation,
                     prefer_content=(not has_explicit_title and not is_surat_doc),
                 )
-                safe_base = re.sub(r"[^A-Za-z0-9\s_-]+", "", resolved_title or "Dokumen_AI").strip()
-                safe_base = re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_AI"
+                safe_base = safe_filename_base(resolved_title or "Dokumen_AI")
                 smart_filename = f"{safe_base}.{doc_fmt}"
                 file_id = secrets.token_hex(6)
 

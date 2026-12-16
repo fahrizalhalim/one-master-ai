@@ -960,7 +960,7 @@ def try_export_last_assistant_message(
         content = f"<!-- template: {chosen_tpl} -->\n{content}"
 
     from app.models.conversation import Conversation
-    from app.services.document_title_helper import resolve_document_title
+    from app.services.document_title_helper import resolve_document_title, safe_filename_base
 
     fallback_title, _ = _infer_smart_filename(content, fmt)
     resolved_title = resolve_document_title(
@@ -973,8 +973,7 @@ def try_export_last_assistant_message(
         prefer_content=True,
     )
     title = (resolved_title or fallback_title or "Dokumen OM.AI").strip()
-    safe_base = re.sub(r"[^A-Za-z0-9\s_-]+", "", title).strip()
-    safe_base = re.sub(r"\s+", "_", safe_base)[:64].strip("_") or "Dokumen_OM_AI"
+    safe_base = safe_filename_base(title, fallback="Dokumen_OM_AI")
     smart_filename = f"{safe_base}.{fmt}"
     file_id = secrets.token_hex(6)
     ws_tg.create_user_document(
