@@ -17,10 +17,12 @@ Gunakan standar berikut setiap kali menyusun presentasi, bahan ajar kuliah, sali
      - **Tabel Perbandingan Analitis Markdown**: Gunakan tabel valid (`| Dimensi Analisis | ... | ... |`) saat membandingkan karakteristik konsep, era, atau jenis sistem.
      - **Bedah Studi Kasus Terapan**: Sajikan secara sistematis mulai dari konteks masalah nyata, mekanisme solusi teknis, komponen yang terlibat, hingga dampak terukurnya.
 
-3. **Diagram Skematik Terstruktur & Selektif (35–45% Slide)**
-   - Tidak semua slide diberi gambar. Slide **Sampul, Agenda, Capaian Pembelajaran, Tabel Perbandingan, Ringkasan, Kuis/Tugas, dan Penutup** DILARANG diberi tag `Diagram:` atau `Visual:`.
-   - Pada **4 sampai 6 slide konseptual/struktural** (seperti Siklus Informasi & Umpan Balik, Arsitektur Komponen Sistem, Piramida Tingkatan Manajemen, Lini Masa Evolusi, atau Alur Proses), tambahkan tepat 1 baris dengan format kaya (judul node + subjudul fungsi singkat):
-     `Diagram: [siklus|piramida|komponen|evolusi|alur] | Node 1: fungsi singkat -> Node 2: fungsi singkat -> Node 3: fungsi singkat -> Node 4: fungsi singkat`
+3. **Diagram Skematik Terstruktur & Selektif (minoritas slide, identik dengan isi slide)**
+   - Tidak semua slide diberi gambar — mayoritas slide cukup teks/kartu/tabel. DILARANG memberi diagram sebagai hiasan atau untuk memenuhi kuota jumlah slide bergambar.
+   - Slide **Sampul, Agenda, Capaian Pembelajaran, Tabel Perbandingan, Ringkasan, Kuis/Tugas, dan Penutup** DILARANG diberi tag `Diagram:` atau `Visual:`.
+   - Diagram hanya bila materi slide memang berupa proses/siklus/komponen/piramida/lini masa (seperti Siklus Informasi & Umpan Balik, Arsitektur Komponen Sistem, Piramida Tingkatan Manajemen, Lini Masa Evolusi, atau Alur Proses), dan label setiap node WAJIB disalin persis dari isi poin slide itu sendiri (kata-kata yang sama — bukan parafrase, bukan konsep baru dari luar slide). Bila tidak yakin diagramnya setia pada isi slide, jangan beri diagram.
+   - Pada slide yang memenuhi syarat itu, tambahkan tepat 1 baris dengan format kaya (judul node + subjudul fungsi singkat):
+     `Diagram: [siklus|piramida|komponen|evolusi|alur] | Nama Konsep 1: fungsi singkat -> Nama Konsep 2: fungsi singkat -> Nama Konsep 3: fungsi singkat` — Nama Konsep adalah label konsep itu sendiri dari isi slide, bukan placeholder “Node 1”.
    - Gunakan istilah bahasa Indonesia yang lengkap dan akurat (jangan menyingkat kata di tengah kalimat).
 
 4. **Kebersihan Dokumen**

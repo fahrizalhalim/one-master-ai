@@ -32,7 +32,8 @@ _CHATTER_RE = re.compile(
 _TEXT_ONLY_TITLE_RE = re.compile(
     r"\b(agenda|daftar\s+isi|capaian\s+pembelajaran|tujuan\s+pembelajaran|gambaran\s+umum|"
     r"ringkasan|rangkuman|kesimpulan|penutup|terima\s+kasih|tanya\s+jawab|diskusi|"
-    r"kuis|tugas|latihan|evaluasi|rubrik|referensi|daftar\s+pustaka|kontak)\b",
+    r"kuis|tugas|latihan|evaluasi|rubrik|referensi|daftar\s+pustaka|kontak|"
+    r"definisi|pengertian|abstrak|manfaat|contoh(?:\s+penerapan|\s+kasus)?)\b",
     re.I,
 )
 _DIAGRAM_TITLE_RE = re.compile(
@@ -212,15 +213,84 @@ def _parse_items(lines: list[str]) -> dict:
     }
 
 
+def _fit_text(text: str, limit: int) -> str:
+    """Potong pada batas kata — tidak pernah memotong kata di tengah."""
+    t = " ".join(str(text or "").split())
+    if len(t) <= limit:
+        return t
+    cut = t[:limit].rsplit(" ", 1)[0].rstrip(" ,;:—–-")
+    return cut or t[:limit]
+
+
 def _parse_node_pair(raw_node: str) -> tuple[str, str]:
     txt = _clean(raw_node)
+    # Awalan generik "Node 1:" / "Tahap 2:" BUKAN label isi — buang agar label
+    # kotak diagram adalah konsep sebenarnya dari slide (mis. dari format
+    # lama model: "Node 1: Pengumpulan Data, menangkap fakta mentah").
+    txt = re.sub(r"^(?:node|tahap|langkah|step)\s*\d+\s*[:\-—–.)]\s*", "", txt, flags=re.I)
     if ":" in txt:
         left, right = txt.split(":", 1)
-        return left.strip()[:36], right.strip()[:64]
+        return _fit_text(left, 44), _fit_text(right, 80)
     m_par = re.match(r"^(.+?)\s*\(([^)]+)\)$", txt)
     if m_par:
-        return m_par.group(1).strip()[:36], m_par.group(2).strip()[:64]
-    return txt[:38], ""
+        return _fit_text(m_par.group(1), 44), _fit_text(m_par.group(2), 80)
+    if "," in txt:
+        left, right = txt.split(",", 1)
+        if 1 <= len(left.split()) <= 6 and len(left.strip()) <= 44:
+            return _fit_text(left, 44), _fit_text(right, 80)
+    return _fit_text(txt, 44), ""
+
+
+_ID_STOPWORDS = {
+    "dan", "yang", "untuk", "dari", "dengan", "pada", "adalah", "ini", "itu",
+    "dalam", "atau", "sebagai", "oleh", "dapat", "melalui", "setiap", "secara",
+    "tidak", "juga", "akan", "kepada", "antara", "serta", "pada",
+}
+
+
+def _sig_tokens(text: str) -> set[str]:
+    return {
+        t for t in re.findall(r"[a-z]{4,}", str(text or "").lower())
+        if t not in _ID_STOPWORDS
+    }
+
+
+def _slide_corpus_tokens(slide_title: str, data: dict) -> set[str]:
+    parts = [slide_title or "", " ".join(data.get("lead") or [])]
+    parts += [txt for _sub, txt in data.get("bullets") or []]
+    parts += list(data.get("nums") or [])
+    for _gt, gi in data.get("groups") or []:
+        parts += [txt for _sub, txt in gi]
+    if data.get("note"):
+        parts.append(str(data["note"]))
+    return _sig_tokens(" ".join(parts))
+
+
+def _spec_matches_slide(nodes: list[tuple[str, str]], corpus: set[str]) -> bool:
+    """Spesifikasi Diagram harus benar-benar berasal dari isi slide ini:
+    minimal separuh label node punya token signifikan yang muncul di slide."""
+    if not nodes or not corpus:
+        return False
+    hits = 0
+    for lbl, sub in nodes:
+        toks = _sig_tokens(lbl) or _sig_tokens(sub)
+        if toks and toks & corpus:
+            hits += 1
+    return hits / len(nodes) >= 0.5
+
+
+def _labeled_lead(item: str) -> tuple[str, str] | None:
+    """Label eksplisit dari item slide (**Label**: ... / Label: ...) — verbatim."""
+    s = str(item or "").strip()
+    m_bold = re.match(r"^\*\*([^*]{2,44})\*\*\s*[:\-—–]?\s*(.*)$", s)
+    if m_bold:
+        lbl = _clean(m_bold.group(1)).rstrip(":")
+        desc = _clean(m_bold.group(2))
+        return (_fit_text(lbl, 44), _fit_text(re.split(r"[.;]", desc, maxsplit=1)[0], 80)) if lbl else None
+    m_kv = re.match(r"^([A-Za-z][A-Za-z0-9 /()\-]{1,40}):\s+(.+)$", s)
+    if m_kv:
+        return _fit_text(_clean(m_kv.group(1)), 44), _fit_text(re.split(r"[.;]", _clean(m_kv.group(2)), maxsplit=1)[0], 80)
+    return None
 
 
 def _infer_kind(raw_hint: str) -> str:
@@ -236,20 +306,37 @@ def _infer_kind(raw_hint: str) -> str:
     return "alur"
 
 
-def _extract_diagram_model(slide_title: str, data: dict) -> dict | None:
+def _diagram_candidate(slide_title: str, data: dict) -> tuple[dict | None, int]:
+    """Kandidat diagram untuk SATU slide beserta skor kelayakannya.
+
+    Aturan konten-sensitif (permintaan: gambar identik dengan isi slide
+    aktif, tidak semua slide bergambar):
+    - Jalur utama: baris `Diagram:` eksplisit dari penulis slide, node-nya
+      wajib terbukti berasal dari isi slide itu (_spec_matches_slide).
+      Skor tertinggi — penulis memang bermaksud menggambar slide ini.
+    - Jalur inferensi (tanpa spec): HANYA dari item berlabel eksplisit
+      (**Label**: ... / Label: ...) pada slide berjudul konseptual.
+      Prosa panjang tanpa label TIDAK digambar — label terpotong dari
+      kalimat panjang bukan representasi identik isinya, dan daftar
+      bernomor itu sendiri sudah menampilkan urutan dengan jelas.
+    Skor dipakai alokasi kuota deck (build_pptx_print_ready), bukan
+    urutan slide — slide paling layak didahulukan.
+    """
     if data["table"] or 2 <= len(data["groups"]) <= 4:
-        return None
+        return None, 0
     if _TEXT_ONLY_TITLE_RE.search(slide_title or ""):
-        return None
+        return None, 0
 
     spec = str(data.get("diagram_spec") or "").strip()
     kind = _infer_kind(slide_title)
     nodes: list[tuple[str, str]] = []
 
     if spec:
+        spec_has_kind = False
         if "|" in spec:
             left, right = spec.split("|", 1)
             kind = _infer_kind(left)
+            spec_has_kind = left.strip().lower() in {"siklus", "piramida", "komponen", "evolusi", "alur"}
             spec_body = right.strip()
         else:
             spec_body = spec
@@ -262,27 +349,28 @@ def _extract_diagram_model(slide_title: str, data: dict) -> dict | None:
                     nodes.append(_parse_node_pair(p))
             nodes = nodes[:5]
 
-    if len(nodes) < 3 and _DIAGRAM_TITLE_RE.search(slide_title or ""):
-        kind = _infer_kind(slide_title)
-        source_items = data["nums"] if len(data["nums"]) >= 3 else [txt for is_sub, txt in data["bullets"] if not is_sub]
-        for item in source_items[:5]:
-            m_bold = re.match(r"^\*\*([^*]{2,42})\*\*\s*[:\-—–]?\s*(.*)$", item.strip())
-            if m_bold:
-                lbl = _clean(m_bold.group(1)).rstrip(":")[:36]
-                desc = _clean(m_bold.group(2))
-                first_clause = re.split(r"[.;]", desc, maxsplit=1)[0].strip()[:60]
-                nodes.append((lbl, first_clause))
-            else:
-                parts = re.split(r"[:\-—–]", _clean(item), maxsplit=1)
-                lbl = parts[0].strip()[:36]
-                sub = parts[1].strip()[:60] if len(parts) > 1 else ""
-                if lbl:
-                    nodes.append((lbl, sub))
+        if len(nodes) >= 3 and _spec_matches_slide(nodes, _slide_corpus_tokens(slide_title, data)):
+            model = {"kind": kind, "title": _fit_text(_clean(slide_title), 44), "nodes": nodes}
+            return model, 30 + (5 if spec_has_kind else 0)
+        return None, 0
 
-    if len(nodes) < 3:
-        return None
+    if _DIAGRAM_TITLE_RE.search(slide_title or ""):
+        source_items = list(data["nums"]) + [txt for is_sub, txt in data["bullets"] if not is_sub]
+        for item in source_items:
+            lead = _labeled_lead(item)
+            if lead:
+                nodes.append(lead)
+            if len(nodes) >= 5:
+                break
+        if len(nodes) >= 3:
+            model = {"kind": kind, "title": _fit_text(_clean(slide_title), 44), "nodes": nodes[:5]}
+            return model, 20
 
-    return {"kind": kind, "title": _clean(slide_title)[:44], "nodes": nodes[:5]}
+    return None, 0
+
+
+def _extract_diagram_model(slide_title: str, data: dict) -> dict | None:
+    return _diagram_candidate(slide_title, data)[0]
 
 
 def _load_fonts(scale: int = 2):
@@ -388,7 +476,10 @@ def _render_schematic_png(model: dict) -> tuple[int, int, io.BytesIO]:
             ]
             c_fill = palette[idx % len(palette)]
             draw.polygon(poly, fill=c_fill, outline=_WHITE)
-            draw.text((pyr_cx - 14 * S, y0 + tier_h // 2 - 12 * S), f"L{n - idx}", fill=_WHITE, font=fonts["badge"])
+            # Penanda tingkat dari label node itu sendiri (identik isi slide),
+            # bukan nomor abstrak — kata pertama label, dipotong aman.
+            tier_lbl = (lbl.split()[0][:12] if lbl.split() else f"T{n - idx}")
+            draw.text((pyr_cx - 14 * S, y0 + tier_h // 2 - 12 * S), tier_lbl, fill=_WHITE, font=fonts["badge"])
 
             # Konektor horizontal ke kartu keterangan kanan
             mid_y = (y0 + y1) // 2
@@ -400,10 +491,11 @@ def _render_schematic_png(model: dict) -> tuple[int, int, io.BytesIO]:
                 _draw_wrapped(draw, (desc_x + 14 * S, y0 + (14 + used_l * 23) * S), sub, fonts["node_s"], _TEXT, max_chars=34, max_lines=2, line_h=19 * S)
 
     elif kind == "siklus":
-        # Bar kontrol atas + blok alur + panah umpan balik melingkar di bawah
+        # Bar kontrol atas berisi judul slide ini sendiri — bukan teks generik
+        # yang tidak ada di konten slide.
         ctrl_h = 54 * S
         draw.rounded_rectangle((36 * S, top_y, W - 36 * S, top_y + ctrl_h), radius=14 * S, fill=_NAVY)
-        _draw_wrapped(draw, (48 * S, top_y + 15 * S), "KONTROL, KEBIJAKAN & STANDAR ORGANISASI", fonts["small_b"], _WHITE, max_chars=48, max_lines=1, line_h=20 * S, center=True, box_w=W - 96 * S)
+        _draw_wrapped(draw, (48 * S, top_y + 15 * S), model["title"].upper(), fonts["small_b"], _WHITE, max_chars=48, max_lines=1, line_h=20 * S, center=True, box_w=W - 96 * S)
 
         main_nodes = nodes[:4]
         m = len(main_nodes)
@@ -442,10 +534,12 @@ def _render_schematic_png(model: dict) -> tuple[int, int, io.BytesIO]:
             4 * S,
             18 * S,
         )
-        fb_badge_w = 460 * S
+        fb_badge_w = 560 * S
         fb_bx = (W - fb_badge_w) // 2
         draw.rounded_rectangle((fb_bx, fb_y - 22 * S, fb_bx + fb_badge_w, fb_y + 22 * S), radius=12 * S, fill=_AMBER_BG, outline=_AMBER_BD, width=2 * S)
-        _draw_wrapped(draw, (fb_bx + 10 * S, fb_y - 11 * S), "UMPAN BALIK (FEEDBACK) & EVALUASI KUALITAS", fonts["small_b"], _NAVY, max_chars=44, max_lines=1, line_h=18 * S, center=True, box_w=fb_badge_w - 20 * S)
+        # Label umpan balik dari node nyata slide ini (node terakhir -> node pertama).
+        fb_text = f"{main_nodes[-1][0]} → {main_nodes[0][0]}"
+        _draw_wrapped(draw, (fb_bx + 10 * S, fb_y - 11 * S), fb_text, fonts["small_b"], _NAVY, max_chars=52, max_lines=1, line_h=18 * S, center=True, box_w=fb_badge_w - 20 * S)
 
     elif kind == "komponen":
         # Hub pusat terhubung ke node-node komponen di sekelilingnya
@@ -795,8 +889,21 @@ def build_pptx_print_ready(title: str, body_text: str, path: Path) -> None:
             expanded.append((sl["title"] or title, data))
 
     total = 1 + len(expanded)
-    max_diagrams = max(3, min(6, round(len(expanded) * 0.42)))
-    diagram_count = 0
+
+    # Seleksi diagram per deck berdasarkan SKOR kelayakan (bukan urutan slide):
+    # kuota kecil — mayoritas slide memang tanpa gambar. Slide dengan spec
+    # eksplisit yang cocok isinya didahulukan; kuota tidak dipakai untuk
+    # slide inferensi lemah bila tidak ada kandidat kuat.
+    candidates = []
+    for pos, (s_title, data) in enumerate(expanded):
+        model, score = _diagram_candidate(s_title, data)
+        if model is not None and score > 0:
+            candidates.append((score, pos, model))
+    max_diagrams = max(2, min(5, round(len(expanded) * 0.34))) if expanded else 0
+    diagram_by_pos = {
+        pos: model
+        for _score, pos, model in sorted(candidates, key=lambda c: (-c[0], c[1]))[:max_diagrams]
+    }
 
     prs = Presentation()
     prs.slide_width = _e(13.333)
@@ -806,11 +913,6 @@ def build_pptx_print_ready(title: str, body_text: str, path: Path) -> None:
     for idx, (s_title, data) in enumerate(expanded, start=2):
         slide = prs.slides.add_slide(prs.slide_layouts[6])
         _chrome(slide, title, s_title, idx, total)
-        diag = None
-        if diagram_count < max_diagrams:
-            diag = _extract_diagram_model(s_title, data)
-            if diag is not None:
-                diagram_count += 1
-        _render_content(slide, data, s_title, diagram_model=diag)
+        _render_content(slide, data, s_title, diagram_model=diagram_by_pos.get(idx - 2))
 
     prs.save(str(path))
