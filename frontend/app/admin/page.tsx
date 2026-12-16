@@ -1597,7 +1597,9 @@ if (tu.ok) {
 
           {/* Tab persetujuan pendaftaran */}
           {tab === "system" && (
-            <SystemOverviewSection data={systemOverview} onRefresh={load} />
+            <ErrorBoundary>
+              <SystemOverviewSection data={systemOverview} onRefresh={load} />
+            </ErrorBoundary>
           )}
 
 {/* Monitoring Telegram Pusat */}
@@ -3780,7 +3782,24 @@ if (tu.ok) {
   );
 }
 
+
+function ErrorBoundary({ children, fallback }: { children: React.ReactNode; fallback?: React.ReactNode }) {
+  const [hasError, setHasError] = useState<boolean>(false);
+
+  if (hasError) {
+    return fallback || (
+      <div className="rounded-xl border border-red-700/50 bg-red-900/30 p-4 text-sm text-red-200">
+        <p className="font-semibold">⚠ Bagian sistem tidak dapat dimuat.</p>
+        <p className="mt-1 text-xs text-red-400">Silakan perbarui halaman atau coba lagi nanti.</p>
+      </div>
+    );
+  }
+
+  return <>{children}</>;
+}
+
 function SystemOverviewSection({ data, onRefresh }: { data: SystemOverview | null; onRefresh: () => void }) {
+
   const provider = (data?.provider || {}) as Record<string, { configured?: boolean; model?: string; daily_limit?: number; cooldown?: boolean } | undefined>;
   const safe = (v: unknown, suffix = "") => (v === null || v === undefined ? "—" : String(v));
   const num = (v: number | null | undefined, suffix = "") =>
