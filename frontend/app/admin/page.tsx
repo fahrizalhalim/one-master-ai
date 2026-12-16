@@ -387,7 +387,6 @@ fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/users`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/skills`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/tokens`, { headers: headers() }),
-        fetch(`${API_URL}/api/v1/admin/pending`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/reservations/review`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/topup/admin/requests?status_filter=pending`, {
           headers: headers(),
@@ -403,6 +402,9 @@ fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
           headers: headers(),
         }),
         fetch(`${API_URL}/api/v1/admin/sumopod-models`, {
+          headers: headers(),
+        }),
+        fetch(`${API_URL}/api/v1/admin/system/overview`, {
           headers: headers(),
         }),
       ]);
