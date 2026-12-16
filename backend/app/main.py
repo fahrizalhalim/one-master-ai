@@ -34,6 +34,7 @@ from app.models.telegram_central_link import TelegramCentralLink  # noqa: F401
 from app.models.telegram_central_update import TelegramCentralUpdate  # noqa: F401
 from app.models.user import User  # noqa: F401 — pastikan model terdaftar
 from app.models.rate_limit import LoginRateLimitAttempt  # noqa: F401
+from app.models.refresh_session import RefreshSession  # noqa: F401
 from app.models.automation import (  # noqa: F401
     AutomationWorkflow,
     AutomationWorkflowAccess,

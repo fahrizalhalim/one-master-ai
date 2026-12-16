@@ -11,6 +11,7 @@ from app.services.auth_service import decode_access_token
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
 AUTH_COOKIE_NAME = "omai_token"
+REFRESH_COOKIE_NAME = "omai_refresh"
 
 
 def _credentials_error() -> HTTPException:

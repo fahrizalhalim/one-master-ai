@@ -17,19 +17,24 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
     AUTH_COOKIE_NAME,
+    REFRESH_COOKIE_NAME,
     get_current_user,
     get_current_user_token,
 )
 from app.models.database import get_db
 from app.models.rate_limit import LoginRateLimitAttempt
+from app.models.refresh_session import RefreshSession
 from app.models.user import User
 from app.models.subscription import SubscriptionPlan, UserSubscription, TokenWallet
 from app.services.storage_service import _has_successful_topup
 from app.services.token_service import utc_now, wit_now
 from app.services.auth_service import (
-    ACCESS_TOKEN_EXPIRE_HOURS,
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    REFRESH_TOKEN_EXPIRE_DAYS,
     create_access_token,
+    generate_refresh_token,
     hash_password,
+    hash_refresh_token,
     verify_password,
 )
 
@@ -161,8 +166,22 @@ def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
     response.set_cookie(
         AUTH_COOKIE_NAME,
         token,
-        max_age=ACCESS_TOKEN_EXPIRE_HOURS * 3600,
+        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         path="/",
+        httponly=True,
+        secure=_cookie_secure(request),
+        samesite="lax",
+    )
+
+
+def _set_refresh_cookie(response: Response, request: Request, token: str) -> None:
+    # Path khusus /api/v1/auth: cookie hanya terkirim ke endpoint auth
+    # (refresh/logout/me), tidak ke seluruh aplikasi.
+    response.set_cookie(
+        REFRESH_COOKIE_NAME,
+        token,
+        max_age=REFRESH_TOKEN_EXPIRE_DAYS * 86400,
+        path="/api/v1/auth",
         httponly=True,
         secure=_cookie_secure(request),
         samesite="lax",
@@ -171,6 +190,61 @@ def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
 
 def _clear_auth_cookie(response: Response) -> None:
     response.delete_cookie(AUTH_COOKIE_NAME, path="/")
+    response.delete_cookie(REFRESH_COOKIE_NAME, path="/api/v1/auth")
+
+
+def _revoke_user_refresh_sessions(db: Session, user_id: str) -> None:
+    """Cabut semua sesi refresh akun (tanpa commit; pemanggil yang commit)."""
+    now = utc_now()
+    db.query(RefreshSession).filter(
+        RefreshSession.user_id == user_id,
+        RefreshSession.revoked_at.is_(None),
+    ).update(
+        {"revoked_at": now, "revoked_reason": "revoked"},
+        synchronize_session=False,
+    )
+
+
+def _issue_session(
+    db: Session, request: Request, response: Response, user: User
+) -> str:
+    """Terbitkan pasangan akses (15 mnt) + refresh (30 hari) untuk satu
+    perangkat, simpan hash refresh di DB, dan set kedua cookie.
+    Mengembalikan token akses. Baris sesi kedaluwarsa milik akun ini
+    dibersihkan oportunistik."""
+    now = utc_now()
+    db.query(RefreshSession).filter(
+        RefreshSession.user_id == user.id,
+        RefreshSession.expires_at < now,
+    ).delete(synchronize_session=False)
+    refresh_token = generate_refresh_token()
+    db.add(
+        RefreshSession(
+            user_id=user.id,
+            token_hash=hash_refresh_token(refresh_token),
+            token_version=user.token_version,
+            user_agent=(request.headers.get("user-agent", "") or "")[:255],
+            ip=_get_client_ip(request)[:45],
+            created_at=now,
+            expires_at=now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+    )
+    access_token = create_access_token(
+        {"sub": user.id, "sv": user.token_version}
+    )
+    db.commit()
+    _set_auth_cookie(response, request, access_token)
+    _set_refresh_cookie(response, request, refresh_token)
+    return access_token
+
+
+def _refresh_unauthorized(response: Response) -> HTTPException:
+    _clear_auth_cookie(response)
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Sesi telah berakhir atau dicabut. Silakan login ulang.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 # ---------- Schemas ----------
@@ -400,8 +474,7 @@ def register(
         raise
 
     # Akun baru langsung aktif dan dapat langsung login setelah pendaftaran.
-    token = create_access_token({"sub": user.id, "sv": user.token_version})
-    _set_auth_cookie(response, request, token)
+    token = _issue_session(db, request, response, user)
     return TokenResponse(access_token=token, user=build_user_info(db, user))
 
 
@@ -469,9 +542,101 @@ def login(
     if user.role == "admin":
         logger.info("AUTH_ADMIN_LOGIN ip=%s email=%s", client_ip, user.email)
 
-    token = create_access_token({"sub": user.id, "sv": user.token_version})
-    _set_auth_cookie(response, request, token)
+    token = _issue_session(db, request, response, user)
     return TokenResponse(access_token=token, user=build_user_info(db, user))
+
+
+# Jendela grace rotasi: refresh kedua dari tab lain yang masih memegang
+# token lama sesaat setelah rotasi tidak dianggap pencurian.
+ROTATION_GRACE_SECONDS = 10
+
+
+@router.post("/refresh", response_model=TokenResponse)
+def refresh(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Tukar refresh cookie menjadi pasangan token baru (rotasi).
+
+    Token lama dicabut setiap rotasi. Pemakaian ulang token yang sudah
+    dicabut di luar jendela grace dianggap reuse oleh pencuri: seluruh
+    sesi refresh akun dicabut paksa.
+    """
+    raw_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if not raw_token:
+        raise _refresh_unauthorized(response)
+
+    now = utc_now()
+    session = (
+        db.query(RefreshSession)
+        .filter(RefreshSession.token_hash == hash_refresh_token(raw_token))
+        .first()
+    )
+    if session is None:
+        raise _refresh_unauthorized(response)
+
+    if session.revoked_at is not None:
+        # Grace hanya untuk baris yang dicabut karena rotasi normal
+        # sesaat lalu (tab lain yang balapan). Pencabutan keamanan
+        # (revoked/logout/version_bump) tidak pernah lolos grace.
+        grace = session.revoked_reason == "rotated" and (
+            now - session.revoked_at
+            <= timedelta(seconds=ROTATION_GRACE_SECONDS)
+        )
+        if not grace:
+            logger.warning(
+                "AUTH_REFRESH_REUSE user_id=%s ip=%s",
+                session.user_id,
+                _get_client_ip(request),
+            )
+            _revoke_user_refresh_sessions(db, session.user_id)
+            db.commit()
+            raise _refresh_unauthorized(response)
+        # Tab lain yang balapan rotasi: terbitkan pasangan baru dari
+        # sesi yang sama tanpa mencabut akun.
+    elif session.expires_at <= now:
+        raise _refresh_unauthorized(response)
+
+    user = db.get(User, session.user_id)
+    if user is None or not user.is_active:
+        raise _refresh_unauthorized(response)
+    if session.token_version != user.token_version:
+        # logout-all / ganti password sudah menaikkan versi akun.
+        session.revoked_at = now
+        session.revoked_reason = "version_bump"
+        db.commit()
+        raise _refresh_unauthorized(response)
+
+    if session.revoked_at is None:
+        session.revoked_at = now
+        session.revoked_reason = "rotated"
+        session.last_used_at = now
+    token = _issue_session(db, request, response, user)
+    return TokenResponse(access_token=token, user=build_user_info(db, user))
+
+
+@router.post("/logout", response_model=MessageResponse)
+def logout(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Keluar dari perangkat ini saja: sesi refresh perangkat dicabut,
+    perangkat lain tidak terpengaruh."""
+    raw_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    if raw_token:
+        session = (
+            db.query(RefreshSession)
+            .filter(RefreshSession.token_hash == hash_refresh_token(raw_token))
+            .first()
+        )
+        if session is not None and session.revoked_at is None:
+            session.revoked_at = utc_now()
+            session.revoked_reason = "logout"
+            db.commit()
+    _clear_auth_cookie(response)
+    return MessageResponse(message="Sesi perangkat ini berhasil dikeluarkan.")
 
 
 @router.post("/logout-all", response_model=MessageResponse)
@@ -482,6 +647,7 @@ def logout_all(
 ):
     """Cabut seluruh sesi web dengan menaikkan versi token akun."""
     current_user.token_version += 1
+    _revoke_user_refresh_sessions(db, current_user.id)
     db.commit()
     _clear_auth_cookie(response)
     return MessageResponse(
@@ -502,7 +668,12 @@ def me(
         {"sub": current_user.id, "sv": current_user.token_version}
     )
     info.access_token = fresh_token
-    if not via_cookie:
+    if not request.cookies.get(REFRESH_COOKIE_NAME):
+        # Pengguna yang login sebelum B9 belum punya sesi refresh;
+        # terbitkan sekarang (token akses lama masih berlaku) agar
+        # sesi berumur panjang bisa dicabut per perangkat.
+        info.access_token = _issue_session(db, request, response, current_user)
+    elif not via_cookie:
         # Migrasi klien lama berbasis Bearer/localStorage ke cookie.
         _set_auth_cookie(response, request, fresh_token)
     return info
@@ -538,11 +709,9 @@ def change_password(
         )
     current_user.password_hash = hash_password(data.new_password)
     current_user.token_version += 1
+    _revoke_user_refresh_sessions(db, current_user.id)
     db.commit()
-    fresh_token = create_access_token(
-        {"sub": current_user.id, "sv": current_user.token_version}
-    )
-    _set_auth_cookie(response, request, fresh_token)
+    fresh_token = _issue_session(db, request, response, current_user)
     return ChangePasswordResponse(
         message="Password berhasil diperbarui.",
         access_token=fresh_token,

@@ -6,6 +6,20 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 menit tanpa aktivitas
 const ACTIVITY_STORAGE_KEY = "oma_last_activity";
 
+// Baca klaim exp JWT tanpa verifikasi (hanya untuk menjadwalkan rotasi
+// token akses 15 menit di klien; keputusan keamanan tetap di backend).
+function tokenExpiresAt(token: string): number | null {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return null;
+    const json = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
+    const data = JSON.parse(json) as { exp?: unknown };
+    return typeof data.exp === "number" ? data.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
 export type User = {
   id: string;
   email: string;
@@ -50,6 +64,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const lastStorageWriteRef = useRef<number>(0);
   const idleLogoutTriggeredRef = useRef<boolean>(false);
   const tokenRef = useRef<string | null>(null);
+  const refreshInFlightRef = useRef<Promise<boolean> | null>(null);
+
+  // Adopsi sesi hasil refresh tanpa menyentuh timer idle: rotasi senyap
+  // bukan aktivitas pengguna.
+  const adoptSession = useCallback((newToken: string, newUser: User) => {
+    tokenRef.current = newToken;
+    setToken(newToken);
+    setUser(newUser);
+    localStorage.removeItem("oma_token");
+    localStorage.removeItem("oma_user");
+  }, []);
+
+  // Tukar refresh cookie HttpOnly menjadi token akses baru (B9). Panggilan
+  // serentak dari banyak polling/tab digabung menjadi satu request.
+  const refreshSession = useCallback((): Promise<boolean> => {
+    if (!refreshInFlightRef.current) {
+      refreshInFlightRef.current = (async () => {
+        try {
+          const res = await fetch(`${API_URL}/api/v1/auth/refresh`, {
+            method: "POST",
+            credentials: "include",
+          });
+          if (!res.ok) return false;
+          const data = await res.json();
+          if (!data.access_token || !data.user) return false;
+          adoptSession(data.access_token, data.user);
+          return true;
+        } catch {
+          return false;
+        } finally {
+          refreshInFlightRef.current = null;
+        }
+      })();
+    }
+    return refreshInFlightRef.current;
+  }, [adoptSession]);
 
   // Pulihkan sesi dari cookie HttpOnly (token tidak lagi disimpan di
   // localStorage). Token lama di localStorage dipakai sekali untuk
@@ -97,6 +147,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setToken(freshToken);
           }
           setUser(freshUser);
+        } else if (res.status === 401) {
+          // Token akses cookie kedaluwarsa; refresh cookie HttpOnly
+          // (30 hari) masih bisa memulihkan sesi senyap.
+          await refreshSession();
         }
       } catch {
         // Backend sementara tidak terjangkau; cookie dapat dicoba lagi
@@ -111,7 +165,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshSession]);
 
   // Periksa sesi aktif dan deteksi pencabutan dari perangkat lain.
   useEffect(() => {
@@ -132,18 +186,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const data = await res.json();
           const { access_token: freshToken, ...freshUser } = data;
           setUser(freshUser);
-          // Jangan rotasi token yang masih valid pada polling berkala:
-          // perubahan token memicu reset state di banyak komponen.
-          // Cookie tetap diperbarui oleh respons /auth/me untuk bootstrap berikutnya.
-          if (freshToken && !tokenRef.current) {
+          // Token akses kini berumur 15 menit: adopsi token segar dari
+          // /auth/me hanya bila token berjalan sudah kedaluwarsa atau
+          // kurang dari 60 detik lagi, agar rotasi tidak memicu reset
+          // state komponen lebih dari sekali per masa berlaku token.
+          const currentExp = tokenRef.current
+            ? tokenExpiresAt(tokenRef.current)
+            : null;
+          const nearExpiry =
+            !tokenRef.current ||
+            currentExp === null ||
+            currentExp - Date.now() <= 60_000;
+          if (freshToken && nearExpiry) {
             tokenRef.current = freshToken;
             setToken(freshToken);
           }
         } else if (res.status === 401 && tokenRef.current) {
-          tokenRef.current = null;
-          setToken(null);
-          setUser(null);
-          localStorage.removeItem(ACTIVITY_STORAGE_KEY);
+          const refreshed = await refreshSession();
+          if (cancelled) return;
+          if (!refreshed) {
+            tokenRef.current = null;
+            setToken(null);
+            setUser(null);
+            localStorage.removeItem(ACTIVITY_STORAGE_KEY);
+          }
         }
       } catch {
         // Pertahankan sesi jika backend sementara tidak terjangkau.
@@ -159,7 +225,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.clearInterval(sessionCheck);
     };
-  }, []);
+  }, [refreshSession]);
 
   // Auto-logout jika tidak ada aktivitas selama 30 menit (berlaku untuk User & Admin).
   useEffect(() => {
