@@ -385,6 +385,20 @@ def _numbered_line_for_index(content: str, idx: int) -> str | None:
     return _WS_RE.sub(" ", found[0]).strip(" *`")
 
 
+def _unified_option_for_index(content: str, idx: int) -> str | None:
+    """Ambil baris ke-idx dari blok 'Tindakan selanjutnya' pada pesan."""
+    marker = "Tindakan selanjutnya"
+    pos = (content or "").rfind(marker)
+    if pos < 0:
+        return None
+    tail = content[pos:]
+    lines = _ANY_NUM_LINE_RE.findall(tail)
+    if idx < 1 or idx > len(lines):
+        return None
+    cleaned = _WS_RE.sub(" ", lines[idx - 1]).strip(" *`")
+    return cleaned or None
+
+
 def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[str, str | None]:
     """Jika user membalas dengan angka singkat (mis. '1'), petakan ke opsi bernomor pada balasan asisten terakhir."""
     raw = (user_message or "").strip()
@@ -402,7 +416,17 @@ def _resolve_numbered_option_reply(history: list, user_message: str) -> tuple[st
         if getattr(msg, "role", "") == "assistant" and str(getattr(msg, "content", "") or "").strip()
     ][:3]
 
-    # Prioritas: opsi review gambar di akhir pesan (dari build_figure_offer).
+    # Prioritas tertinggi: blok opsi terpadu "Tindakan selanjutnya"
+    # (file_followups) di akhir pesan — nomornya persis urutan daftar itu,
+    # didahulukan dari daftar bernomor mana pun di badan jawaban.
+    for msg in assistant_msgs:
+        content = getattr(msg, "content", "") or ""
+        unified = _unified_option_for_index(content, idx)
+        if unified:
+            expanded = f"{raw} (Melanjutkan pilihan nomor {idx} dari tindakan selanjutnya: {unified})"
+            return expanded, unified
+
+    # Berikutnya: opsi review gambar format lama (build_figure_offer).
     # Daftar bernomor di badan review bisa berisi baris "1. ..." lain yang
     # lebih dulu muncul — balasan "1"/"2" atas pertanyaan penutup ini harus
     # menang dari daftar isi tersebut.
@@ -1167,26 +1191,48 @@ def _chat_impl(
             except Exception:
                 logger.exception("Auto-create dokumen dari prompt web chat gagal.")
 
-    # Opsi pasca-review teks: tawarkan review gambar/grafik tertanam.
+    # Opsi tindakan selanjutnya: selalu tampilkan setelah file diproses
+    # (ekstensi apa pun), disesuaikan profesi user; slot review gambar
+    # menjadi opsi pertama bila ada gambar tertanam yang belum direview.
     response_actions = doc_actions
-    if figure_inventory and not figure_review_done and not document_mode:
+    if (
+        file_context
+        and file_block
+        and not document_mode
+        and not doc_actions
+    ):
         try:
-            from app.services.embedded_figures import FIGURE_REVIEW_ACTION, build_figure_offer
+            from app.services.file_followups import (
+                UNIFIED_OPTIONS_MARKER,
+                build_file_followup_block,
+                followup_actions,
+            )
 
-            offer = build_figure_offer(figure_inventory, attached_filename or "dokumen ini")
-            if "review semua gambar/grafik di dokumen ini" not in final_answer:
-                final_answer = final_answer.rstrip() + offer
+            _figure_count = (
+                len(figure_inventory)
+                if (figure_inventory and not figure_review_done)
+                else 0
+            )
+            _block = build_file_followup_block(
+                attached_ext,
+                attached_filename or "file ini",
+                profession=current_user.profession or "umum",
+                figure_count=_figure_count,
+            )
+            if UNIFIED_OPTIONS_MARKER not in final_answer:
+                final_answer = final_answer.rstrip() + _block
                 try:
                     assistant_message.content = final_answer
                     db.commit()
                 except Exception:
                     db.rollback()
-            response_actions = [
-                *((doc_actions or [])),
-                dict(FIGURE_REVIEW_ACTION),
-            ]
+            response_actions = followup_actions(
+                attached_ext,
+                profession=current_user.profession or "umum",
+                figure_count=_figure_count,
+            )
         except Exception:
-            logger.exception("Penyisipan opsi review gambar gagal.")
+            logger.exception("Penyisipan opsi tindakan selanjutnya gagal.")
 
     return ChatResponse(
         conversation_id=conv.id,

@@ -1791,21 +1791,35 @@ async def telegram_webhook(
         db.commit()
         return {"ok": True, "status": update.status}
 
-    # Opsi pasca-review teks: tawarkan review gambar/grafik tertanam.
-    if figure_file_id and not figure_review_done and isinstance(result, dict) and result.get("answer"):
+    # Opsi tindakan selanjutnya: selalu tampilkan setelah file diproses,
+    # disesuaikan ekstensi file & profesi user (slot review gambar pertama
+    # bila ada gambar tertanam yang belum direview).
+    if figure_file_id and isinstance(result, dict) and result.get("answer"):
         try:
-            from app.services.embedded_figures import (
-                build_figure_offer,
-                get_workspace_figures,
+            from app.services.file_followups import (
+                UNIFIED_OPTIONS_MARKER,
+                build_file_followup_block,
             )
 
-            _inventory = get_workspace_figures(
-                str(user.id), figure_file_id, with_data_url=False,
-            )
-            if _inventory:
+            _inventory: list = []
+            if not figure_review_done:
+                from app.services.embedded_figures import get_workspace_figures
+
+                _inventory = get_workspace_figures(
+                    str(user.id), figure_file_id, with_data_url=False,
+                )
+            from pathlib import Path as _Path
+
+            _ext = _Path(figure_filename or "").suffix.lower()
+            if UNIFIED_OPTIONS_MARKER not in str(result["answer"]):
                 result["answer"] = (
                     str(result["answer"]).rstrip()
-                    + build_figure_offer(_inventory, figure_filename or "dokumen ini")
+                    + build_file_followup_block(
+                        _ext,
+                        figure_filename or "file ini",
+                        profession=user.profession or "umum",
+                        figure_count=len(_inventory),
+                    )
                 )
         except Exception:
             pass
