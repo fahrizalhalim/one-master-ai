@@ -2,6 +2,8 @@
 
 import secrets
 import uuid
+from datetime import timedelta
+
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -16,12 +18,13 @@ from app.core.config import (
 )
 from app.services.telegram_client import telegram_api
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, or_, text
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
 from app.models.conversation import Conversation, Message
-from app.models.database import get_db
+from app.models.database import engine, get_db
+from app.models.refresh_session import RefreshSession
 from app.models.token_usage import TokenUsage
 from app.models.sumopod_model_quota import SumopodModelQuota
 from app.services.token_service import utc_now
@@ -441,6 +444,140 @@ def dismiss_cancelled_reservation_review(
 
 
 # ---------- Statistik ----------
+
+
+@router.get("/system/overview")
+def system_overview(
+    admin: User = Depends(require_admin), db: Session = Depends(get_db)
+):
+    """Ringkasan kesehatan omAI untuk tab Sistem (read-only).
+
+    Semua bagian dikumpulkan dengan query terproteksi: satu kegagalan
+    (mis. tabel belum ada sebelum startup membuatnya) tidak membatalkan
+    bagian lain — nilainya null dan dicatat di `errors`.
+    """
+    from app.services.embedding_service import engine_tag
+    from app.services.llm_router import get_llm_router_status
+    from app.services.semantic_cache import _CACHE_TTL_HOURS, _SIMILARITY_THRESHOLD as _SIM_THR
+    from app.models.rate_limit import LoginRateLimitAttempt
+    from app.services.storage_service import get_storage_policy
+    from app.services.purge_service import is_unpaid_signup_expired
+
+    errors: list[str] = []
+    out: dict = {}
+
+    out["provider"] = get_llm_router_status()
+    out["embedding_engine"] = engine_tag()
+    out["chunk_table"] = "rag_document_chunks"
+
+    try:
+        with engine.connect() as conn:
+            out["rag_chunks"] = int(
+                conn.execute(text("SELECT COUNT(*) FROM rag_document_chunks")).scalar()
+            )
+            out["rag_users"] = int(
+                conn.execute(text("SELECT COUNT(DISTINCT user_id) FROM rag_document_chunks")).scalar()
+            )
+    except Exception as exc:  # tabel belum ada / pgvector belum terpasang
+        out["rag_chunks"] = None
+        errors.append(f"RAG chunks: {type(exc).__name__}")
+
+    try:
+        from app.models.refresh_session import RefreshSession
+
+        out["active_sessions"] = int(
+            db.query(RefreshSession)
+            .filter(RefreshSession.revoked_at.is_(None))
+            .count()
+        )
+        out["active_sessions_30d"] = int(
+            db.query(RefreshSession)
+            .filter(
+                RefreshSession.revoked_at.is_(None),
+                RefreshSession.created_at >= utc_now() - timedelta(days=30),
+            )
+            .count()
+        )
+    except Exception as exc:
+        out["active_sessions"] = None
+        errors.append(f"Sesi refresh: {type(exc).__name__}")
+
+    try:
+        out["login_attempts_1h"] = int(
+            db.query(LoginRateLimitAttempt)
+            .filter(
+                LoginRateLimitAttempt.created_at >= utc_now() - timedelta(hours=1)
+            )
+            .count()
+        )
+        top_rows = (
+            db.query(
+                LoginRateLimitAttempt.key_hash,
+                func.count()
+                .label("cnt"),
+            )
+            .filter(
+                LoginRateLimitAttempt.created_at >= utc_now() - timedelta(hours=24)
+            )
+            .group_by(LoginRateLimitAttempt.key_hash)
+            .order_by(func.count().desc())
+            .limit(5)
+            .all()
+        )
+        out["top_login_attempts_24h"] = [
+            {"key_hash": r.key_hash, "count": int(r.cnt)} for r in top_rows
+        ]
+    except Exception as exc:
+        out["login_attempts_1h"] = None
+        errors.append(f"Login attempts: {type(exc).__name__}")
+
+    # Kebijakan storage per akun aktif dihitung dengan fungsi asli; status
+    # gurus/purge dipakai agar admin bisa melihat siapa yang berisiko
+    # dihapus atau punya upload terkunci sebelum kejadian.
+    try:
+        from app.models.user import User as _User
+        from app.services.purge_service import is_unpaid_signup_expired
+        from app.services.storage_service import get_storage_policy
+
+        risky = []
+        for u in db.query(_User).filter(_User.is_active.is_(True)).limit(500):
+            policy = get_storage_policy(db, u, utc_now())
+            status = policy.get("status")
+            if status in {"grace", "upload_locked", "purge_due", "purge_skipped"}:
+                risky.append(
+                    {
+                        "user_id": u.id,
+                        "email": u.email,
+                        "status": status,
+                        "upload_allowed": policy.get("upload_allowed"),
+                    }
+                )
+            elif is_unpaid_signup_expired(db, u):
+                risky.append(
+                    {"user_id": u.id, "email": u.email, "status": "unpaid_signup_expired"}
+                )
+        out["storage_risk_users"] = risky[:50]
+        out["storage_risk_count"] = len(risky)
+    except Exception as exc:
+        out["storage_risk_count"] = None
+        errors.append(f"Storage policy: {type(exc).__name__}")
+
+    out["semantic_cache"] = {
+        "enabled": bool(_CACHE_TTL_HOURS) and _SIM_THR > 0,
+        "ttl_hours": int(_CACHE_TTL_HOURS),
+        "threshold": float(_SIM_THR),
+        "row_count": None,
+    }
+    try:
+        with engine.connect() as conn:
+            out["semantic_cache"]["row_count"] = int(
+                conn.execute(text("SELECT COUNT(*) FROM semantic_cache")).scalar()
+            )
+    except Exception as exc:
+        errors.append(f"Semantic cache: {type(exc).__name__}")
+
+    out["errors"] = errors
+    return out
 
 
 @router.get("/stats", response_model=StatsResponse)
@@ -1127,69 +1264,24 @@ def list_users(admin: User = Depends(require_admin), db: Session = Depends(get_d
 # ---------- Persetujuan pendaftaran (approval) ----------
 
 
-class DecisionRequest(BaseModel):
-    decision: str  # "approve" | "reject"
 
 
-@router.get("/pending")
-def list_pending(
-    admin: User = Depends(require_admin), db: Session = Depends(get_db)
-):
-    """Daftar pendaftar yang menunggu persetujuan."""
-    users = (
-        db.query(User)
-        .filter(User.status == "pending")
-        .order_by(User.created_at.asc())
-        .all()
-    )
-    return [
-        AdminUserItem(
-            id=u.id,
-            email=u.email,
-            full_name=u.full_name,
-            profession=u.profession,
-            organization=u.organization,
-            role=u.role,
-            status=u.status,
-            is_active=u.is_active,
-            created_at=u.created_at.isoformat(),
-        )
-        for u in users
-    ]
-
-
-@router.post("/users/{user_id}/decision", response_model=AdminUserItem)
-def decide_user(
+@router.post("/users/{user_id}/decision")
+def decide_user_deprecated(
     user_id: str,
-    data: DecisionRequest,
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    if data.decision not in ("approve", "reject"):
-        raise HTTPException(
-            status_code=422, detail="decision harus 'approve' atau 'reject'."
-        )
-    target = db.get(User, user_id)
-    if target is None:
-        raise HTTPException(status_code=404, detail="User tidak ditemukan.")
-    if target.id == admin.id:
-        raise HTTPException(status_code=400, detail="Tidak perlu approve diri sendiri.")
+    """Endpoint persetujuan (Poin 1) DIHAPUS — tetapkan 404.
 
-    target.status = "active" if data.decision == "approve" else "rejected"
-    # Approval sekaligus pastikan akun aktif; rejection nonaktifkan
-    target.is_active = data.decision == "approve"
-    db.commit()
-    db.refresh(target)
-    return AdminUserItem(
-        id=target.id,
-        email=target.email,
-        full_name=target.full_name,
-        profession=target.profession,
-        organization=target.organization,
-        role=target.role,
-        status=target.status,
-        is_active=target.is_active,
-        created_at=target.created_at.isoformat(),
+    Registrasi kini langsung aktif (`routes_auth.register`) dan akun
+    legacy berstatus pending diselesaikan melalui PATCH
+    /users/{user_id}/active atau /users/{user_id}/role. Rute ini
+    dideklarasikan ulang sebagai stub 404 supaya permintaan ke jalur
+    lama tidak berlanjut ke logika berisiko dan UI tidak menemukan tab.
+    """
+    raise HTTPException(
+        status_code=404, detail="Endpoint persetujuan registrar telah dihapus."
     )
 
 @router.patch("/users/{user_id}/role", response_model=AdminUserItem)

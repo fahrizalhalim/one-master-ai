@@ -9,6 +9,31 @@ import { AdminMonitoringOverviewCard } from "@/app/phase-workspace-panels";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
+type SystemOverview = {
+  provider: unknown;
+  embedding_engine: string;
+  rag_chunks: number | null;
+  rag_users: number | null;
+  active_sessions: number | null;
+  active_sessions_30d: number | null;
+  login_attempts_1h: number | null;
+  top_login_attempts_24h: Array<{ key_hash: string; count: number }>;
+  semantic_cache: {
+    enabled: boolean;
+    ttl_hours: number;
+    threshold: number;
+    row_count: number | null;
+  };
+  storage_risk_users: Array<{
+    user_id: string;
+    email: string;
+    status: string;
+    upload_allowed?: boolean;
+  }>;
+  storage_risk_count: number | null;
+  errors: string[];
+};
+
 type AdminUser = {
   id: string;
   email: string;
@@ -286,6 +311,7 @@ export default function AdminPage() {
   | "review"
   | "telegram-central"
   | "automation"
+  | "system"
 >("users");
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -324,7 +350,7 @@ export default function AdminPage() {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [selectedHistoryIds, setSelectedHistoryIds] = useState<string[]>([]);
 
-  const [pending, setPending] = useState<AdminUser[]>([]);
+  const [systemOverview, setSystemOverview] = useState<SystemOverview | null>(null);
 
 const [telegramCentralReview, setTelegramCentralReview] =
   useState<TelegramCentralReviewItem[]>([]);
@@ -356,7 +382,7 @@ const [telegramCentralSection, setTelegramCentralSection] =
   const load = useCallback(async () => {
     if (!token) return;
     try {
-        const [s, u, k, tk, pd, rv, tp, pk, tc, tu, sm] = await Promise.all([
+        const [s, u, k, tk, rv, tp, pk, tc, tu, sm, sy] = await Promise.all([
 fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/users`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/skills`, { headers: headers() }),
@@ -393,7 +419,7 @@ fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
         setSumopodModels(smData.models || []);
         fetch(`${API_URL}/api/v1/admin/free-models`, { headers: headers() }).then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) setFreeModels(d); }).catch(() => {});
       }
-      if (pd.ok) setPending(await pd.json());
+      if (sy.ok) setSystemOverview(await sy.json());
 
 
 if (tc.ok) {
@@ -1207,7 +1233,7 @@ if (tu.ok) {
     });
   }
 
-  async function decide(u: AdminUser, decision: "approve" | "reject") {
+  async function _decideLegacy(u: AdminUser, decision: "approve" | "reject") {
     const res = await fetch(`${API_URL}/api/v1/admin/users/${u.id}/decision`, {
       method: "POST",
       headers: { ...headers(), "Content-Type": "application/json" },
@@ -1218,7 +1244,6 @@ if (tu.ok) {
       setError(data.detail || "Gagal");
       return;
     }
-    setPending((list) => list.filter((x) => x.id !== u.id));
     setUsers((list) =>
       list.map((x) => (x.id === u.id ? { ...x, status: data.status } : x))
     );
@@ -1477,17 +1502,12 @@ if (tu.ok) {
               👥 Pengguna
             </button>
             <button
-              onClick={() => setTab("pending")}
+              onClick={() => setTab("system")}
               className={`relative min-w-max shrink-0 rounded-lg px-3 py-3 font-medium ${
-                tab === "pending" ? "bg-blue-600" : "text-gray-400"
+                tab === "system" ? "bg-blue-600" : "text-gray-400"
               }`}
             >
-              ⏳ Persetujuan
-              {pending.length > 0 && (
-                <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-xs text-white">
-                  {pending.length}
-                </span>
-              )}
+              🛡 Sistem
             </button>
               <button
                 onClick={() => setTab("telegram-central")}
@@ -1576,49 +1596,8 @@ if (tu.ok) {
           )}
 
           {/* Tab persetujuan pendaftaran */}
-          {tab === "pending" && (
-            <div className="mt-6 space-y-3">
-              {pending.length === 0 ? (
-                <div className="rounded-xl border border-gray-800 bg-gray-900 p-8 text-center text-gray-500">
-                  ✅ Tidak ada pendaftar yang menunggu persetujuan
-                </div>
-              ) : (
-                pending.map((u) => (
-                  <div
-                    key={u.id}
-                    className="flex flex-col gap-3 rounded-xl border border-amber-700/40 bg-gray-900 p-4 md:flex-row md:items-center md:justify-between"
-                  >
-                    <div>
-                      <p className="font-semibold">
-                        {u.full_name || "—"}{" "}
-                        <span className="text-sm font-normal text-gray-400">
-                          ({u.email})
-                        </span>
-                      </p>
-                      <p className="mt-0.5 text-xs text-gray-400">
-                        {u.profession || "umum"}
-                        {u.organization ? ` · ${u.organization}` : ""} ·{" "}
-                        mendaftar {new Date(u.created_at).toLocaleDateString("id-ID")}
-                      </p>
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => decide(u, "approve")}
-                        className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500"
-                      >
-                        ✅ Setujui
-                      </button>
-                      <button
-                        onClick={() => decide(u, "reject")}
-                        className="rounded-lg border border-red-700/50 px-4 py-2 text-sm font-semibold text-red-300 hover:bg-red-900/40"
-                      >
-                        ⛔ Tolak
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
+          {tab === "system" && (
+            <SystemOverviewSection data={systemOverview} onRefresh={load} />
           )}
 
 {/* Monitoring Telegram Pusat */}
@@ -3798,6 +3777,148 @@ if (tu.ok) {
         </div>
       )}
     </main>
+  );
+}
+
+function SystemOverviewSection({ data, onRefresh }: { data: SystemOverview | null; onRefresh: () => void }) {
+  const provider = (data?.provider || {}) as Record<string, { configured?: boolean; model?: string; daily_limit?: number; cooldown?: boolean } | undefined>;
+  const safe = (v: unknown, suffix = "") => (v === null || v === undefined ? "—" : String(v));
+  const num = (v: number | null | undefined, suffix = "") =>
+    v === null || v === undefined ? "—" : v.toLocaleString("id-ID") + suffix;
+  const riskRows = data?.storage_risk_users || [];
+  const risks = riskRows.length;
+  const loadingEmpty = !data;
+  return (
+    <div className="mt-6 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-800 bg-gray-900 p-4">
+        <div>
+          <h2 className="font-semibold">🛡 Kesehatan Sistem</h2>
+          <p className="mt-1 text-xs text-gray-400">
+            Ringkasan read-only: provider AI, mesin embedding RAG, ruang semantic
+            cache, sesi login, risiko storage, dan kebijakan anti-gagal (B9/B7/E19).
+            Hanya membaca data; tidak ada aksi dari tab ini.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="rounded-lg border border-gray-700 px-4 py-2 text-sm text-gray-300 hover:bg-gray-800"
+        >
+          ⟳ Perbarui
+        </button>
+      </div>
+
+      {data && data.errors.length > 0 && (
+        <div className="rounded-xl border border-amber-700/50 bg-amber-950/30 p-4 text-xs text-amber-200">
+          <p className="font-semibold">⚠ Bagian tidak dapat dibaca</p>
+          <ul className="mt-1 list-inside list-disc">
+            {data.errors.map((e, i) => <li key={i}>{e}</li>)}
+          </ul>
+        </div>
+      )}
+
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <StatCard icon="🧠" label="Engine Embedding RAG" value={data?.embedding_engine ? 1 : 0} className="col-span-2 xl:col-span-1" />
+        <StatCard icon="📦" label="Chunk RAG terindeks" value={data?.rag_chunks ?? 0} className="xl:col-span-1" />
+        <StatCard icon="👥" label="Pengguna dengan chunk" value={data?.rag_users ?? 0} className="xl:col-span-1" />
+        <StatCard icon="🪙" label="Sesi refresh aktif" value={data?.active_sessions ?? 0} className="xl:col-span-1" />
+        <StatCard icon="🔐" label="Percobaan login 1 jam" value={data?.login_attempts_1h ?? 0} className="xl:col-span-1" />
+        <StatCard icon="💾" label="Baris semantic cache" value={data?.semantic_cache?.row_count ?? 0} className="xl:col-span-1" />
+        <StatCard icon="⚠️" label="Pengguna risiko storage" value={data?.storage_risk_count ?? 0} className="xl:col-span-1" />
+        <StatCard icon="🔁" label="Sesi refresh 30 hari" value={data?.active_sessions_30d ?? 0} className="xl:col-span-1" />
+        <div className="col-span-2 flex flex-col justify-between rounded-lg border border-gray-800 bg-gray-900 p-2.5 xl:col-span-2">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-sm leading-none">🧩</span>
+            <span className="truncate text-[11px] text-gray-400">Mesin / TTL / Threshold</span>
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-gray-300">
+            {safe(data?.embedding_engine)} · cache TTL {safe(data?.semantic_cache?.ttl_hours)} jam ·
+            threshold {safe(data?.semantic_cache?.threshold)}
+          </p>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+        <h3 className="text-sm font-semibold">Provider AI (rute Groq → OpenRouter → Sumopod)</h3>
+        <div className="mt-2 grid gap-2 md:grid-cols-3">
+          {["groq", "openrouter", "sumopod_fallback"].map((key) => {
+            const info = provider[key];
+            const configured = info?.configured === true || (key === "sumopod_fallback" && !!info?.model);
+            return (
+              <div key={key} className="rounded-lg border border-gray-800 bg-black/40 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-gray-400">{key}</span>
+                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${configured ? "bg-emerald-700/40 text-emerald-200" : "bg-red-900/50 text-red-300"}`}>
+                    {configured ? "SIAP" : "BELUM"}
+                  </span>
+                </div>
+                <p className="mt-1 truncate text-xs text-gray-300" title={info?.model || ""}>{safe(info?.model, info?.model ? "" : "")}</p>
+                {info?.daily_limit !== undefined && (
+                  <p className="text-[11px] text-gray-400">Batas harian: {safe(info.daily_limit)}</p>
+                )}
+                {info?.cooldown && (
+                  <p className="text-[11px] text-amber-300">⚠ Cooldown aktif</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="grid gap-3 md:grid-cols-2">
+        <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+          <h3 className="text-sm font-semibold">Keamanan & sesi (B9/B7)</h3>
+          <ul className="mt-2 space-y-1 text-xs text-gray-300">
+            <li>Token akses 15 menit · refresh 30 hari, dapat dicabut per perangkat.</li>
+            <li>Total sesi refresh aktif: {safe(data?.active_sessions)} (30 hari: {safe(data?.active_sessions_30d)}).</li>
+            <li>Percobaan login 1 jam: {safe(data?.login_attempts_1h)} (batas per akun/IP: 5 per 60 dtk).</li>
+          </ul>
+          <p className="mt-2 text-[11px] text-gray-500">
+            Bucket login 24 jam terakhir (hash kunci SHA-256):
+          </p>
+          <ul className="mt-1 font-mono text-[11px] text-gray-400">
+            {(data?.top_login_attempts_24h || []).slice(0, 5).map((r, i) => (
+              <li key={i}>{r.count} percobaan · {r.key_hash.slice(0, 16)}…</li>
+            ))}
+            {!(data?.top_login_attempts_24h?.length) && <li>Tidak ada data</li>}
+          </ul>
+        </div>
+        <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+          <h3 className="text-sm font-semibold">Risiko storage (upaya purge)</h3>
+          {loadingEmpty && risks === 0 ? (
+            <p className="mt-2 text-xs text-gray-400">Memuat…</p>
+          ) : risks === 0 ? (
+            <p className="mt-2 text-xs text-emerald-300">Tidak ada akun berisiko dalam cakupan (≤500 user).</p>
+          ) : (
+            <div className="mt-2 max-h-64 overflow-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-gray-400">
+                    <th className="py-1">Status</th><th className="py-1">Email</th><th className="py-1 text-right">Upload</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {riskRows.map((r, i) => (
+                    <tr key={r.user_id + i} className="border-t border-gray-800">
+                      <td className="py-1 text-amber-300">{r.status}</td>
+                      <td className="py-1 text-gray-300">{r.email}</td>
+                      <td className="py-1 text-right text-gray-400">{r.upload_allowed === false ? "terkunci" : "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <p className="mt-2 text-[11px] text-gray-500">
+            Status: grace / upload_locked / purge_due / akun signup berbayar kedaluwarsa.
+          </p>
+        </div>
+      </div>
+
+      {loadingEmpty && (
+        <p className="text-xs text-gray-500">Memuat data sistem…</p>
+      )}
+    </div>
   );
 }
 

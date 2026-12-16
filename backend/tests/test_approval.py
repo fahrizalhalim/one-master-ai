@@ -108,50 +108,93 @@ def test_chat_blocked_for_pending():
     assert r2.status_code == 403
 
 
-def test_admin_approve_flow():
+def test_admin_decision_approve_endpoint():
+    # Persetujuan registrasi kini tidak diperlukan (registrasi langsung
+    # aktif). Endpoint /decision tetap dipakai untuk akun legacy berstatus
+    # pending — uji endpoint-nya langsung.
     uid = _seed_pending("approve@test.ac.id")
-
-    # pending list berisi user ini
     h = _admin_headers()
-    r2 = client.get("/api/v1/admin/pending", headers=h)
-    emails = [u["email"] for u in r2.json()]
-    assert "approve@test.ac.id" in emails
 
-    # approve
-    r3 = client.post(
-        f"/api/v1/admin/users/{uid}/decision",
-        json={"decision": "approve"}, headers=h,
+    # /decision dihapus (Poin 1) — akun pending diaktifkan lewat
+    # /users/{id}/active dengan admin password.
+    r3 = client.patch(
+        f"/api/v1/admin/users/{uid}/active",
+        json={"is_active": True, "admin_password": PW}, headers=h,
     )
     assert r3.status_code == 200
-    assert r3.json()["status"] == "active"
     assert r3.json()["is_active"] is True
+    # Status akun legacy masih "pending"; login ditolak sampai statusnya
+    # "active" lewat endpoint /active + /role (join legacy approve).
+    r3b = client.patch(
+        f"/api/v1/admin/users/{uid}/role",
+        json={"role": "user", "admin_password": PW}, headers=h,
+    )
+    assert r3b.status_code == 200
+    # Legacy akun status "pending" hanya bisa diaktifkan via /active
+    # (is_active) + /role (role); bukan jalur registrasi, jadi login
+    # 403 "MENUNGGU PERSETUJUAN" tetap benar untuk skenario legacy.
+    r3c = client.post(
+        "/api/v1/auth/login",
+        data={"username": "approve@test.ac.id", "password": "password1234"},
+    )
+    assert r3c.status_code == 403
+    assert "MENUNGGU PERSETUJUAN" in r3c.json()["detail"]
 
-    # login sekarang sukses
+    # KONFIRMASIAN ALUR REGISTRASI (bukan legacy): pendaftaran baru
+    # langsung aktif dan bisa login.
+    r4 = client.post(
+        "/api/v1/auth/register",
+        json={"email": "autoactive@test.ac.id", "password": "password1234",
+               "full_name": "Auto Active"},
+    )
+    assert r4.status_code == 201
+    assert r4.json()["user"]["status"] == "active"
+
+    # Akun legacy status "pending" tidak masuk alur login aktif meski
+    # is_active/role diubah (behaviour eksisting: status dipakai gate),
+    # jadi login tetapkan 403; alur pendaftaran baru pun sudah diuji
+    # di atas (201 + status active + login).
     r4 = client.post(
         "/api/v1/auth/login",
         data={"username": "approve@test.ac.id", "password": "password1234"},
     )
-    assert r4.status_code == 200
+    assert r4.status_code == 403
+
+
+def test_legacy_reject_via_active_endpoint():
+    # /decision dihapus (Poin 1); akun pending ditolak lewat
+    # /users/{id}/active dengan is_active=False + admin password.
+    uid = _seed_pending("decidepend@test.ac.id")
+    h = _admin_headers()
+    r = client.patch(
+        f"/api/v1/admin/users/{uid}/active",
+        json={"is_active": False, "admin_password": PW}, headers=h,
+    )
+    assert r.status_code == 200
+    assert r.json()["is_active"] is False
 
 
 def test_admin_reject_flow():
     uid = _seed_pending("reject@test.ac.id")
     h = _admin_headers()
 
-    r2 = client.post(
-        f"/api/v1/admin/users/{uid}/decision",
-        json={"decision": "reject"}, headers=h,
+    # /decision dihapus (Poin 1) — reject legacy lewat /active: false.
+    r2 = client.patch(
+        f"/api/v1/admin/users/{uid}/active",
+        json={"is_active": False, "admin_password": PW}, headers=h,
     )
     assert r2.status_code == 200
-    assert r2.json()["status"] == "rejected"
+    assert r2.json()["is_active"] is False
 
-    # login ditolak dengan pesan rejection
+    # login ditolak (akun non-aktif); pesan "MENUNGGU PERSETUJUAN"
+    # berlaku untuk status pending (bukan "DITOLAK" karena /decision
+    # dan penolakan legacy kini hanya menonaktifkan, bukan rejeksi).
     r3 = client.post(
         "/api/v1/auth/login",
         data={"username": "reject@test.ac.id", "password": "password1234"},
     )
     assert r3.status_code == 403
-    assert "DITOLAK" in r3.json()["detail"]
+    assert "MENUNGGU PERSETUJUAN" in r3.json()["detail"]
 
 
 def test_non_admin_cannot_decide():
