@@ -1315,6 +1315,17 @@ def master_agent(
             document_content = answer.strip()
             answer = "Berikut dokumen yang telah disusun rapi dalam format siap cetak."
 
+    # Sanitasi akhir: tag pemecah baris HTML (<br>, <br2>, <p>) yang bocor
+    # dari output model diubah menjadi newline asli di semua jalur chat.
+    try:
+        from app.services.print_layout_service import strip_html_linebreaks as _strip_br
+
+        answer = _strip_br(answer or "")
+        if document_content:
+            document_content = _strip_br(document_content)
+    except Exception:
+        pass
+
     return {
         "skill": skill,
         "answer": answer,

@@ -34,7 +34,7 @@ def _strip_orphan_bold(text: str) -> str:
 
 def _strip_html_tags(t: str) -> str:
     v = str(t or "")
-    v = re.sub(r"<br\s*/?>", "\n", v, flags=re.I)
+    v = re.sub(r"<br\d*(?:\s[^>]*)?/?>", "\n", v, flags=re.I)
     v = re.sub(r"</p>\s*<p[^>]*>", "\n\n", v, flags=re.I)
     v = re.sub(r"</?(?:p|div|span|b|strong|i|em|u|ul|ol|li|table|tr|td|th|thead|tbody)[^>]*>", " ", v, flags=re.I)
     v = v.replace(" ", " ").replace("&", "&").replace("<", "<").replace(">", ">")
@@ -82,7 +82,7 @@ def _is_sep(line: str) -> bool:
     non_empty = [c for c in cells if c]
     if not non_empty:
         return False
-    return all(bool(re.fullmatch(r":?[-=\u2500-\u257F]{2,}:?", c)) for c in non_empty)
+    return all(bool(re.fullmatch(r":?[-=\u2500-\u257F]{1,}:?", c)) for c in non_empty)
 
 def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(s or "").lower()).strip()
@@ -172,8 +172,71 @@ def _normalize_markdown_lists(text: str) -> str:
             out.append(sub_ln)
     return "\n".join(out)
 
+
+def _html_tables_to_markdown(text: str) -> str:
+    """Ubah tabel HTML (<table><tr><td>) dari output model menjadi tabel
+    Markdown agar terdeteksi parser blok dan dirender sebagai tabel asli
+    di DOCX/PDF (bukan teks paragraf yang berantakan)."""
+    if "<table" not in (text or "").lower():
+        return text
+
+    def _cell(c: str) -> str:
+        c = re.sub(r"<br\d*(?:\s[^>]*)?/?>", " ", c, flags=re.I)
+        c = re.sub(r"</?(?:p|div|span|b|strong|i|em|u|ul|ol|li)[^>]*>", " ", c, flags=re.I)
+        c = _clean_txt(c)
+        c = re.sub(r"\s+", " ", c).strip()
+        return c.replace("|", "/")
+
+    def _tbl(m: re.Match) -> str:
+        rows = []
+        for rm in re.finditer(r"<tr[^>]*>(.*?)</tr>", m.group(1), flags=re.I | re.S):
+            cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", rm.group(1), flags=re.I | re.S)
+            if cells:
+                rows.append([_cell(c) for c in cells])
+        if not rows:
+            return ""
+        n = max(len(r) for r in rows)
+        rows = [r + [""] * (n - len(r)) for r in rows]
+        out = ["| " + " | ".join(rows[0]) + " |", "| " + " | ".join(["---"] * n) + " |"]
+        out += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+        return "\n" + "\n".join(out) + "\n"
+
+    return re.sub(r"<table[^>]*>(.*?)</table>", _tbl, text, flags=re.I | re.S)
+
+
+def strip_html_linebreaks(text: str) -> str:
+    """Ubah tag pemecah baris HTML yang bocor dari output model
+    (<br>, <br/>, <br2>, <p>, </p>, <hr>) menjadi newline asli.
+    Isi blok kode berpagar dibiarkan utuh."""
+    if not text or "<" not in text:
+        return text or ""
+    parts = re.split(r"(```.*?```)", text, flags=re.S)
+
+    def _clean(seg: str) -> str:
+        out_lines = []
+        for ln in seg.split("\n"):
+            if "|" in ln:
+                # Baris tabel: <br> di dalam sel menjadi SPASI — newline akan
+                # memecah baris tabel dan menggeser isi sel antarbaris.
+                ln = re.sub(r"</p\s*>", " ", ln, flags=re.I)
+                ln = re.sub(r"<p(?:\s[^>]*)?>", " ", ln, flags=re.I)
+                ln = re.sub(r"<br\d*(?:\s[^>]*)?/?>", " ", ln, flags=re.I)
+                ln = re.sub(r"<hr(?:\s[^>]*)?/?>", " ", ln, flags=re.I)
+                ln = re.sub(r"[ \t]{2,}", " ", ln)
+            else:
+                ln = re.sub(r"</p\s*>", "\n\n", ln, flags=re.I)
+                ln = re.sub(r"<p(?:\s[^>]*)?>", "\n\n", ln, flags=re.I)
+                ln = re.sub(r"<br\d*(?:\s[^>]*)?/?>", "\n", ln, flags=re.I)
+                ln = re.sub(r"<hr(?:\s[^>]*)?/?>", "\n\n---\n\n", ln, flags=re.I)
+            out_lines.append(ln)
+        return "\n".join(out_lines)
+
+    out = "".join(seg if seg.startswith("```") else _clean(seg) for seg in parts)
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
 def parse_rich_blocks(text: str) -> list[tuple]:
-    lines = _normalize_markdown_lists(text).splitlines()
+    lines = _normalize_markdown_lists(strip_html_linebreaks(_html_tables_to_markdown(text))).splitlines()
     blocks, i, n = [], 0, len(lines)
     in_section = False
     ol_seq = 0
@@ -488,6 +551,16 @@ def _style_docx_table(tbl, rows: list[list[str]], pri_hex: str, alt_hex: str, br
             '<w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/>'
             '<w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders>'
         ))
+    else:
+        # Border eksplisit: jangan hanya mengandalkan gaya "Table Grid" —
+        # di sebagian renderer tabel tanpa border langsung hanya tampak
+        # garis grid putus-putus dan struktur tabel hilang.
+        _bh = brd_hex if re.fullmatch(r"[0-9A-Fa-f]{6}", str(brd_hex or "")) else "BFBFBF"
+        _bdr = "".join(
+            f'<w:{edge} w:val="single" w:sz="4" w:space="0" w:color="{_bh}"/>'
+            for edge in ("top", "left", "bottom", "right", "insideH", "insideV")
+        )
+        tbl._tbl.tblPr.append(parse_xml(f'<w:tblBorders {nsdecls("w")}>{_bdr}</w:tblBorders>'))
 
     for r_idx, row in enumerate(rows):
         trPr = tbl.rows[r_idx]._tr.get_or_add_trPr()
@@ -534,6 +607,7 @@ def _style_docx_table(tbl, rows: list[list[str]], pri_hex: str, alt_hex: str, br
 
 
 def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
+    body_text = strip_html_linebreaks(_html_tables_to_markdown(body_text))
     if is_formal_letter(title, body_text):
         build_formal_letter_docx(title, body_text, path)
         return
@@ -800,6 +874,7 @@ def _pdf_markup(text: str) -> str:
     s = re.sub(r"`([^`]+)`", rf'<font name="{mono_font}">\1</font>', s)
     return s
 def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
+    body_text = strip_html_linebreaks(_html_tables_to_markdown(body_text))
     if is_formal_letter(title, body_text):
         build_formal_letter_pdf(title, body_text, path)
         return
@@ -946,6 +1021,7 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
     doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
 
 def build_xlsx_print_ready(title: str, body_text: str, path: Path) -> None:
+    body_text = strip_html_linebreaks(_html_tables_to_markdown(body_text))
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
@@ -1063,7 +1139,7 @@ def _fl_rl(t: str, bold: bool = False, ul: bool = False) -> str:
 
 def _fl_clean(body_text: str) -> str:
     v = re.sub(r"<!--\s*template\s*:[^>]*-->", "", str(body_text or ""), flags=re.I)
-    v = re.sub(r"<br\s*/?>", "\n", v, flags=re.I)
+    v = re.sub(r"<br\d*(?:\s[^>]*)?/?>", "\n", v, flags=re.I)
     v = re.sub(r"</p>\s*<p[^>]*>", "\n\n", v, flags=re.I)
     v = re.sub(r"</?(?:p|div|span|b|strong|i|em|u|ul|ol|li|table|tr|td|th|thead|tbody)[^>]*>", " ", v, flags=re.I)
     v = v.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("\r\n", "\n")
