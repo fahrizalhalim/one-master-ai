@@ -5,12 +5,12 @@ import json
 import os
 import math
 import re
-import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.services import embedding_service
 from app.services.document_service import STORAGE_DIR
 
 WIT_TZ = ZoneInfo("Asia/Jayapura")
@@ -359,127 +359,16 @@ def retrieve_rag_context(
 # ==============================================================================
 # 2B. Penyimpanan & Pencarian Semantik pgvector (PostgreSQL 17)
 # ==============================================================================
-_RAG_EMBED_DIM = 384
 _RAG_PG_READY = False
 
-# E19 — embedding neural lokal (ONNX via fastembed): model multilingual
-# 384-dim (termasuk Bahasa Indonesia), sama dimensi dengan tabel lama
-# sehingga tidak perlu migrasi kolom vector(384) — cukup re-index.
-# Model di-bake ke image saat docker build (RAG_EMBEDDING_CACHE_DIR);
-# runtime tidak butuh jaringan dan aman di rootfs read_only (B8).
-# Bila model neural tidak tersedia, _embed_texts_384 mengembalikan None
-# dan pemanggil jatuh ke pencarian leksikal TF — vektor hashing tidak
-# pernah dicampur ke tabel yang berisi vektor neural (dan sebaliknya):
-# hash konten dokumen menyertakan tag mesin embedding, sehingga ganti
-# mesin otomatis memicu DELETE + re-index pada sinkronisasi berikutnya.
-_RAG_EMBEDDING_MODEL = (
-    os.getenv("RAG_EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2") or ""
-).strip()
-_RAG_EMBEDDING_CACHE_DIR = (os.getenv("RAG_EMBEDDING_CACHE_DIR", "/app/models/fastembed") or "").strip()
-_RAG_EMBEDDING_DISABLED = (os.getenv("RAG_EMBEDDING_DISABLED", "") or "").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-_RAG_MODEL_LOCK = threading.Lock()
-_RAG_MODEL = None
-_RAG_MODEL_FAILED = False
-
-
-def _rag_engine_tag() -> str:
-    """Namespace mesin embedding aktif — bagian dari hash konten dokumen."""
-    if _RAG_EMBEDDING_DISABLED:
-        return "hashing"
-    return f"neural:{_RAG_EMBEDDING_MODEL}"
-
-
-def _rag_embedding_engine():
-    """Singleton model embedding neural; None bila tidak tersedia."""
-    global _RAG_MODEL, _RAG_MODEL_FAILED
-    if _RAG_EMBEDDING_DISABLED or _RAG_MODEL_FAILED:
-        return None
-    if _RAG_MODEL is not None:
-        return _RAG_MODEL
-    with _RAG_MODEL_LOCK:
-        if _RAG_MODEL is not None:
-            return _RAG_MODEL
-        if _RAG_MODEL_FAILED:
-            return None
-        try:
-            from fastembed import TextEmbedding
-
-            kwargs: dict[str, Any] = {}
-            if _RAG_EMBEDDING_CACHE_DIR:
-                kwargs["cache_dir"] = _RAG_EMBEDDING_CACHE_DIR
-            _RAG_MODEL = TextEmbedding(model_name=_RAG_EMBEDDING_MODEL, **kwargs)
-        except Exception:
-            _RAG_MODEL_FAILED = True
-            return None
-    return _RAG_MODEL
-
-
-def _embed_texts_384(texts: list[str]) -> list[list[float]] | None:
-    """Embedding batch 384-dim ternormalisasi; None bila neural tidak tersedia.
-
-    Mode hashing hanya bila operator menyetel RAG_EMBEDDING_DISABLED=1
-    (ruang vektor terpisah oleh tag hash — lihat _rag_engine_tag).
-    """
-    items = [str(t or "") for t in texts]
-    if not items:
-        return None
-    if _RAG_EMBEDDING_DISABLED:
-        return [_embed_text_hashing_384(t) for t in items]
-    engine = _rag_embedding_engine()
-    if engine is None:
-        return None
-    try:
-        vecs = [[float(x) for x in v] for v in engine.embed(items, batch_size=32)]
-    except Exception:
-        return None
-    if len(vecs) != len(items) or any(len(v) != _RAG_EMBED_DIM for v in vecs):
-        return None
-    out: list[list[float]] = []
-    for v in vecs:
-        norm = math.sqrt(sum(x * x for x in v))
-        if norm > 0.0:
-            v = [round(x / norm, 6) for x in v]
-        out.append(v)
-    return out
-
-
-def _embed_text_hashing_384(text: str) -> list[float]:
-    """Vektor deterministik 384-dimensi (unigram, bigram & char n-gram).
-
-    Hanya dipakai pada mode fallback eksplisit RAG_EMBEDDING_DISABLED=1.
-    """
-    vec = [0.0] * _RAG_EMBED_DIM
-    clean = re.sub(r"[^a-zA-Z0-9_\s-]+", " ", str(text or "").lower())
-    words = [w for w in clean.split() if len(w) >= 2 and w not in _STOPWORDS]
-    if not words:
-        words = [w for w in clean.split() if len(w) >= 2]
-    if not words:
-        return vec
-
-    features: list[tuple[str, float]] = []
-    for w in words:
-        features.append((f"w:{w}", 1.0))
-        if len(w) >= 4:
-            for i in range(len(w) - 2):
-                features.append((f"c:{w[i:i+3]}", 0.35))
-    for i in range(len(words) - 1):
-        features.append((f"b:{words[i]}_{words[i+1]}", 1.25))
-
-    for feat, weight in features:
-        h = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
-        idx = int.from_bytes(h[:4], "little") % _RAG_EMBED_DIM
-        sign = 1.0 if (h[4] & 1) == 0 else -1.0
-        vec[idx] += sign * weight
-
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm > 0.0:
-        vec = [round(x / norm, 6) for x in vec]
-    return vec
+# Mesin embedding (E19) kini di embedding_service — dipakai bersama oleh
+# semantic_cache agar satu implementasi model untuk semua ruang vektor.
+# Alias lama dipertahankan untuk kompatibilitas pemanggil & tes.
+_RAG_EMBED_DIM = embedding_service.EMBED_DIM
+_rag_engine_tag = embedding_service.engine_tag
+_rag_embedding_engine = embedding_service._rag_embedding_engine
+_embed_texts_384 = embedding_service.embed_texts_384
+_embed_text_hashing_384 = embedding_service.embed_text_hashing_384
 
 
 def _rag_pg_dsn() -> str:

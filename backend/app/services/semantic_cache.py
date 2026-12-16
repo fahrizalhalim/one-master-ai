@@ -1,10 +1,9 @@
 import os
-import re
-import math
-import hashlib
 import threading
 from datetime import datetime, timedelta, timezone
+
 from app.core.config import DATABASE_URL
+from app.services import embedding_service
 
 try:
     import psycopg
@@ -12,15 +11,12 @@ except ImportError:
     psycopg = None  # type: ignore[assignment]
 
 _DSN = (DATABASE_URL or "").replace("postgresql+psycopg://", "postgresql://").replace("postgres://", "postgresql://")
+# Threshold 0.82 dikalibrasi 16 Des 2026 pada model neural 384-dim yang sama
+# dengan RAG: pasangan pertanyaan se-intent/parafrase >= 0.870, intent
+# berbeda <= 0.778 (sampel terukur di container produksi).
 _SIMILARITY_THRESHOLD = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.82"))
 _CACHE_TTL_HOURS = int(os.getenv("SEMANTIC_CACHE_TTL_HOURS", "168"))
-_DIM = 1536
-
-_STOPWORDS = {
-    "apa", "itu", "yang", "dan", "di", "ke", "dari", "untuk", "pada", "dengan",
-    "adalah", "jelaskan", "pengertian", "definisi", "bagaimana", "cara", "tolong",
-    "sebutkan", "mengapa", "kenapa", "dalam", "atau", "ini", "tersebut", "ya", "dong",
-}
+_DIM = 384
 
 
 class ConsecutiveCircuitBreaker:
@@ -70,52 +66,24 @@ class ConsecutiveCircuitBreaker:
 circuit_breaker = ConsecutiveCircuitBreaker(threshold=3, open_seconds=60)
 
 
-def _normalize_text(text: str) -> list[str]:
-    low = (text or "").lower()
-    # Normalisasi sinonim umum teknis/akademik Indonesia-Inggris
-    synonyms = {
-        "database": "basis_data",
-        "basis data": "basis_data",
-        "perancangan": "desain",
-        "pengertian": "definisi",
-        "fungsi": "kegunaan",
-        "manfaat": "kegunaan",
-        "perbedaan": "beda",
-        "beda": "beda",
-    }
-    for k, v in synonyms.items():
-        low = low.replace(k, v)
-    tokens = [t for t in re.findall(r"[a-z0-9_]+", low) if t not in _STOPWORDS and len(t) > 1]
-    return tokens
-
-
 def _get_embedding(text: str) -> list[float] | None:
-    """Menghasilkan vektor L2-normalized 1536-dimensi lokal (word + char trigram hashing)."""
+    """Vektor neural 384-dim ternormalisasi dari embedding_service.
+
+    Satu mesin dengan RAG (E19) — kemiripan berbasis makna, bukan kata.
+    Mode hashing darurat (RAG_EMBEDDING_DISABLED=1) sengaja TIDAK dipakai
+    di sini: cache nonaktif (miss) daripada mencampur ruang vektor
+    hashing ke tabel ruang neural. Bila model tersedia (produksi: selalu,
+    di-bake ke image), perilaku normal penuh.
+    """
     clean = (text or "").strip()
     if len(clean) < 8 or len(clean) > 2000:
         return None
-    tokens = _normalize_text(clean)
-    if not tokens:
+    if embedding_service.engine_tag() == "hashing":
         return None
-
-    vec = [0.0] * _DIM
-    features: list[tuple[str, float]] = []
-    for tok in tokens:
-        features.append((f"w:{tok}", 2.0))
-        padded = f"<{tok}>"
-        for i in range(len(padded) - 2):
-            features.append((f"c:{padded[i:i+3]}", 1.0))
-
-    for feat, weight in features:
-        h = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
-        idx = int.from_bytes(h[:4], "big") % _DIM
-        sign = 1.0 if (h[4] & 1) == 0 else -1.0
-        vec[idx] += sign * weight
-
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm == 0.0:
+    vecs = embedding_service.embed_texts_384([clean])
+    if not vecs:
         return None
-    return [v / norm for v in vec]
+    return vecs[0]
 
 
 def lookup_semantic_cache(prompt: str) -> dict | None:

@@ -134,6 +134,9 @@ def test_semantic_cache_lookup_returns_billable_estimate(monkeypatch):
 
     monkeypatch.setattr(sc, "psycopg", _FakePsycopg)
     monkeypatch.setattr(sc, "_DSN", "postgresql://fake/db")
+    # Embedding neural kini dari embedding_service (model nyata tak ada di
+    # venv tes) — stub vektor 384 pada titik _get_embedding modul ini.
+    monkeypatch.setattr(sc, "_get_embedding", lambda _t: [0.0] * 384)
 
     hit = sc.lookup_semantic_cache("jelaskan pengertian basis data")
     assert hit is not None

@@ -75,10 +75,23 @@ router = APIRouter(prefix="/api/v1/telegram", tags=["telegram"])
 
 # Ekstensi yang dapat diekstrak teksnya untuk dibaca AI.
 TEXT_EXTRACT_EXT = {".pdf", ".docx", ".txt", ".md"} | TEXT_EXTENSIONS
-# Ekstensi yang ditolak disimpan (mencegah penyalahgunaan).
-# Catatan: ".sh" kini diizinkan sebagai teks (P3) — file hanya dibaca
-# sebagai teks, tidak pernah dieksekusi.
-BLOCKED_EXT = {".exe", ".bat", ".cmd", ".scr", ".dll", ".com", ".msi"}
+# Paritas allowlist web (poin 5b): bot akun hanya menerima ekstensi yang
+# sama dengan upload web (ALLOWED_EXT routes_files: dokumen/gambar/media/
+# teks terdaftar) dan isi divalidasi magic-byte terhadap ekstensinya.
+# ".sh" termasuk di dalamnya sebagai teks yang hanya dibaca, tidak pernah
+# dieksekusi. Helper dipakai sebelum unduh (fail-fast) dan sesudah bytes
+# tiba (validasi isi) agar perilaku identik dengan jalur web.
+def _check_telegram_ext(ext: str) -> None:
+    if ext not in ALLOWED_EXT:
+        raise ValueError("Jenis file tidak diizinkan untuk disimpan.")
+
+
+def _validate_telegram_file(ext: str, content: bytes) -> None:
+    _check_telegram_ext(ext)
+    try:
+        _validate_upload_content(ext, content)
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
 # Ekstensi default untuk media Telegram non-dokumen.
 _MEDIA_EXT = {
     "photo": ".jpg",
@@ -150,8 +163,7 @@ async def _download_telegram_document(
     ):
         raise ValueError("Ukuran dokumen maksimal 5 MB.")
 
-    if ext in BLOCKED_EXT:
-        raise ValueError("Jenis file tidak diizinkan untuk disimpan.")
+    _check_telegram_ext(ext)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         meta_response = await client.post(
@@ -193,14 +205,10 @@ async def _download_telegram_document(
 
     content = b"".join(chunks)
 
-    # B5: validasi magic-byte isi terhadap ekstensi sebelum disimpan,
-    # sama seperti jalur upload web. Ekstensi di luar ALLOWED_EXT tetap
-    # mengikuti perilaku lama jalur ini (hanya BLOCKED_EXT yang ditolak).
-    if ext in ALLOWED_EXT:
-        try:
-            _validate_upload_content(ext, content)
-        except HTTPException as exc:
-            raise ValueError(str(exc.detail)) from exc
+    # Paritas web: validasi magic-byte isi terhadap ekstensi sebelum disimpan
+    # (sebelumnya hanya bila ekstensi termasuk ALLOWED_EXT; kini semua file
+    # yang lolos allowlist wajib lolos validasi isi juga).
+    _validate_telegram_file(ext, content)
 
     local_id = secrets.token_hex(6)
     user_dir = _user_dir(user_id)

@@ -17,6 +17,7 @@ import math
 import pytest
 
 from app.services import knowledge_rag_service as k
+from app.services import embedding_service as es
 
 
 class FakeEngine:
@@ -47,14 +48,14 @@ class WrongDimEngine:
 
 @pytest.fixture(autouse=True)
 def _reset_engine_state(monkeypatch):
-    monkeypatch.setattr(k, "_RAG_MODEL", None)
-    monkeypatch.setattr(k, "_RAG_MODEL_FAILED", False)
-    monkeypatch.setattr(k, "_RAG_EMBEDDING_DISABLED", False)
+    monkeypatch.setattr(es, "_RAG_MODEL", None)
+    monkeypatch.setattr(es, "_RAG_MODEL_FAILED", False)
+    monkeypatch.setattr(es, "_RAG_EMBEDDING_DISABLED", False)
     monkeypatch.setattr(k, "_RAG_PG_READY", False)
 
 
 def test_neural_vectors_normalized_and_semantic(monkeypatch):
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: FakeEngine())
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: FakeEngine())
     vecs = k._embed_texts_384(["biaya kuliah naik", "cara memasak rendang"])
     assert vecs is not None
     assert [len(v) for v in vecs] == [384, 384]
@@ -66,28 +67,28 @@ def test_neural_vectors_normalized_and_semantic(monkeypatch):
 
 
 def test_engine_failure_returns_none(monkeypatch):
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: BoomEngine())
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: BoomEngine())
     assert k._embed_texts_384(["teks apa pun yang cukup panjang"]) is None
 
 
 def test_engine_unavailable_returns_none(monkeypatch):
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: None)
-    monkeypatch.setattr(k, "_RAG_MODEL_FAILED", True)
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: None)
+    monkeypatch.setattr(es, "_RAG_MODEL_FAILED", True)
     assert k._embed_texts_384(["teks apa pun yang cukup panjang"]) is None
     assert k._rag_embedding_engine() is None
 
 
 def test_wrong_dim_rejected(monkeypatch):
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: WrongDimEngine())
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: WrongDimEngine())
     assert k._embed_texts_384(["teks apa pun yang cukup panjang"]) is None
 
 
 def test_hashing_only_when_disabled_explicitly(monkeypatch):
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: None)
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: None)
     assert k._embed_texts_384(["biaya kuliah semester"]) is None  # neural gagal -> None
     assert k._rag_engine_tag().startswith("neural:")
 
-    monkeypatch.setattr(k, "_RAG_EMBEDDING_DISABLED", True)
+    monkeypatch.setattr(es, "_RAG_EMBEDDING_DISABLED", True)
     vecs = k._embed_texts_384(["biaya kuliah semester", "uang semester"])
     assert vecs is not None and len(vecs[0]) == 384
     assert k._rag_engine_tag() == "hashing"
@@ -107,7 +108,7 @@ def test_engine_singleton_load_failure_is_sticky(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
     assert k._rag_embedding_engine() is None
-    assert k._RAG_MODEL_FAILED is True
+    assert es._RAG_MODEL_FAILED is True
     assert k._rag_embedding_engine() is None
 
 
@@ -174,7 +175,7 @@ def _pg_env(monkeypatch):
 
 def test_sync_embeds_neural_and_hash_has_engine_tag(monkeypatch, _pg_env):
     calls = _pg_env
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: FakeEngine())
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: FakeEngine())
     chunks = ["Biaya kuliah semester ini naik.", "Cara memasak rendang sapi."]
     assert k._sync_doc_chunks_to_pgvector("u1", "f1", "a.txt", "Root", chunks) is True
 
@@ -196,7 +197,7 @@ def test_sync_embeds_neural_and_hash_has_engine_tag(monkeypatch, _pg_env):
 
 def test_sync_failure_keeps_old_rows(monkeypatch, _pg_env):
     calls = _pg_env
-    monkeypatch.setattr(k, "_rag_embedding_engine", lambda: BoomEngine())
+    monkeypatch.setattr(es, "_rag_embedding_engine", lambda: BoomEngine())
     chunks = ["Biaya kuliah semester ini naik."]
     assert k._sync_doc_chunks_to_pgvector("u1", "f1", "a.txt", "Root", chunks) is False
     assert not any(c[0].startswith("DELETE") for c in calls)
