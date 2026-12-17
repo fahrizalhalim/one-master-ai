@@ -1210,7 +1210,10 @@ async def omai_pay_telegram_webhook(
 
                 return {"ok": True, "processed": decision, "request_id": req_id}
 
-    # 2. Tangani perintah teks Admin (/start, /pending) di @OmAIpay_Bot
+    # 2. Tangani perintah teks Admin terkait pembayaran (/start, /pending, /rekap,
+    # /autoverify, /verify) di @OmAIpay_Bot. Perintah non-pembayaran
+    # (/stats, /models, /topqueries, /setquota) telah dihapus agar bot hanya
+    # berkaitan dengan fungsi pembayaran.
     message = payload.get("message")
     if isinstance(message, dict):
         chat_id = str((message.get("chat") or {}).get("id") or "")
@@ -1326,50 +1329,6 @@ async def omai_pay_telegram_webhook(
                     "parse_mode": "HTML",
                 })
                 return {"ok": True, "command": "rekap", "approved_count": len(approved_rows)}
-
-            if text_msg.startswith("/stats"):
-                from app.services.admin_observability_service import build_admin_stats_html
-                stats_html = build_admin_stats_html(db)
-                await _tg_call(client, "sendMessage", {
-                    "chat_id": chat_id,
-                    "text": stats_html[:4096],
-                    "parse_mode": "HTML",
-                })
-                return {"ok": True, "command": "stats"}
-
-            if text_msg.startswith("/models"):
-                from app.services.admin_observability_service import build_admin_models_html
-                models_html = build_admin_models_html(db)
-                await _tg_call(client, "sendMessage", {
-                    "chat_id": chat_id,
-                    "text": models_html[:4096],
-                    "parse_mode": "HTML",
-                })
-                return {"ok": True, "command": "models"}
-
-            if text_msg.startswith("/topqueries"):
-                from app.services.admin_observability_service import build_top_queries_html
-                tq_html = build_top_queries_html()
-                await _tg_call(client, "sendMessage", {
-                    "chat_id": chat_id,
-                    "text": tq_html[:4096],
-                    "parse_mode": "HTML",
-                })
-                return {"ok": True, "command": "topqueries"}
-
-            if text_msg.startswith("/setquota"):
-                from app.services.admin_observability_service import admin_set_user_daily_quota
-                parts = text_msg.split()
-                if len(parts) < 3 or not parts[2].isdigit():
-                    reply_sq = "⚠️ Format salah. Gunakan:\n<code>/setquota email@domain.com 100000</code>"
-                else:
-                    reply_sq = admin_set_user_daily_quota(db, parts[1], int(parts[2]))
-                await _tg_call(client, "sendMessage", {
-                    "chat_id": chat_id,
-                    "text": reply_sq[:4096],
-                    "parse_mode": "HTML",
-                })
-                return {"ok": True, "command": "setquota"}
 
             if text_msg.startswith("/autoverify"):
                 import os as _os
