@@ -23,6 +23,9 @@ class Conversation(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+    pending_file_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pending_file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pending_file_ext: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class Message(Base):

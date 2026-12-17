@@ -1873,6 +1873,80 @@ async def telegram_webhook(
         history, user_message
     )
 
+    # --- Menu-first file upload flow (paritas web chat) ---
+    # Jika ada file yang tertunda (pending) dan pengguna memilih opsi, proses file pending tersebut.
+    if conv and conv.pending_file_content and _chosen_option:
+        from app.services.file_followups import map_option_to_instruction
+
+        option_instruction = map_option_to_instruction(_chosen_option)
+        file_text = (
+            f"{option_instruction}\n\n"
+            f"Nama file: {conv.pending_file_name or 'dokumen'}\n\n"
+            "--- AWAL DOKUMEN ---\n"
+            f"{conv.pending_file_content}\n--- AKHIR DOKUMEN ---"
+        )
+        conv.pending_file_content = None
+        conv.pending_file_name = None
+        conv.pending_file_ext = None
+        db.add(conv)
+        db.commit()
+    elif file_text and conv and not conv.pending_file_content:
+        # Unggahan file baru — simpan konteks, tampilkan opsi dulu, jangan proses AI segera.
+        from app.services.file_followups import (
+            build_file_followup_block,
+            followup_actions,
+            map_option_to_instruction,
+        )
+        from pathlib import Path as _Path
+
+        attached_ext = _Path(figure_filename or "").suffix.lower()
+        attached_filename = figure_filename or "file ini"
+        conv.pending_file_content = file_text
+        conv.pending_file_name = attached_filename
+        conv.pending_file_ext = attached_ext
+        db.add(conv)
+        db.commit()
+
+        # Kosongkan file_text agar master_agent tidak memprosesnya segera
+        file_text = ""
+        image_data_urls = None
+
+        # Tampilkan opsi tindakan selanjutnya dan hentikan alur di sini
+        _figure_count = 0
+        _options_block = build_file_followup_block(
+            attached_ext, attached_filename, user.profession or "umum", _figure_count
+        )
+        _actions = followup_actions(
+            attached_ext, user.profession or "umum", _figure_count
+        )
+
+        from app.models.conversation import Message as _Message
+        _save_msg = _Message(
+            conversation_id=conv.id,
+            role="user",
+            content=user_message,
+        )
+        db.add(_save_msg)
+
+        asst_msg = _Message(
+            conversation_id=conv.id,
+            role="assistant",
+            content=_options_block,
+            skill="file_menu",
+        )
+        db.add(asst_msg)
+        conv.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.commit()
+        db.refresh(asst_msg)
+
+        token = decrypt_bot_token(account)
+        await _send_telegram_message_checked(
+            token,
+            chat_id,
+            _options_block,
+        )
+        return {"ok": True, "status": "file_menu"}
+
     # Review gambar tertanam (paritas web): frasa "review gambar..." atau
     # balasan "1" atas opsi pasca-review teks -> ekstrak gambar dokumen
     # terakhir dan kirim ke jalur vision multi-image.

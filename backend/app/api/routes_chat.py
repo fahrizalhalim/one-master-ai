@@ -705,6 +705,73 @@ def _chat_impl(
     # Baca konteks riwayat aktif secara dinamis (12 pesan umum, 8 dokumen, 6 dengan lampiran).
     resolved_user_message, _resolved_option_text = _resolve_numbered_option_reply(history, data.message)
     effective_user_message = resolved_user_message
+
+    # --- Menu-first file upload flow ---
+    # Jika ada file yang tertunda (pending) dan pengguna memilih opsi, proses file pending tersebut.
+    if conv and conv.pending_file_content and _resolved_option_text:
+        option_instruction = map_option_to_instruction(_resolved_option_text)
+        file_block = (
+            f"{option_instruction}\n\n"
+            f"Nama file: {conv.pending_file_name or 'dokumen'}\n\n"
+            "--- AWAL DOKUMEN ---\n"
+            f"{conv.pending_file_content}\n--- AKHIR DOKUMEN ---"
+        )
+        attached_ext = conv.pending_file_ext or ""
+        attached_filename = conv.pending_file_name or "dokumen"
+        conv.pending_file_content = None
+        conv.pending_file_name = None
+        conv.pending_file_ext = None
+        db.add(conv)
+        db.commit()
+        data.file_id = None
+    elif data.file_id and conv:
+        # Unggahan file baru — simpan konteks, tampilkan opsi dulu, jangan proses AI segera.
+        from pathlib import Path as _Path
+        from app.services.workspace_service import read_file, WorkspaceError
+        try:
+            file_result = read_file(
+                str(current_user.id),
+                data.file_id,
+            )
+            attached_ext = _Path(file_result.get("filename", "")).suffix.lower()
+            attached_filename = file_result.get("filename", "file ini")
+            text = _compact_document_with_audit(file_result.get("content") or "")
+            conv.pending_file_content = text
+            conv.pending_file_name = attached_filename
+            conv.pending_file_ext = attached_ext
+            db.add(conv)
+            db.commit()
+        except (WorkspaceError, OSError, ValueError):
+            raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan atau tidak dapat dibaca.")
+
+        from app.services.file_followups import build_file_followup_block, followup_actions, map_option_to_instruction
+        _figure_count = 0
+        _options_block = build_file_followup_block(
+            attached_ext, attached_filename, current_user.profession or "umum", _figure_count
+        )
+        _actions = followup_actions(attached_ext, current_user.profession or "umum", _figure_count)
+
+        _save_message(db, conv.id, "user", data.message)
+        asst_msg = Message(
+            conversation_id=conv.id,
+            role="assistant",
+            content=_options_block,
+            skill="file_menu",
+        )
+        db.add(asst_msg)
+        conv.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.commit()
+        db.refresh(asst_msg)
+        return ChatResponse(
+            conversation_id=conv.id,
+            skill="file_menu",
+            answer=_options_block,
+            assistant_message_id=asst_msg.id,
+            document_content=None,
+            file_context=None,
+            actions=_actions,
+        )
+
     history_text = _build_bounded_conversation_history(
         history,
         has_file=bool(data.file_id),

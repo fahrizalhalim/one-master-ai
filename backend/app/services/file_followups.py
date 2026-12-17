@@ -115,9 +115,11 @@ _CATEGORY_OPTIONS: dict[str, list[str]] = {
         "Periksa inkonsistensi dan data yang hilang pada file ini",
     ],
     "document": [
-        "Ringkas dokumen ini dan poin-poin pentingnya",
-        "Periksa struktur, alur, dan konsistensi dokumen ini",
-        "Buatkan daftar pertanyaan kritis dari dokumen ini",
+        "Review dan ulas isi dokumen ini",
+        "Revisi dan perbaiki dokumen ini",
+        "Buatkan pertanyaan mendasar dari dokumen ini",
+        "Cek plagiasi terhadap dokumen ini",
+        "Deteksi indikasi tulisan AI pada dokumen ini",
     ],
 }
 
@@ -168,10 +170,10 @@ def followup_items(
     for opt in _CATEGORY_OPTIONS.get(category, _CATEGORY_OPTIONS["document"]):
         if opt not in items:
             items.append(opt)
-        if len(items) >= 4:
+        if len(items) >= 5:
             break
     items.append("Selesai — tidak perlu tindakan lain")
-    return items[:5]
+    return items[:6]
 
 
 def build_file_followup_block(
@@ -212,3 +214,38 @@ def followup_actions(
                 {"type": "command", "label": f"💡 {item[:60]}", "value": item}
             )
     return actions
+
+
+def map_option_to_instruction(option_text: str) -> str:
+    """Map opsi tindakan selanjutnya ke instruksi pemrosesan file untuk master_agent."""
+    low = (option_text or "").lower()
+    if "plagiasi" in low:
+        return (
+            "INSTRUKSI WAJIB: Lakukan pemeriksaan plagiasi terhadap dokumen berikut. "
+            "Identifikasi bagian-bagian yang mungkin dicurigai plagiarisme, sebutkan sumber potensial, "
+            "dan berikan skor kemiripan estimasi. Sertakan rekomendasi perbaikan atributi dan sitasi."
+        )
+    if "tulisan ai" in low or "indikasi ai" in low or "deteksi ai" in low:
+        return (
+            "INSTRUKSI WAJIB: Lakukan deteksi indikasi tulisan AI terhadap dokumen berikut. "
+            "Identifikasi bagian-bagian yang menunjukkan ciri-ciri tulisan AI (gaya seragam, frasa generik, "
+            "struktur kalimat terlalu rapi, dll.) dan berikan indikator kemungkinan, bukan bukti definitif."
+        )
+    if "revisi" in low or "perbaiki" in low:
+        return (
+            "INSTRUKSI WAJIB: Revisi dan perbaiki dokumen berikut. "
+            "Perbaiki tata bahasa, ejaan, struktur kalimat, dan kejelasan ekspresi tanpa mengubah makna asli."
+        )
+    if "pertanyaan mendasar" in low or "pertanyaan kritis" in low:
+        return (
+            "INSTRUKSI WAJIB: Buatkan daftar pertanyaan mendasar/kritis berdasarkan isi dokumen berikut. "
+            "Pertanyaan harus menguji pemahaman, analisis, dan evaluasi terhadap konten dokumen."
+        )
+    if "review" in low or "ulas" in low:
+        return (
+            "INSTRUKSI WAJIB: Review dan ulas isi dokumen berikut secara menyeluruh. "
+            "Sintesis poin-poin penting, kekuatan, kelemahan, dan kesimpulan."
+        )
+    return (
+        "INSTRUKSI WAJIB: Proses dokumen berikut sesuai permintaan pengguna."
+    )
