@@ -316,6 +316,23 @@ def _build_cached_chat_messages(prompt: str, target_model: str) -> list[dict]:
     return [{"role": "user", "content": prompt}]
 
 
+_VISION_ERROR_MARKERS = (
+    "does not support image input",
+    "does not support image",
+    "this model does not support",
+    "unsupported image",
+    "not a valid image",
+)
+
+
+def _looks_like_vision_error(text: str | None) -> bool:
+    """Deteksi apakah jawaban provider adalah pesan error vision (bukan hasil analisis)."""
+    if not text:
+        return False
+    low = str(text).lower()
+    return any(m in low for m in _VISION_ERROR_MARKERS)
+
+
 def _ask_legacy(
     prompt: str,
     provider_route: str = "manual",
@@ -367,6 +384,17 @@ def _ask_legacy(
             "completion_tokens",
         )
         answer = _extract_answer(response, "chat_completions")
+        if _looks_like_vision_error(answer):
+            # Provider mengembalikan pesan error (mis. "this model does not
+            # support image input") sebagai teks 200, bukan HTTP error. Jangan
+            # kirim ke pengguna: tangani sebagai kegagalan vision agar
+            # failover ke provider vision cadangan bisa terjadi.
+            raise ProviderCallError(
+                "Provider vision gagal menganalisis gambar (model tidak mendukung input gambar).",
+                safe_to_refund=_provider_error_is_definitive(answer),
+                reason="vision_model_unsupported",
+                answer=answer,
+            )
         if not answer:
             raise ProviderCallError(
                 "Model vision tidak memberikan hasil analisis gambar.",
