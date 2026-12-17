@@ -226,6 +226,7 @@ async def run_telegram_monitor_cycle() -> dict:
         now = datetime.utcnow()
         min_age_cutoff = now - timedelta(minutes=2)
         stale_processing_cutoff = now - timedelta(minutes=10)
+        stale_anomaly_cutoff = now - timedelta(hours=24)
         anomaly_items: list[dict] = []
 
         db = SessionLocal()
@@ -373,6 +374,17 @@ async def run_telegram_monitor_cycle() -> dict:
                 ):
                     update.status = "failed"
                     update.error_code = "auto_closed_stale_processing"
+                    db.commit()
+                    summary["auto_closed"] += 1
+                    continue
+
+                # 3.5. Auto-close anomali yang telah menunggu > 24 jam tanpa solusi
+                if (
+                    update.status in ("needs_review", "reply_pending")
+                    and update.created_at <= stale_anomaly_cutoff
+                ):
+                    update.status = "failed"
+                    update.error_code = "auto_closed_stale_anomaly"
                     db.commit()
                     summary["auto_closed"] += 1
                     continue
