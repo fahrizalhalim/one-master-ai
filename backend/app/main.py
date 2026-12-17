@@ -11,6 +11,7 @@ from app.api.routes_admin import router as admin_router
 from app.api.routes_automation_admin import router as automation_admin_router
 from app.api.routes_automation import router as automation_router
 from app.api.routes_topup import router as topup_router
+from app.api.routes_academic_integrity import router as academic_integrity_router
 from app.api.routes_telegram_central import router as telegram_central_router
 from app.api.routes_telegram_admin_bot import router as telegram_admin_bot_router
 from app.api.routes_telegram import router as telegram_router
@@ -34,6 +35,7 @@ from app.models.telegram_rate_limit import TelegramRateLimit  # noqa: F401
 from app.models.telegram_update import TelegramUpdate  # noqa: F401
 from app.models.telegram_central_link import TelegramCentralLink  # noqa: F401
 from app.models.telegram_central_update import TelegramCentralUpdate  # noqa: F401
+from app.models.academic_integrity import AcademicIntegrityCheck  # noqa: F401
 from app.models.user import User  # noqa: F401 — pastikan model terdaftar
 from app.models.rate_limit import LoginRateLimitAttempt  # noqa: F401
 from app.models.refresh_session import RefreshSession  # noqa: F401
@@ -149,6 +151,7 @@ app.include_router(admin_router)
 app.include_router(automation_admin_router)
 app.include_router(automation_router)
 app.include_router(topup_router)
+app.include_router(academic_integrity_router)
 app.include_router(telegram_central_router)
 app.include_router(telegram_admin_bot_router)
 app.include_router(telegram_router)
