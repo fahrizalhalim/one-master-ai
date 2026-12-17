@@ -364,3 +364,42 @@ def test_generated_file_workspace_isolation_download_rename_delete_and_quota():
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def test_extract_aux_parquet_and_archive(tmp_path):
+    """C13–C15: ekstraksi sidecar teks untuk .parquet dan arsip .7z."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from app.services import workspace_service as ws
+
+    # parquet -> teks
+    pq.write_table(pa.table({"nama": ["a", "b"], "nilai": [1, 2]}), str(tmp_path / "d.parquet"))
+    parquet_out = tmp_path / "d.extract.txt"
+    assert ws._extract_aux_text(tmp_path, tmp_path / "d.parquet", parquet_out) is True
+    assert "nama" in parquet_out.read_text(encoding="utf-8")
+    assert "a" in parquet_out.read_text(encoding="utf-8")
+
+    # 7z -> teks isi arsip
+    archive_dir = tmp_path / "arc"
+    archive_dir.mkdir()
+    (archive_dir / "f1.txt").write_text("hello archive line", encoding="utf-8")
+    import subprocess
+    subprocess.run(
+        ["7z", "a", "-t7z", str(tmp_path / "a.7z"), str(archive_dir / "f1.txt")],
+        check=True, capture_output=True,
+    )
+    archive_out = tmp_path / "a.extract.txt"
+    assert ws._extract_aux_text(tmp_path, tmp_path / "a.7z", archive_out) is True
+    assert "hello archive line" in archive_out.read_text(encoding="utf-8")
+
+
+def test_extract_aux_dwg_writes_note(tmp_path):
+    """C15 .dwg: catatan bahwa teks tidak diekstrak (tanpa dependensi CAD)."""
+    from app.services import workspace_service as ws
+
+    dwg = tmp_path / "x.dwg"
+    dwg.write_bytes(b"binary-cad-stub")
+    out = tmp_path / "x.extract.txt"
+    assert ws._extract_aux_text(tmp_path, dwg, out) is True
+    assert "CAD" in out.read_text(encoding="utf-8").upper()

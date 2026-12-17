@@ -511,6 +511,92 @@ def _search_files_unlocked(
     return results
 
 
+def _extract_aux_text(user_dir: Path, original: Path, extract_path: Path) -> bool:
+    """Bangun sidecar teks untuk format C13–C15 agar bisa dianalisis isinya.
+
+    - .7z/.rar/.gz : ekstrak arsip (7z) -> gabungkan teks file dalam arsip.
+    - .parquet     : baca dengan pyarrow -> tulis sebagai teks/CSV ringkas.
+    - .dwg          : CAD biner; tulis catatan bahwa isi teks tidak diekstrak
+                      (tanpa dependensi CAD tambahan).
+    Mengembalikan True bila extract_path tersedia berisi teks.
+    """
+    ext = original.suffix.lower()
+    try:
+        if ext in {".7z", ".rar", ".gz"}:
+            import shutil
+            import subprocess
+            import tempfile
+
+            exe = next((c for c in ("7z", "7za", "7zr") if shutil.which(c)), None)
+            if not exe:
+                return False
+            with tempfile.TemporaryDirectory(prefix="aux_extract_") as tmp:
+                tmp_dir = Path(tmp)
+                proc = subprocess.run(
+                    [exe, "x", "-y", "-o" + str(tmp_dir), str(original)],
+                    capture_output=True, timeout=120,
+                )
+                if proc.returncode != 0:
+                    return False
+                chunks: list[str] = []
+                total = 0
+                limit_chars = 120000
+                files = [p for p in tmp_dir.rglob("*") if p.is_file()]
+                files.sort(key=lambda p: str(p.relative_to(tmp_dir)))
+                for p in files:
+                    if total >= limit_chars:
+                        break
+                    if p.suffix.lower() in {".pdf", ".docx", ".xlsx", ".pptx", ".zip"}:
+                        continue  # format biner/kompresi tambahan: lewati untuk teks
+                    try:
+                        if p.stat().st_size > 2_000_000:
+                            continue
+                        raw = p.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    if not raw.strip():
+                        continue
+                    chunks.append(f"--- {p.relative_to(tmp_dir).as_posix()} ---\n{raw}")
+                    total += len(raw)
+                if not chunks:
+                    return False
+                extract_path.write_text("\n\n".join(chunks)[:limit_chars], encoding="utf-8")
+                return True
+        if ext == ".parquet":
+            try:
+                import pyarrow.parquet as pq
+            except Exception:
+                return False
+            try:
+                table = pq.read_table(str(original))
+            except Exception:
+                return False
+            try:
+                df = table.to_pandas()
+                view = df.head(500)
+                text = view.to_string(index=False)
+            except Exception:
+                cols = table.column_names
+                rows = table.to_pylist()
+                lines = [" | ".join(str(c) for c in cols)]
+                for row in rows[:500]:
+                    lines.append(" | ".join(str(row.get(c, "")) for c in cols))
+                text = "\n".join(lines)
+            extract_path.write_text(str(text), encoding="utf-8")
+            return True
+        if ext == ".dwg":
+            extract_path.write_text(
+                "[.dwg] File CAD binary. Analisis teks/isi otomatis tidak didukung "
+                "tanpa dependensi CAD; gunakan unduhan atau konversi ke format teks "
+                "(mis. DXF/PDF) bila perlu dianalisis.",
+                encoding="utf-8",
+            )
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def _read_file_unlocked(
     user_id: str,
     file_id: str,
@@ -539,6 +625,15 @@ def _read_file_unlocked(
 
         if ext_lower in {".jpg", ".jpeg", ".png"} and not extract_path.is_file():
             content = ""
+        elif ext_lower in {".7z", ".rar", ".gz", ".parquet", ".dwg"} and not extract_path.is_file():
+            # C13–C15: bangun sidecar teks (arsip/parquet/dwg) sebelum dibaca.
+            _extract_aux_text(user_dir, original, extract_path)
+            content = _read_workspace_text(
+                user_dir,
+                extract_path,
+                max_chars=max_chars + 1,
+                errors="replace",
+            )
         else:
             content = _read_workspace_text(
                 user_dir,
