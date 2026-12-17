@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+import re
 import secrets
 import uuid
 from datetime import datetime, timedelta
@@ -514,6 +515,61 @@ def send_telegram_message(token: str, chat_id: int, text: str):
         pass
 
 
+_TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
+
+
+def _format_for_telegram(text: str) -> str:
+    """Konversi tabel markdown menjadi blok kode monospace agar rapi di Telegram.
+
+    Telegram tidak merender tabel markdown (karakter | muncul mentah). Fungsi ini
+    mendeteksi blok baris tabel dan menampilkannya sebagai kode monospace dengan
+    kolom yang rata, sementara teks di luar tabel lolos tanpa perubahan.
+    """
+    lines = text.split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _TABLE_LINE_RE.match(line):
+            table_lines = []
+            while i < len(lines) and _TABLE_LINE_RE.match(lines[i]):
+                table_lines.append(lines[i])
+                i += 1
+            out.append(_render_table_block(table_lines))
+        else:
+            out.append(line)
+            i += 1
+    return "\n".join(out)
+
+
+def _render_table_block(rows):
+    cells = []
+    for row in rows:
+        inner = row.strip().strip("|")
+        cols = [c.strip() for c in inner.split("|")]
+        cells.append(cols)
+    if not cells:
+        return ""
+    data_rows = []
+    for cols in cells:
+        if all(set(c) <= {":", "-", " "} for c in cols):
+            continue
+        data_rows.append(cols)
+    if not data_rows:
+        return ""
+    ncols = max(len(c) for c in data_rows)
+    for cols in data_rows:
+        while len(cols) < ncols:
+            cols.append("")
+    widths = [max(len(str(r[c])) for r in data_rows) for c in range(ncols)]
+    lines_out = ["```"]
+    for cols in data_rows:
+        padded = [str(cols[c]).ljust(widths[c]) for c in range(ncols)]
+        lines_out.append(" | ".join(padded))
+    lines_out.append("```")
+    return "\n".join(lines_out)
+
+
 def _set_telegram_commands(token: str) -> None:
     """Daftarkan daftar perintah bot ke Telegram (setMyCommands).
 
@@ -963,7 +1019,7 @@ async def _send_telegram_message_checked(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json={
                     "chat_id": chat_id,
-                    "text": text[:4000],
+                    "text": _format_for_telegram(text)[:4000],
                 },
             )
 

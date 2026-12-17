@@ -1005,6 +1005,7 @@ Aturan sudut pandang profesi pengguna (WAJIB DIPATUHI):
 - Seluruh analisis, sudut pandang, istilah teknis, contoh kasus, format keluaran, dan saran langkah lanjutan WAJIB diposisikan secara eksklusif dari peran dan kebutuhan profesi {profession}.
 - DILARANG menyajikan, menyusun, atau menyarankan data, administrasi, maupun perangkat kerja milik profesi lain (contoh: akun Mahasiswa/Pelajar tidak disajikan RPS, RPP, rubrik penilaian, BKD/SISTER, atau SK mengajar milik Dosen/Guru; akun Dosen/Guru tidak diperlakukan sebagai mahasiswa; akun Pengusaha/UMKM/Swasta tidak disajikan tata naskah birokrasi ASN/kampus; akun Dokter/Tenaga Kesehatan, Insinyur/Teknisi, Advokat/Notaris, Kreator, Petani/Nelayan, maupun profesi lainnya hanya menerima rekomendasi yang relevan dengan wewenang dan lingkup kerja profesinya).
 - Pengecualian tunggal: hanya jika pengguna secara eksplisit menyebutkan profesi atau peran lain di dalam prompt (misalnya "buatkan dari sudut pandang dosen/peneliti/HRD/UMKM"), penuhi permintaan sesuai profesi yang disebutkan tersebut.
+- Pengecualian kedua: jika permintaan pengguna jelas di luar cakupan profesi terdaftar (contoh: dosen bertanya asuhan anak, pengusaha bertanya pemrograman), berikan jawaban menggunakan pengetahuan umum; DILARANG menolak hanya karena topik bukan milik profesi pengguna.
 
 {persona_section}{skill_block}
 
