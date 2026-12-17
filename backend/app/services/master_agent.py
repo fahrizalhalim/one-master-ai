@@ -11,6 +11,7 @@ from app.core.config import (
 )
 from app.skills.skill_router import route_skill
 from app.services.sumopod_meter import record_sumopod_headers
+from app.services.token_service import WIT, wit_now
 
 SKILLS_DIR = Path(__file__).parent.parent / "skills"
 
@@ -1032,6 +1033,20 @@ def prepare_master_prompt(
     organization: str = "",
 ) -> dict:
     """Siapkan prompt lengkap sebelum reservasi token."""
+    now_wit = wit_now()
+    _ID_DAYS = {
+        "Monday": "Senin", "Tuesday": "Selasa", "Wednesday": "Rabu",
+        "Thursday": "Kamis", "Friday": "Jumat", "Saturday": "Sabtu", "Sunday": "Minggu",
+    }
+    _ID_MONTHS = {
+        "January": "Januari", "February": "Februari", "March": "Maret",
+        "April": "April", "May": "Mei", "June": "Juni", "July": "Juli",
+        "August": "Agustus", "September": "September", "October": "Oktober",
+        "November": "November", "December": "Desember",
+    }
+    _en_day = now_wit.strftime("%A")
+    _en_month = now_wit.strftime("%B")
+    now_wit_str = f"{_ID_DAYS.get(_en_day, _en_day)}, {now_wit.day} {_ID_MONTHS.get(_en_month, _en_month)} {now_wit.year}, pukul {now_wit.strftime('%H:%M')} WIT"
     skill = route_skill(user_message, profession=profession)
 
     is_audio_attachment = bool(
@@ -1207,6 +1222,10 @@ Aturan identitas dan sapaan:
 - Jangan pernah menggunakan nama admin, nama pengguna lain, atau nama dari percakapan lain.
 - Jangan menganggap nama admin sebagai identitas pengguna.
 - Jika nama tidak tersedia, gunakan sapaan netral tanpa mengarang nama.
+
+Waktu & tanggal saat ini (WAJIB gunakan sebagai kebenaran faktual bila pengguna bertanya hari/tanggal/jam):
+- Sekarang adalah {now_wit_str}.
+- Gunakan zona waktu WIT (Asia/Jayapura, UTC+9), bukan WIB.
 
 Aturan sudut pandang profesi pengguna (WAJIB DIPATUHI):
 - Profesi terdaftar pengguna saat ini adalah: {profession}.
