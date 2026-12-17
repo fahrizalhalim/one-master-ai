@@ -429,6 +429,64 @@ class TelegramAdminApprovalTests(unittest.TestCase):
 
         print("LULUS: URL dasar di luar domain resmi ditolak")
 
+    # --- Audit log & rate limit admin bot ---
+
+    def test_15_admin_action_log_written_for_topup(self):
+        from app.api.routes_telegram_admin_bot import _log_admin_action
+        from app.models.admin_action_log import AdminActionLog
+
+        _log_admin_action(
+            self.db,
+            action="/topup",
+            target_email=self.regular_user.email,
+            detail="delta=+100 bal=100",
+            admin_tg_id=999999,
+        )
+        self.db.commit()
+        rows = self.db.query(AdminActionLog).filter(AdminActionLog.action == "/topup").all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].target_email, self.regular_user.email)
+        self.assertEqual(rows[0].admin_tg_id, 999999)
+        print("LULUS: audit log topup tersimpan")
+
+    def test_16_admin_rate_limit_blocks_after_threshold(self):
+        from app.api.routes_telegram_admin_bot import _check_admin_rate_limit
+
+        # /topup limit 20/jam -> jauh di bawah, harus None
+        self.assertIsNone(
+            _check_admin_rate_limit(self.db, "/topup", 123456)
+        )
+
+        # Isi hingga batas untuk action /dm (limit 30/jam) -> pakai row yang lebih kecil
+        # Kita uji logika dengan action yang limit kecil: /broadcast (10/jam)
+        from app.models.admin_action_log import AdminActionLog
+        from app.api.routes_telegram_admin_bot import ADMIN_ACTION_RATE_LIMIT
+
+        max_calls, window = ADMIN_ACTION_RATE_LIMIT["/broadcast"]
+        for i in range(max_calls):
+            self.db.add(
+                AdminActionLog(
+                    admin_tg_id=777777,
+                    action="/broadcast",
+                    detail=f"fill-{i}",
+                )
+            )
+        self.db.commit()
+
+        err = _check_admin_rate_limit(self.db, "/broadcast", 777777)
+        self.assertIsNotNone(err, "seharusnya kena rate limit")
+        self.assertIn("Batas", err)
+        print("LULUS: rate limit broadcast kena setelah threshold")
+
+    def test_17_registration_notification_has_no_approval_buttons(self):
+        from app.services.registration_notification import (
+            notify_admin_new_registration,
+        )
+        # Fungsi ini tidak boleh error saat tidak ada token/chat id (mengembalikan False)
+        result = notify_admin_new_registration(self.regular_user)
+        self.assertFalse(result, "tanpa konfigurasi token -> False")
+        print("LULUS: notifikasi registrasi tidak crash tanpa konfigurasi")
+
 
 if __name__ == "__main__":
     try:

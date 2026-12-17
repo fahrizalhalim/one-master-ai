@@ -20,6 +20,7 @@ from app.core.config import (
     OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET,
     OMAI_TELEGRAM_BOT_TOKEN,
 )
+from app.models.admin_action_log import AdminActionLog  # noqa: F401
 from app.models.database import get_db
 from app.models.subscription import (
     SubscriptionPlan,
@@ -53,6 +54,35 @@ HELP_TEXT = (
     "• `/stats` — Ringkasan metrik user, saldo & pemakaian token\n"
     "• `/health` — Cek status database, disk & token bot"
 )
+
+
+ADMIN_BOT_COMMANDS = [
+    {"command": "start", "description": "Mulai & tampilkan bantuan"},
+    {"command": "help", "description": "Daftar perintah admin"},
+    {"command": "stats", "description": "Ringkasan statistik user & token"},
+    {"command": "health", "description": "Cek status database, disk & bot"},
+    {"command": "users_tg", "description": "Daftar user terhubung Telegram"},
+    {"command": "cek_user", "description": "Detail akun, paket & saldo token"},
+    {"command": "topup", "description": "Tambah/kurangi saldo token"},
+    {"command": "set_paket", "description": "Aktifkan paket langganan"},
+    {"command": "expiring", "description": "Langganan yang akan habis"},
+    {"command": "broadcast", "description": "Kirim pesan ke semua user Telegram"},
+    {"command": "dm", "description": "Kirim pesan privat ke 1 user"},
+]
+
+
+def _set_admin_commands(token: str) -> None:
+    """Daftarkan perintah di menu otomatis Telegram (best-effort)."""
+    if not token:
+        return
+    try:
+        httpx.post(
+            f"https://api.telegram.org/bot{token}/setMyCommands",
+            json={"commands": ADMIN_BOT_COMMANDS},
+            timeout=10.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Gagal setMyCommands admin bot: %s", exc)
 
 
 def _now_wit_naive() -> datetime:
@@ -112,6 +142,64 @@ def _get_or_create_wallet(db: Session, user_id: str) -> TokenWallet:
     return wallet
 
 
+def _log_admin_action(
+    db: Session,
+    action: str,
+    target_email: str | None = None,
+    detail: str = "",
+    admin_user_id: str | None = None,
+    admin_tg_id: int | None = None,
+) -> None:
+    """Catat aksi administrasi ke audit log (best-effort; tidak memblokir respons)."""
+    try:
+        db.add(
+            AdminActionLog(
+                admin_user_id=admin_user_id,
+                admin_tg_id=admin_tg_id,
+                action=action,
+                target_email=(target_email or None),
+                detail=detail[:2000],
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        # Gagal audit tidak boleh membatalkan aksi admin utama.
+        db.rollback()
+        logger.warning("Gagal menulis audit log aksi=%s: %s", action, exc)
+
+
+ADMIN_ACTION_RATE_LIMIT = {
+    # action: (max_sebelum_window, window_detik)
+    "/broadcast": (10, 3600),
+    "/topup": (20, 3600),
+    "/set_paket": (20, 3600),
+    "/dm": (30, 3600),
+}
+
+
+def _check_admin_rate_limit(db: Session, action: str, admin_tg_id: int) -> str | None:
+    """Return pesan error batas rate limit, atau None jika masih boleh."""
+    limit = ADMIN_ACTION_RATE_LIMIT.get(action)
+    if not limit:
+        return None
+    max_calls, window = limit
+    cutoff = datetime.utcnow() - timedelta(seconds=window)
+    count = (
+        db.query(func.count(AdminActionLog.id))
+        .filter(
+            AdminActionLog.action == action,
+            AdminActionLog.admin_tg_id == admin_tg_id,
+            AdminActionLog.created_at >= cutoff,
+        )
+        .scalar()
+        or 0
+    )
+    if count >= max_calls:
+        return f"⏳ Batas {action}/{window} detik tercapai ({count}/{max_calls}). Coba beberapa saat lagi."
+    return None
+
+
 @router.post("/webhook")
 async def telegram_admin_webhook(
     request: Request,
@@ -153,6 +241,7 @@ async def telegram_admin_webhook(
     arg_str = parts[1].strip() if len(parts) > 1 else ""
 
     if cmd in {"/start", "/help"}:
+        _set_admin_commands(OMAI_ADMIN_TELEGRAM_BOT_TOKEN)
         await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), HELP_TEXT)
         return {"ok": True}
 
@@ -193,6 +282,11 @@ async def telegram_admin_webhook(
             )
             return {"ok": True}
 
+        rate_err = _check_admin_rate_limit(db, "/broadcast", tg_user_id)
+        if rate_err:
+            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
+            return {"ok": True}
+
         links = (
             db.query(TelegramCentralLink)
             .filter(
@@ -230,6 +324,13 @@ async def telegram_admin_webhook(
                 failed += 1
             await asyncio.sleep(0.05)
 
+        _log_admin_action(
+            db,
+            action="/broadcast",
+            detail=f"target={len(links)} sent={sent} failed={failed} msg={arg_str[:200]}",
+            admin_tg_id=tg_user_id,
+        )
+
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
             int(chat_id),
@@ -238,6 +339,13 @@ async def telegram_admin_webhook(
         return {"ok": True}
 
     if cmd in {"/dm", "/pesan"}:
+        if _check_admin_rate_limit(db, "/dm", tg_user_id):
+            await _tg_send(
+                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
+                int(chat_id),
+                _check_admin_rate_limit(db, "/dm", tg_user_id),
+            )
+            return {"ok": True}
         dm_parts = arg_str.split(None, 1)
         if len(dm_parts) < 2:
             await _tg_send(
@@ -280,6 +388,13 @@ async def telegram_admin_webhook(
             OMAI_TELEGRAM_BOT_TOKEN,
             target_tg_id,
             f"✉️ Pesan dari Admin ONE MASTER AI\n\n{dm_text}",
+        )
+        _log_admin_action(
+            db,
+            action="/dm",
+            target_email=None if target_key.isdigit() else target_key,
+            detail=f"target_tg={target_tg_id} ok={ok} msg={dm_text[:200]}",
+            admin_tg_id=tg_user_id,
         )
         if ok:
             await _tg_send(
@@ -359,6 +474,13 @@ async def telegram_admin_webhook(
         return {"ok": True}
 
     if cmd == "/topup":
+        if _check_admin_rate_limit(db, "/topup", tg_user_id):
+            await _tg_send(
+                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
+                int(chat_id),
+                _check_admin_rate_limit(db, "/topup", tg_user_id),
+            )
+            return {"ok": True}
         t_parts = arg_str.split()
         if len(t_parts) < 2:
             await _tg_send(
@@ -421,6 +543,14 @@ async def telegram_admin_webhook(
         db.add(tx)
         db.commit()
 
+        _log_admin_action(
+            db,
+            action="/topup",
+            target_email=u.email,
+            detail=f"delta={delta:+d} bal={new_bal:,}",
+            admin_tg_id=tg_user_id,
+        )
+
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
             int(chat_id),
@@ -438,6 +568,13 @@ async def telegram_admin_webhook(
             )
             return {"ok": True}
 
+        if _check_admin_rate_limit(db, "/set_paket", tg_user_id):
+            await _tg_send(
+                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
+                int(chat_id),
+                _check_admin_rate_limit(db, "/set_paket", tg_user_id),
+            )
+            return {"ok": True}
         target_email, plan_code = p_parts[0].strip(), p_parts[1].strip().lower()
         u = db.query(User).filter(func.lower(User.email) == target_email.lower()).first()
         if not u:
@@ -498,6 +635,13 @@ async def telegram_admin_webhook(
             )
 
         db.commit()
+        _log_admin_action(
+            db,
+            action="/set_paket",
+            target_email=u.email,
+            detail=f"plan={plan.code} durasi={duration}d hari bonus={bonus_tokens} bal={new_bal}",
+            admin_tg_id=tg_user_id,
+        )
         bal_line = f"\n• Saldo top-up baru: {new_bal:,}" if new_bal is not None else ""
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,

@@ -15,6 +15,7 @@ from app.api.routes_telegram_central import router as telegram_central_router
 from app.api.routes_telegram_admin_bot import router as telegram_admin_bot_router
 from app.api.routes_telegram import router as telegram_router
 from app.core.config import APP_NAME, APP_VERSION, API_DOCS_PUBLIC
+from app.models.admin_action_log import AdminActionLog  # noqa: F401
 from app.models.conversation import Conversation, Message  # noqa: F401
 from app.models.database import Base, engine
 from app.models.subscription import (  # noqa: F401
