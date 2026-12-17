@@ -33,6 +33,7 @@ from app.services.llm_router import get_llm_router_status
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
 from app.models.subscription import SubscriptionPlan, TokenWallet, TokenTransaction, UserSubscription
+from app.models.topup import TopUpRequest
 from app.models.user import User
 from app.models.telegram_central_update import TelegramCentralUpdate
 from app.models.telegram_central_link import TelegramCentralLink
@@ -2356,16 +2357,224 @@ def admin_monitoring_health_check(
     }
 
 
+# ============================================================================
+# PREFERENSI NOTIFIKASI @OMAI_Notif_Bot (penyimpanan JSON sederhana)
+# ============================================================================
+from pathlib import Path
+import json
+
+
+_NOTIF_PREFS_PATH = Path("/app/storage/notif_prefs.json")
+
+_NOTIF_DEFAULT_CATEGORIES = {
+    "registration": True,
+    "topup": True,
+    "system_alert": True,
+    "quota_alert": True,
+    "daily_digest": True,
+}
+
+
+def _load_notif_prefs() -> dict:
+    try:
+        if _NOTIF_PREFS_PATH.exists():
+            data = json.loads(_NOTIF_PREFS_PATH.read_text("utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_notif_prefs(prefs: dict) -> None:
+    try:
+        _NOTIF_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _NOTIF_PREFS_PATH.write_text(json.dumps(prefs, ensure_ascii=False), "utf-8")
+    except Exception:
+        pass
+
+
+def _get_notif_prefs(chat_id: str) -> dict:
+    prefs = _load_notif_prefs()
+    user_prefs = prefs.get(str(chat_id))
+    if not isinstance(user_prefs, dict):
+        user_prefs = dict(_NOTIF_DEFAULT_CATEGORIES)
+    for k, v in _NOTIF_DEFAULT_CATEGORIES.items():
+        user_prefs.setdefault(k, v)
+    return user_prefs
+
+
+def _is_notif_enabled(chat_id: str, category: str) -> bool:
+    return _get_notif_prefs(chat_id).get(category, True)
+
+
+def _toggle_notif(chat_id: str, category: str) -> bool:
+    prefs = _load_notif_prefs()
+    user_prefs = prefs.setdefault(str(chat_id), dict(_NOTIF_DEFAULT_CATEGORIES))
+    current = bool(user_prefs.get(category, True))
+    user_prefs[category] = not current
+    _save_notif_prefs(prefs)
+    return not current
+
+
+def _send_notif_to_admins(client, text: str, category: str = "system_alert") -> int:
+    """Kirim notifikasi ke semua admin chat yang mengaktifkan kategori."""
+    sent = 0
+    prefs_all = _load_notif_prefs()
+    for chat_id_str, user_prefs in prefs_all.items():
+        if not isinstance(user_prefs, dict):
+            continue
+        if not user_prefs.get(category, True):
+            continue
+        try:
+            r = client.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={
+                    "chat_id": int(chat_id_str),
+                    "text": text[:3900],
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=10.0,
+            )
+            if r.status_code == 200 and r.json().get("ok"):
+                sent += 1
+        except Exception:
+            continue
+    return sent
+
+
+# ============================================================================
+# INTERNAL ALERT FUNCTIONS
+# ============================================================================
+
+def _get_or_create_wallet_notif(db, user_id: str) -> TokenWallet:
+    wallet = db.query(TokenWallet).filter(TokenWallet.user_id == user_id).first()
+    if not wallet:
+        wallet = TokenWallet(
+            user_id=user_id,
+            topup_balance=0,
+            updated_at=wit_now().replace(tzinfo=None),
+        )
+        db.add(wallet)
+        db.flush()
+    return wallet
+
+
+def _check_low_balance_alert(db) -> str:
+    """Cek user dengan saldo token rendah (< 5000) atau utang."""
+    try:
+        rows = (
+            db.query(User, TokenWallet)
+            .join(TokenWallet, TokenWallet.user_id == User.id)
+            .filter(TokenWallet.topup_balance < 5000)
+            .order_by(TokenWallet.topup_balance.asc())
+            .limit(20)
+            .all()
+        )
+        if not rows:
+            return "✅ Tidak ada user dengan saldo token rendah."
+        lines = ["⚠️ <b>PERINGATAN SALDO TOKEN RENDAH</b>\n"]
+        for u, w in rows:
+            bal = int(w.topup_balance or 0)
+            status = "UTANG" if bal < 0 else "RENDAH"
+            lines.append(f"• {u.email} | {bal:,} token ({status})")
+        return "\n".join(lines)
+    except Exception as exc:
+        return f"⚠️ Gagal cek saldo rendah: {exc}"
+
+
+def _check_system_health() -> str:
+    """Cek kesehatan sistem: DB, disk, LLM router."""
+    try:
+        from sqlalchemy import text as sa_text
+        from app.core.config import DATABASE_URL
+        import psycopg
+        db_ok = True
+        try:
+            if psycopg:
+                c = psycopg.connect(DATABASE_URL, connect_timeout=3)
+                c.execute("SELECT 1")
+                c.close()
+        except Exception:
+            db_ok = False
+
+        disk_ok = True
+        free_gb = 0
+        used_pct = 0
+        try:
+            import shutil
+            disk = shutil.disk_usage("/")
+            used_pct = (disk.used / disk.total) * 100 if disk.total else 0
+            free_gb = disk.free / (1024**3)
+            if used_pct > 90:
+                disk_ok = False
+        except Exception:
+            disk_ok = False
+
+        from app.services.llm_router import get_llm_router_status
+        router_st = get_llm_router_status()
+        any_cooldown = any(
+            bool(router_st.get(k, {}).get("cooldown"))
+            for k in ("openrouter", "groq", "sumopod_fallback")
+        )
+
+        lines = ["🩺 <b>ALERT KESEHATAN SISTEM</b>\n"]
+        lines.append(f"• Database: {'OK' if db_ok else 'ERROR'}")
+        lines.append(f"• Disk: {used_pct:.1f}% terpakai ({free_gb:.1f} GB bebas) {'⚠' if not disk_ok else ''}")
+        lines.append(f"• LLM Router: {'Normal' if not any_cooldown else 'Cooldown Aktif'}")
+        lines.append(f"• Overall: {'SEHAT' if db_ok and disk_ok and not any_cooldown else 'PERLU PERHATIAN'}")
+        return "\n".join(lines)
+    except Exception as exc:
+        return f"⚠️ Gagal cek kesehatan sistem: {exc}"
+
+
+def _daily_digest(db) -> str:
+    """Ringkasan harian: user baru, top-up, token pakai."""
+    try:
+        from datetime import datetime, timezone
+        from sqlalchemy import func
+        now = datetime.now(timezone.utc)
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        new_users = db.query(func.count(User.id)).filter(User.created_at >= today_start).scalar() or 0
+        pending_topup = db.query(func.count(TopUpRequest.id)).filter(TopUpRequest.status == "pending").scalar() or 0
+        total_users = db.query(func.count(User.id)).scalar() or 0
+        active_subs = (
+            db.query(func.count(UserSubscription.id))
+            .filter(
+                UserSubscription.status == "active",
+                UserSubscription.current_period_end > now,
+            )
+            .scalar()
+            or 0
+        )
+        total_wallet = db.query(func.coalesce(func.sum(TokenWallet.topup_balance), 0)).scalar() or 0
+
+        lines = ["📊 <b>RINGKASAN HARIAN OM.AI</b>\n"]
+        lines.append(f"• Tanggal: {now.strftime('%d-%m-%Y')}")
+        lines.append(f"• User baru hari ini: {int(new_users)}")
+        lines.append(f"• Total user: {int(total_users)}")
+        lines.append(f"• Langganan aktif: {int(active_subs)}")
+        lines.append(f"• Top-up menunggu: {int(pending_topup)}")
+        lines.append(f"• Total saldo wallet: {int(total_wallet):,} token")
+        return "\n".join(lines)
+    except Exception as exc:
+        return f"⚠️ Gagal buat ringkasan harian: {exc}"
+
 @router.post("/notif-telegram-webhook")
 async def omai_notif_telegram_webhook(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Webhook resmi OMAI Notifikasi (@OMAI_Notif_Bot) untuk persetujuan akun baru & perintah /pending."""
+    """Webhook resmi OMAI Notifikasi (@OMAI_Notif_Bot) untuk alert sistem & top-up."""
     import html
     import os
     import secrets
+    import uuid
     import httpx
+    from pathlib import Path
+    import json
     from app.services.registration_notification import build_registration_review_markup
 
     expected_secret = (os.getenv("NOTIF_TELEGRAM_WEBHOOK_SECRET") or "").strip()
@@ -2399,7 +2608,7 @@ async def omai_notif_telegram_webhook(
         except Exception:
             return {"ok": False}
 
-    # 1. Tangani klik tombol inline Terima / Tolak akun baru
+    # 1. Tangani klik tombol inline (omai_reg:*, omai_tu:*, notif_toggle:*)
     cb = payload.get("callback_query")
     if isinstance(cb, dict):
         cb_id = str(cb.get("id") or "")
@@ -2418,6 +2627,97 @@ async def omai_notif_telegram_webhook(
                 })
                 return {"ok": True, "unauthorized": True}
 
+            # --- omai_tu:approve/reject <topup_id> ---
+            if cb_data.startswith("omai_tu:"):
+                parts = cb_data.split(":", 2)
+                action = parts[1] if len(parts) > 1 else ""
+                target_id = parts[2].strip() if len(parts) > 2 else ""
+
+                if action not in {"approve", "reject"} or not target_id:
+                    await _tg_call(client, "answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": "Format aksi top-up tidak valid.",
+                        "show_alert": True,
+                    })
+                    return {"ok": True, "invalid_action": True}
+
+                trx = db.get(TopUpRequest, target_id)
+                ts_wit = wit_now().strftime("%d-%m-%Y %H:%M:%S WIT")
+                if trx is None:
+                    alert_text = "⚠️ Permintaan top-up tidak ditemukan."
+                    status_banner = f"\n\n⚠️ <b>TIDAK DITEMUKAN</b> ({ts_wit})"
+                elif trx.status != "pending":
+                    alert_text = f"ℹ️ Top-up sudah berstatus {trx.status}."
+                    status_banner = f"\n\nℹ️ <b>SUDAH {trx.status.upper()}</b> ({ts_wit})"
+                else:
+                    u = db.get(User, trx.user_id)
+                    wallet = _get_or_create_wallet_notif(db, trx.user_id)
+                    if action == "approve":
+                        new_bal = int(wallet.topup_balance or 0) + int(trx.token_amount)
+                        wallet.topup_balance = new_bal
+                        wallet.updated_at = wit_now().replace(tzinfo=None)
+                        trx.status = "approved"
+                        trx.reviewed_by = sender_id or None
+                        trx.reviewed_at = wit_now()
+                        db.add(TokenTransaction(
+                            id=str(uuid.uuid4()),
+                            user_id=trx.user_id,
+                            transaction_type="admin_topup",
+                            amount=int(trx.token_amount),
+                            balance_after=new_bal,
+                            reference=f"notif_bot_{sender_id}",
+                            description=f"Setujui top-up via @OMAI_Notif_Bot ({trx.token_amount:,} token)",
+                            created_at=wit_now(),
+                        ))
+                        db.commit()
+                        alert_text = f"✅ Top-up disetujui: {trx.token_amount:,} token untuk {trx.user_email}."
+                        status_banner = f"\n\n✅ <b>DISETUJUI</b> ({ts_wit})"
+                    else:
+                        trx.status = "rejected"
+                        trx.reviewed_by = sender_id or None
+                        trx.reviewed_at = wit_now()
+                        db.commit()
+                        alert_text = f"❌ Top-up ditolak untuk {trx.user_email}."
+                        status_banner = f"\n\n❌ <b>DITOLAK</b> ({ts_wit})"
+
+                    await _tg_call(client, "answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": alert_text,
+                        "show_alert": True,
+                    })
+
+                    if chat_id and message_id:
+                        orig_text = str(msg.get("text") or "")
+                        updated_text = orig_text.replace("⏳ MENUNGGU PERS ETUJUAN", "").rstrip() + status_banner
+                        await _tg_call(client, "editMessageText", {
+                            "chat_id": int(chat_id),
+                            "message_id": message_id,
+                            "text": updated_text[:3900],
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        })
+                    return {"ok": True, "action": action, "topup_id": target_id}
+
+            # --- notif_toggle:<category> ---
+            if cb_data.startswith("notif_toggle:"):
+                category = cb_data.split(":", 1)[1]
+                if category not in _NOTIF_DEFAULT_CATEGORIES:
+                    await _tg_call(client, "answerCallbackQuery", {
+                        "callback_query_id": cb_id,
+                        "text": "Kategori notifikasi tidak valid.",
+                        "show_alert": True,
+                    })
+                    return {"ok": True, "invalid_category": True}
+                new_val = _toggle_notif(chat_id, category)
+                status_text = "NYALA" if new_val else "MATI"
+                await _tg_call(client, "answerCallbackQuery", {
+                    "callback_query_id": cb_id,
+                    "text": f"Notifikasi {category}: {status_text}",
+                    "show_alert": True,
+                })
+                return {"ok": True, "category": category, "enabled": new_val}
+
+            # --- omai_reg:approve/reject <user_id> (legacy) ---
             if cb_data.startswith("omai_reg:"):
                 parts = cb_data.split(":", 2)
                 action = parts[1] if len(parts) > 1 else ""
@@ -2466,7 +2766,7 @@ async def omai_notif_telegram_webhook(
 
                 if chat_id and message_id:
                     orig_text = str(msg.get("text") or "")
-                    updated_text = orig_text.replace("⏳ MENUNGGU PERSETUJUAN", "").rstrip() + status_banner
+                    updated_text = orig_text.replace("⏳ MENUNGGU PERS ETUJUAN", "").rstrip() + status_banner
                     await _tg_call(client, "editMessageText", {
                         "chat_id": int(chat_id),
                         "message_id": message_id,
@@ -2476,60 +2776,237 @@ async def omai_notif_telegram_webhook(
                     })
                 return {"ok": True, "action": action, "user_id": target_uid}
 
-    # 2. Tangani perintah /start, /help, dan /pending dari Admin
+        return {"ok": True}
+
+    # 2. Tangani perintah dari Admin
     message = payload.get("message")
     if isinstance(message, dict):
         chat_id = str((message.get("chat") or {}).get("id") or "")
         sender_id = str((message.get("from") or {}).get("id") or "")
         text_cmd = str(message.get("text") or "").strip()
 
-        if sender_id in allowed_admins or chat_id in allowed_admins:
-            async with httpx.AsyncClient(timeout=15) as client:
-                if text_cmd.startswith("/pending"):
-                    pendings = (
-                        db.query(User)
-                        .filter(User.status == "pending")
-                        .order_by(User.created_at.asc())
-                        .limit(10)
-                        .all()
-                    )
-                    if not pendings:
-                        await _tg_call(client, "sendMessage", {
-                            "chat_id": int(chat_id),
-                            "text": "✅ Tidak ada permohonan akun baru yang menunggu persetujuan saat ini.",
-                        })
-                    else:
-                        for u in pendings:
-                            ts_reg = u.created_at.strftime("%d-%m-%Y %H:%M UTC") if u.created_at else "-"
-                            card = (
-                                "🆕 <b>PERMOHONAN AKUN BARU OM AI</b>\n\n"
-                                f"<b>Nama:</b> {html.escape(u.full_name or '-')}\n"
-                                f"<b>Email:</b> {html.escape(u.email or '-')}\n"
-                                f"<b>Profesi:</b> {html.escape(u.profession or '-')}\n"
-                                f"<b>Instansi:</b> {html.escape(u.organization or '-')}\n"
-                                f"<b>Daftar:</b> {ts_reg}\n"
-                                f"<b>ID:</b> <code>{html.escape(str(u.id))}</code>\n"
-                                "<b>Status:</b> ⏳ MENUNGGU PERSETUJUAN"
-                            )
-                            await _tg_call(client, "sendMessage", {
-                                "chat_id": int(chat_id),
-                                "text": card,
-                                "parse_mode": "HTML",
-                                "reply_markup": build_registration_review_markup(str(u.id)),
-                            })
-                    return {"ok": True, "command": "pending", "count": len(pendings)}
+        # /start dan /help tersedia untuk siapa saja; perintah lain hanya admin.
+        is_admin_here = sender_id in allowed_admins or chat_id in allowed_admins
 
-                if text_cmd.startswith("/start") or text_cmd.startswith("/help"):
+        async with httpx.AsyncClient(timeout=15) as client:
+            # --- /start, /help ---
+            if text_cmd.startswith("/start") or text_cmd.startswith("/help"):
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": (
+                        "🔔 <b>OMAI Notifikasi Aktif</b>\n\n"
+                        "Bot ini mengirim alert sistem, peringatan kuota LLM, saldo token rendah, "
+                        "dan permintaan top-up yang menunggu persetujuan.\n\n"
+                        "Perintah admin:\n"
+                        "• /topup_pending — Daftar top-up menunggu (setujui/tolak)\n"
+                        "• /lowbalance — Peringatan saldo token rendah\n"
+                        "• /syshealth — Cek kesehatan sistem\n"
+                        "• /digest — Ringkasan harian\n"
+                        "• /notif_status — Lihat preferensi notifikasi\n"
+                        "• /notif_toggle &lt;kategori&gt; — Nyalakan/matikan kategori\n"
+                        "• /notify &lt;email&gt; &lt;pesan&gt; — Kirim notifikasi ke user\n"
+                        "• /legacy_pending — Akun legacy yang menunggu persetujuan\n"
+                    ),
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "help"}
+
+            if not is_admin_here:
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": "⛔ Akses ditolak: hanya Administrator OMAI yang boleh menggunakan perintah ini.",
+                })
+                return {"ok": True, "command": "unauthorized"}
+
+            # --- /topup_pending ---
+            if text_cmd.startswith("/topup_pending"):
+                pendings = (
+                    db.query(TopUpRequest, User)
+                    .join(User, User.id == TopUpRequest.user_id)
+                    .filter(TopUpRequest.status == "pending")
+                    .order_by(TopUpRequest.created_at.asc())
+                    .limit(20)
+                    .all()
+                )
+                if not pendings:
                     await _tg_call(client, "sendMessage", {
                         "chat_id": int(chat_id),
-                        "text": (
-                            "🔔 <b>OMAI Notifikasi Aktif</b>\n\n"
-                            "Bot ini mengirim alert sistem, peringatan kuota LLM, dan permohonan akun baru.\n"
-                            "Perintah admin:\n"
-                            "• /pending — Tampilkan daftar akun baru yang menunggu persetujuan."
-                        ),
-                        "parse_mode": "HTML",
+                        "text": "✅ Tidak ada permintaan top-up yang menunggu persetujuan.",
                     })
-                    return {"ok": True, "command": "help"}
+                    return {"ok": True, "command": "topup_pending", "count": 0}
+                for trx, u in pendings:
+                    card = (
+                        "💰 <b>PERMINTAAN TOP-UP OM.AI</b>\n\n"
+                        f"• User: {u.email}\n"
+                        f"• Jumlah: {int(trx.token_amount):,} token\n"
+                        f"• Pembayaran: Rp {int(trx.amount_idr):,}\n"
+                        f"• Metode: {trx.payment_method}\n"
+                        f"• Diajukan: {trx.created_at.strftime('%d-%m-%Y %H:%M UTC') if trx.created_at else '-'}\n"
+                        f"• ID: <code>{trx.id}</code>\n"
+                        "<b>Status:</b> ⏳ MENUNGGU PERS ETUJUAN"
+                    )
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": card,
+                        "parse_mode": "HTML",
+                        "reply_markup": {
+                            "inline_keyboard": [[
+                                {"text": "✅ Setujui", "callback_data": f"omai_tu:approve:{trx.id}"},
+                                {"text": "❌ Tolak", "callback_data": f"omai_tu:reject:{trx.id}"},
+                            ]]
+                        },
+                    })
+                return {"ok": True, "command": "topup_pending", "count": len(pendings)}
+
+            # --- /lowbalance ---
+            if text_cmd.startswith("/lowbalance"):
+                result = _check_low_balance_alert(db)
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": result,
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "lowbalance"}
+
+            # --- /syshealth ---
+            if text_cmd.startswith("/syshealth"):
+                result = _check_system_health()
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": result,
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "syshealth"}
+
+            # --- /digest ---
+            if text_cmd.startswith("/digest"):
+                result = _daily_digest(db)
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": result,
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "digest"}
+
+            # --- /notif_status ---
+            if text_cmd.startswith("/notif_status"):
+                prefs = _get_notif_prefs(chat_id)
+                lines = ["🔔 <b>PREFERENSI NOTIFIKASI</b>\n"]
+                for cat, enabled in prefs.items():
+                    icon = "✅" if enabled else "❌"
+                    lines.append(f"{icon} {cat}")
+                lines.append("\nGunakan /notif_toggle <kategori> untuk mengubah.")
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": "\n".join(lines),
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "notif_status"}
+
+            # --- /notif_toggle <category> ---
+            if text_cmd.startswith("/notif_toggle"):
+                parts = text_cmd.split(None, 1)
+                if len(parts) < 2:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": "Format: /notif_toggle <kategori>\nKategori: registration, topup, system_alert, quota_alert, daily_digest",
+                    })
+                    return {"ok": True, "command": "notif_toggle", "error": "missing_category"}
+                category = parts[1].strip().lower()
+                if category not in _NOTIF_DEFAULT_CATEGORIES:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": f"Kategori '{category}' tidak valid. Pilihan: {', '.join(_NOTIF_DEFAULT_CATEGORIES.keys())}",
+                    })
+                    return {"ok": True, "command": "notif_toggle", "error": "invalid_category"}
+                new_val = _toggle_notif(chat_id, category)
+                status_text = "NYALA ✅" if new_val else "MATI ❌"
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": f"Notifikasi <b>{category}</b> sekarang {status_text}.",
+                    "parse_mode": "HTML",
+                })
+                return {"ok": True, "command": "notif_toggle", "category": category, "enabled": new_val}
+
+            # --- /notify <email> <pesan> ---
+            if text_cmd.startswith("/notify"):
+                parts = text_cmd.split(None, 2)
+                if len(parts) < 3:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": "Format: /notify <email> <pesan>",
+                    })
+                    return {"ok": True, "command": "notify", "error": "missing_args"}
+                target_email = parts[1].strip()
+                notify_text = parts[2].strip()
+                u = db.query(User).filter(func.lower(User.email) == target_email.lower()).first()
+                if not u:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": f"❌ User '{target_email}' tidak ditemukan.",
+                    })
+                    return {"ok": True, "command": "notify", "error": "user_not_found"}
+                # Cari link Telegram user
+                tg_link = (
+                    db.query(TelegramCentralLink)
+                    .filter(TelegramCentralLink.user_id == u.id)
+                    .filter(TelegramCentralLink.is_active.is_(True))
+                    .first()
+                )
+                if not tg_link or not tg_link.telegram_user_id:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": f"❌ User {target_email} belum terhubung ke bot Telegram utama.",
+                    })
+                    return {"ok": True, "command": "notify", "error": "no_telegram_link"}
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(tg_link.telegram_user_id),
+                    "text": (
+                        f"📢 <b>Notifikasi dari Admin OM.AI</b>\n\n{html.escape(notify_text)}"
+                    ),
+                    "parse_mode": "HTML",
+                })
+                await _tg_call(client, "sendMessage", {
+                    "chat_id": int(chat_id),
+                    "text": f"✅ Notifikasi terkirim ke {target_email} (Telegram ID: {tg_link.telegram_user_id}).",
+                })
+                return {"ok": True, "command": "notify", "target": target_email}
+
+            # --- /legacy_pending (hanya akun legacy status pending) ---
+            if text_cmd.startswith("/legacy_pending"):
+                pendings = (
+                    db.query(User)
+                    .filter(User.status == "pending")
+                    .order_by(User.created_at.asc())
+                    .limit(10)
+                    .all()
+                )
+                if not pendings:
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": "✅ Tidak ada akun legacy yang menunggu persetujuan.",
+                    })
+                    return {"ok": True, "command": "legacy_pending", "count": 0}
+                for u in pendings:
+                    ts_reg = u.created_at.strftime("%d-%m-%Y %H:%M UTC") if u.created_at else "-"
+                    card = (
+                        "🆕 <b>AKUN LEGACY MENUNGGU PERS ETUJUAN</b>\n\n"
+                        f"<b>Nama:</b> {html.escape(u.full_name or '-')}\n"
+                        f"<b>Email:</b> {html.escape(u.email or '-')}\n"
+                        f"<b>Profesi:</b> {html.escape(u.profession or '-')}\n"
+                        f"<b>Instansi:</b> {html.escape(u.organization or '-')}\n"
+                        f"<b>Daftar:</b> {ts_reg}\n"
+                        f"<b>ID:</b> <code>{html.escape(str(u.id))}</code>\n"
+                        "<b>Status:</b> ⏳ MENUNGGU PERS ETUJUAN"
+                    )
+                    await _tg_call(client, "sendMessage", {
+                        "chat_id": int(chat_id),
+                        "text": card,
+                        "parse_mode": "HTML",
+                        "reply_markup": build_registration_review_markup(str(u.id)),
+                    })
+                return {"ok": True, "command": "legacy_pending", "count": len(pendings)}
+
+        return {"ok": True}
 
     return {"ok": True}

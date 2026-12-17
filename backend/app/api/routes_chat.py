@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Literal
 from app.core.config import GROQ_API_KEY
@@ -371,6 +372,111 @@ def chat(
 ):
     return _chat_impl(data, current_user, db)
 
+
+@router.post("/chat/stream")
+async def chat_stream(
+    data: ChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Streaming jawaban chat via SSE (text/event-stream). Setiap chunk: data: {...}\n\n."""
+    import json as _json
+
+    from app.services.master_agent import master_agent_stream, prepare_master_prompt
+    from app.services.token_service import reserve_tokens, complete_reservation
+    from app.services.knowledge_rag_service import build_user_persona_prompt_block
+
+    if current_user.status != "active":
+        raise HTTPException(status_code=403, detail="Akun Anda belum disetujui admin.")
+
+    if data.conversation_id:
+        conv = _get_own_conversation(db, data.conversation_id, current_user)
+    else:
+        conv = Conversation(user_id=current_user.id, title=data.message[:80])
+        db.add(conv)
+        db.flush()
+
+    _save_message(db, conv.id, "user", data.message)
+
+    history = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv.id)
+        .order_by(Message.id.asc())
+        .all()
+    )
+    history_text = _build_bounded_conversation_history(
+        history, has_file=bool(data.file_id), document_mode=False
+    )
+    persona_block = build_user_persona_prompt_block(str(current_user.id))
+    prepared = prepare_master_prompt(
+        user_message=data.message,
+        profession=current_user.profession or "umum",
+        full_name=current_user.full_name or "",
+        history_text=history_text,
+        file_text="",
+        user_role=current_user.role or "user",
+        document_mode=False,
+        persona_block=persona_block,
+        organization=current_user.organization or "",
+    )
+    estimated_prompt_tokens = max(1, (len(prepared["prompt"]) + 2) // 3)
+    requested_output_tokens = 8192
+    estimated_tokens = estimated_prompt_tokens + requested_output_tokens
+    reservation = reserve_tokens(
+        db=db,
+        user=current_user,
+        estimated_tokens=estimated_tokens,
+        estimated_prompt_tokens=estimated_prompt_tokens,
+        requested_output_tokens=requested_output_tokens,
+        reference=f"chatstream:{current_user.id}",
+        description="Chat aplikasi ONE MASTER AI (stream)",
+    )
+
+    async def _gen():
+        meta = None
+        try:
+            async for piece in master_agent_stream(
+                user_message=data.message,
+                profession=current_user.profession or "umum",
+                history_text=history_text,
+                file_text="",
+                prepared=prepared,
+                model_id="default",
+                document_mode=False,
+                max_output_tokens=requested_output_tokens,
+                image_data_url=None,
+                image_data_urls=None,
+            ):
+                if isinstance(piece, dict) and piece.get("__meta__"):
+                    meta = piece
+                    continue
+                yield f"data: {_json.dumps({'delta': piece}, ensure_ascii=False)}\n\n"
+            answer = (meta or {}).get("answer", "")
+            yield f"data: {_json.dumps({'done': True, 'answer': answer, 'provider': (meta or {}).get('provider', 'unknown'), 'model': (meta or {}).get('model', '')}, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            yield f"data: {_json.dumps({'error': str(exc)[:400]}, ensure_ascii=False)}\n\n"
+        finally:
+            if reservation is not None:
+                try:
+                    complete_reservation(
+                        db,
+                        reservation.id,
+                        actual_tokens=(meta or {}).get("total_tokens", estimated_tokens),
+                        prompt_tokens=(meta or {}).get("prompt_tokens", estimated_prompt_tokens),
+                        completion_tokens=(meta or {}).get("completion_tokens", requested_output_tokens),
+                    )
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 # === NUMBERED_OPTION_RESOLUTION_HELPER ===
 _WS_RE = re.compile(r"\s+")

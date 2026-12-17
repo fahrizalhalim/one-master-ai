@@ -14,7 +14,7 @@ import { RagPersonaSidebarPanel, TelegramSyncBadge } from "@/app/phase-workspace
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
-type Message = { role: "user" | "assistant"; content: string; skill?: string; actions?: ChatAction[] };
+type Message = { role: "user" | "assistant"; content: string; skill?: string; actions?: ChatAction[]; __streaming?: boolean };
 
 const PACKAGE_DISPLAY: Record<string, { icon: string; name: string }> = {
   starter: { icon: "🎓", name: "Starter" },
@@ -494,48 +494,119 @@ export default function Home() {
     setBusy(true);
 
     try {
-      const res = await fetch(`${API_URL}/api/v1/chat`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          message: text || (attached && /\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : attached && /\.(mp3|wav|m4a|ogg|webm|flac|opus|aac|wma|aif|aiff|oga|mp4|mov|mkv|avi|3gp)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini."),
-          conversation_id: activeId,
-          file_id: fileId,
-          model_id: "default",
-            template_id: templateId || undefined,
-        }),
-      });
-      const rawBody = await res.text();
-      let data: Record<string, any> = {};
+      const messageText = text || (attached && /\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : attached && /\.(mp3|wav|m4a|ogg|webm|flac|opus|aac|wma|aif|aiff|oga|mp4|mov|mkv|avi|3gp)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini.");
+      let assistantText = "";
+      let streamOk = false;
       try {
-        data = rawBody ? JSON.parse(rawBody) : {};
-      } catch {
-        if (!res.ok) {
-          throw new Error(`Server mengalami kendala sementara (HTTP ${res.status}). Silakan coba kembali.`);
+        const res = await fetch(`${API_URL}/api/v1/chat/stream`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            message: messageText,
+            conversation_id: activeId,
+            file_id: fileId,
+            model_id: "default",
+            template_id: templateId || undefined,
+          }),
+        });
+        if (res.ok && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          let finished = false;
+          while (true) {
+            const { value, done: streamDone } = await reader.read();
+            if (streamDone) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf("\n\n")) !== -1) {
+              const rawEvent = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 2);
+              for (const line of rawEvent.split("\n")) {
+                if (!line.startsWith("data: ")) continue;
+                let payload;
+                try { payload = JSON.parse(line.slice(6)); } catch { continue; }
+                if (payload && payload.delta) {
+                  assistantText += payload.delta;
+                  setMessages((m) => {
+                    const last = m[m.length - 1];
+                    if (last && last.role === "assistant" && last.__streaming) {
+                      return [...m.slice(0, -1), { ...last, content: assistantText }];
+                    }
+                    return [...m, { role: "assistant", content: assistantText, __streaming: true }];
+                  });
+                }
+                if (payload && payload.done) {
+                  finished = true;
+                  assistantText = payload.answer || assistantText;
+                }
+                if (payload && payload.error) throw new Error(payload.error);
+              }
+            }
+          }
+          if (finished) {
+            streamOk = true;
+            setMessages((m) => {
+              const last = m[m.length - 1];
+              if (last && last.role === "assistant" && last.__streaming) {
+                return [...m.slice(0, -1), { ...last, content: assistantText, __streaming: false }];
+              }
+              return [...m, { role: "assistant", content: assistantText, __streaming: false }];
+            });
+          }
         }
-        throw new Error("Respons server tidak valid.");
+      } catch {
+        streamOk = false;
       }
-      if (!res.ok) throw new Error(data.detail || "Gagal memproses");
-      if (data.file_context?.filename) {
-        const figureNote =
-          typeof data.file_context.figures === "number" && data.file_context.figures > 0
-            ? ` · ${data.file_context.figures} gambar ditinjau dengan vision`
-            : data.file_context.figures === 0
-              ? " · tidak ada gambar tertanam terdeteksi"
-              : "";
-        setFileNotice(
-          (data.file_context.auto
-            ? `Server otomatis melampirkan file terakhir untuk jawaban ini: ${data.file_context.filename}`
-            : `Jawaban ini berdasarkan file: ${data.file_context.filename}`) + figureNote
-        );
+
+      if (!streamOk) {
+        const res = await fetch(`${API_URL}/api/v1/chat`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            message: messageText,
+            conversation_id: activeId,
+            file_id: fileId,
+            model_id: "default",
+            template_id: templateId || undefined,
+          }),
+        });
+        const rawBody = await res.text();
+        let data: Record<string, any> = {};
+        try {
+          data = rawBody ? JSON.parse(rawBody) : {};
+        } catch {
+          if (!res.ok) {
+            throw new Error(`Server mengalami kendala sementara (HTTP ${res.status}). Silakan coba kembali.`);
+          }
+          throw new Error("Respons server tidak valid.");
+        }
+        if (!res.ok) throw new Error(data.detail || "Gagal memproses");
+        assistantText = data.answer || "";
+        if (data.file_context?.filename) {
+          const figureNote =
+            typeof data.file_context.figures === "number" && data.file_context.figures > 0
+              ? ` · ${data.file_context.figures} gambar ditinjau dengan vision`
+              : data.file_context.figures === 0
+                ? " · tidak ada gambar tertanam terdeteksi"
+                : "";
+          setFileNotice(
+            (data.file_context.auto
+              ? `Server otomatis melampirkan file terakhir untuk jawaban ini: ${data.file_context.filename}`
+              : `Jawaban ini berdasarkan file: ${data.file_context.filename}`) + figureNote
+          );
+        }
+        setMessages((m) => [
+          ...m,
+          { role: "assistant", content: assistantText, skill: data.skill || "general", actions: data.actions || [] },
+        ]);
       }
-      setMessages((m) => [
-        ...m,
-        { role: "assistant", content: data.answer, skill: data.skill, actions: data.actions },
-      ]);
       window.dispatchEvent(new Event("oma-storage-updated"));
       // Percakapan baru mungkin saja terbuat — refresh sidebar
       refresh();

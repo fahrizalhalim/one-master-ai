@@ -153,7 +153,17 @@ class ChatFallbackE2ETests(unittest.TestCase):
             response = self.client.post(
                 "/api/v1/chat",
                 json={
-                    "message": "Uji fallback Groq ke Ai.sumopod",
+                    "message": (
+                        "Uji fallback Groq ke Ai.sumopod untuk permintaan ini yang memang "
+                        "sengaja panjang dan tidak sederhana agar jalur pemilihan provider "
+                        "normal berjalan seperti awal: bila Groq gagal maka dicoba OpenRouter "
+                        "gratis dan bila itu pun gagal maka dialihkan ke Ai.sumopod legacy. "
+                        "Uji ini menjamin penyelesaian permintaan dan settlement token tetap "
+                        "benar walau provider utama bermasalah. "
+                        "Kontraksi tambahan: penjelasan detail tentang alur fallback, penyelesaian "
+                        "reservasi token, dan pengaturan saldo top up agar seluruh proses tetap "
+                        "konsisten dan dapat diperiksa kembali oleh admin bila perlu."
+                    ),
                     "model_id": "groq-gpt-oss-120b",
                 },
             )

@@ -224,8 +224,8 @@ def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_dat
     for _u in (image_data_urls or []):
         if _u and _u not in _all_urls:
             _all_urls.append(_u)
-    cands = [OR_VISION_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"] if _all_urls else [OR_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"]
-    models = list(dict.fromkeys(cands))[:4]
+    cands = [OR_VISION_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"] if _all_urls else [OR_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"]
+    models = list(dict.fromkeys(cands))[:5]
     if _all_urls:
         _blocks: list[dict] = [{"type": "text", "text": safe_prompt}]
         for _u in _all_urls:
@@ -270,6 +270,111 @@ def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_dat
     raise RouterFallbackError(str(last_err or "Semua model gratis OpenRouter sibuk"), last_reason)
 
 
+def iter_openrouter_primary(
+    prompt: str,
+    max_output_tokens: int = 4096,
+    image_data_url: str | None = None,
+    image_data_urls: list[str] | None = None,
+    cancel_event=None,
+):
+    """Generator: yield potongan teks dari OpenRouter (:free), sekaligus
+    menghitung usage di akhir. Yield akhir berupa dict metadata:
+        {"__meta__": True, "prompt_tokens": .., "completion_tokens": ..,
+         "model": .., "provider_route": "primary"}
+    Bila semua model gagal, melempar RouterFallbackError.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise RouterCancelledError(0, 0, "openrouter", "primary", "stream")
+    if not OPENROUTER_API_KEY:
+        raise RouterFallbackError("OpenRouter key belum diset", "not_configured")
+    ok, used = tracker.try_consume("openrouter", OPENROUTER_DAILY_LIMIT)
+    if not ok:
+        raise RouterFallbackError("Limit harian OpenRouter tercapai", "daily_limit")
+    safe_prompt = prompt
+    if len(safe_prompt) > 32000:
+        safe_prompt = (
+            safe_prompt[:20000]
+            + "\n\n[... Potongan tengah dokumen panjang dipangkas otomatis agar sesuai batas konteks model gratis ...]\n\n"
+            + safe_prompt[-11500:]
+        )
+    _all_urls: list[str] = []
+    if image_data_url:
+        _all_urls.append(image_data_url)
+    for _u in (image_data_urls or []):
+        if _u and _u not in _all_urls:
+            _all_urls.append(_u)
+    cands = [OR_VISION_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free"] if _all_urls else [OR_MODEL, "google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"]
+    models = list(dict.fromkeys(cands))[:5]
+    if _all_urls:
+        _blocks: list[dict] = [{"type": "text", "text": safe_prompt}]
+        for _u in _all_urls:
+            _blocks.append({"type": "image_url", "image_url": {"url": _u}})
+        msgs = [{"role": "user", "content": _blocks}]
+    else:
+        msgs = [{"role": "user", "content": safe_prompt}]
+    last_err, last_reason = None, "cooldown"
+    for m in models:
+        if tracker.in_cooldown(f"or:{m}"):
+            continue
+        if cancel_event is not None and cancel_event.is_set():
+            raise RouterCancelledError(0, 0, "openrouter", m, "stream")
+        try:
+            stream = or_client.chat.completions.create(
+                model=m,
+                messages=msgs,
+                stream=True,
+                stream_options={"include_usage": True},
+                max_tokens=max(1, min(int(max_output_tokens), 4096)),
+            )
+            pt_act, ct_act, used_m = None, None, m
+            for ev in stream:
+                if getattr(ev, "model", None):
+                    used_m = ev.model
+                u = getattr(ev, "usage", None)
+                if u is not None:
+                    pv, cv = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
+                    if isinstance(pv, int) and pv >= 0:
+                        pt_act = pv
+                    if isinstance(cv, int) and cv >= 0:
+                        ct_act = cv
+                ch = getattr(ev, "choices", None)
+                if ch:
+                    pc = getattr(getattr(ch[0], "delta", None), "content", None)
+                    if pc:
+                        yield pc
+            if cancel_event is not None and cancel_event.is_set():
+                raise RouterCancelledError(pt_act or 0, ct_act or 0, "openrouter", used_m, "stream")
+            if not pt_act and not ct_act:
+                pt_act = max(1, len(safe_prompt) // 4)
+                ct_act = max(1, 1)
+            yield {
+                "__meta__": True,
+                "prompt_tokens": pt_act,
+                "completion_tokens": ct_act,
+                "model": used_m,
+                "provider_route": "primary",
+            }
+            return
+        except RouterCancelledError:
+            raise
+        except Exception as exc:
+            code = getattr(exc, "status_code", None)
+            err_low = str(exc).lower()
+            print(f"[llm_router] stream OpenRouter {m} error ({used}/{OPENROUTER_DAILY_LIMIT}): {exc}", flush=True)
+            if _is_daily_err(exc):
+                tracker.mark_blocked("openrouter")
+                raise RouterFallbackError(str(exc), "daily_exhausted") from exc
+            is_ctx_err = code == 413 or any(
+                k in err_low
+                for k in ("context_length", "maximum context", "too many tokens", "too large")
+            )
+            if not is_ctx_err:
+                tracker.set_cooldown(f"or:{m}", 300 if code == 429 else 45)
+            last_err, last_reason = exc, ("context_too_large" if is_ctx_err else f"error_{code or 'unknown'}")
+            continue
+    raise RouterFallbackError(str(last_err or "Semua model gratis OpenRouter sibuk"), last_reason)
+
+
 def ask_groq_buffer(prompt: str, max_output_tokens: int = 4096, cancel_event=None) -> dict:
     if cancel_event is not None and cancel_event.is_set():
         raise RouterCancelledError(0, 0, "groq", GROQ_DEFAULT_MODEL, "fallback_groq")
@@ -306,6 +411,89 @@ def ask_groq_buffer(prompt: str, max_output_tokens: int = 4096, cancel_event=Non
         raise RouterFallbackError("Respons Groq kosong", "empty_answer")
     print(f"[llm_router] Lapis 1 OK -> groq:{GROQ_DEFAULT_MODEL} ({used}/{GROQ_DAILY_LIMIT})", flush=True)
     return {"text": ans, "prompt_tokens": pt, "completion_tokens": ct, "provider": "groq", "model": GROQ_DEFAULT_MODEL, "provider_route": "fallback_groq"}
+
+
+# Model gratis cepat untuk prompt ringan (tanpa file/gambar/dokumen besar).
+# Dipakai "fast routing" sebelum provider cadangan yang lebih lambat.
+_OR_FAST_MODELS = (
+    "nvidia/nemotron-3.5-lightning:free",
+    "liquid/lfm-3-1.7b:free",
+)
+
+
+def ask_openrouter_fast(
+    prompt: str,
+    max_output_tokens: int = 1024,
+    cancel_event=None,
+) -> dict:
+    """Jalur cepat untuk prompt ringan: coba model lightning, lalu lfm-3-1.7b.
+
+    Mengembalikan dict hasil seperti ask_openrouter_primary, atau melempar
+    RouterFallbackError bila semua model cepat gagal (caller fall through).
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise RouterCancelledError(0, 0, "openrouter", "fast", "primary")
+    if not OPENROUTER_API_KEY:
+        raise RouterFallbackError("OpenRouter key belum diset", "not_configured")
+    ok, used = tracker.try_consume("openrouter", OPENROUTER_DAILY_LIMIT)
+    if not ok:
+        raise RouterFallbackError("Limit harian OpenRouter tercapai", "daily_limit")
+    safe_prompt = prompt
+    if len(safe_prompt) > 32000:
+        safe_prompt = (
+            safe_prompt[:20000]
+            + "\n\n[... Potongan tengah dokumen panjang dipangkas otomatis ...]\n\n"
+            + safe_prompt[-11500:]
+        )
+    msgs = [{"role": "user", "content": safe_prompt}]
+    last_err, last_reason = None, "cooldown"
+    for m in _OR_FAST_MODELS:
+        if tracker.in_cooldown(f"or:{m}"):
+            continue
+        if cancel_event is not None and cancel_event.is_set():
+            raise RouterCancelledError(0, 0, "openrouter", m, "primary")
+        try:
+            ans, pt, ct, used_model = _stream_chat(
+                or_client,
+                model=m,
+                messages=msgs,
+                kw={"max_tokens": max(1, min(int(max_output_tokens), 1024))},
+                prompt=safe_prompt,
+                provider="openrouter",
+                route="fast",
+                cancel_ev=cancel_event,
+            )
+        except RouterCancelledError:
+            raise
+        except Exception as exc:
+            code = getattr(exc, "status_code", None)
+            err_low = str(exc).lower()
+            print(f"[llm_router] fast {m} error ({used}/{OPENROUTER_DAILY_LIMIT}): {exc}", flush=True)
+            if _is_daily_err(exc):
+                tracker.mark_blocked("openrouter")
+                raise RouterFallbackError(str(exc), "daily_exhausted") from exc
+            is_ctx_err = code == 413 or any(
+                k in err_low
+                for k in ("context_length", "maximum context", "too many tokens", "too large")
+            )
+            if not is_ctx_err:
+                tracker.set_cooldown(f"or:{m}", 300 if code == 429 else 45)
+            last_err, last_reason = exc, ("context_too_large" if is_ctx_err else f"error_{code or 'unknown'}")
+            continue
+        if not ans:
+            tracker.set_cooldown(f"or:{m}", 30)
+            last_reason = "empty_answer"
+            continue
+        print(f"[llm_router] Lapis fast OK -> openrouter:{used_model} ({used}/{OPENROUTER_DAILY_LIMIT})", flush=True)
+        return {
+            "text": ans,
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "provider": "openrouter",
+            "model": used_model,
+            "provider_route": "fast",
+        }
+    raise RouterFallbackError(str(last_err or "Semua model cepat OpenRouter sibuk"), last_reason)
 
 
 _sumopod_alert_lock = threading.Lock()

@@ -1008,6 +1008,53 @@ def activate_telegram(
 
 
 
+async def _send_telegram_message_id(
+    token: str,
+    chat_id: int,
+    text: str,
+) -> int | None:
+    """Kirim pesan dan kembalikan message_id Telegram (bila berhasil)."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": _format_for_telegram(text)[:4000],
+                },
+            )
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        if not data.get("ok"):
+            return None
+        return int((data.get("result") or {}).get("message_id") or 0) or None
+    except (httpx.RequestError, ValueError, TypeError):
+        return None
+
+
+async def _edit_telegram_message(
+    token: str,
+    chat_id: int,
+    message_id: int,
+    text: str,
+) -> bool:
+    """Edit pesan lama (placeholder) menjadi jawaban final."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{token}/editMessageText",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": _format_for_telegram(text)[:4000],
+                },
+            )
+        return response.status_code == 200 and response.json().get("ok")
+    except (httpx.RequestError, ValueError):
+        return False
+
+
 async def _send_telegram_message_checked(
     token: str,
     chat_id: int,
@@ -1945,7 +1992,7 @@ async def telegram_webhook(
     db.commit()
 
     try:
-        # Indikator "mengetik" agar pengguna tahu bot sedang memproses.
+        # Indikator "mengetik" + placeholder agar pengguna tahu bot sedang memproses.
         try:
             httpx.post(
                 f"https://api.telegram.org/bot{token}/sendChatAction",
@@ -1954,6 +2001,16 @@ async def telegram_webhook(
             )
         except httpx.RequestError:
             pass
+
+        _ph_msg_id: int | None = None
+        try:
+            _ph_msg_id = await _send_telegram_message_id(
+                token,
+                chat_id,
+                "⏳ Sedang memproses pesan Anda...",
+            )
+        except Exception:
+            _ph_msg_id = None
 
         result = await asyncio.to_thread(
             master_agent,
@@ -2090,6 +2147,13 @@ async def telegram_webhook(
                         figure_count=len(_inventory),
                     )
                 )
+        except Exception:
+            pass
+
+    # Ganti placeholder "sedang memproses" dengan jawaban final (bila placeholder tersimpan).
+    if _ph_msg_id is not None:
+        try:
+            await _edit_telegram_message(token, chat_id, _ph_msg_id, str(result["answer"]))
         except Exception:
             pass
 

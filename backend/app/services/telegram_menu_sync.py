@@ -37,6 +37,19 @@ ADMIN_BOT_COMMANDS = [
     {"command": "rekap", "description": "Rekap keuangan & transaksi Top Up harian (WIT)"},
 ]
 
+NOTIF_BOT_COMMANDS = [
+    {"command": "start", "description": "Buka panel notifikasi OM.AI"},
+    {"command": "help", "description": "Daftar perintah notifikasi admin"},
+    {"command": "topup_pending", "description": "Daftar top-up menunggu (setujui/tolak)"},
+    {"command": "lowbalance", "description": "Peringatan saldo token rendah"},
+    {"command": "syshealth", "description": "Cek kesehatan sistem"},
+    {"command": "digest", "description": "Ringkasan harian OM.AI"},
+    {"command": "notif_status", "description": "Lihat preferensi notifikasi"},
+    {"command": "notif_toggle", "description": "Nyalakan/matikan kategori notifikasi"},
+    {"command": "notify", "description": "Kirim notifikasi ke user via Telegram"},
+    {"command": "legacy_pending", "description": "Akun legacy menunggu persetujuan"},
+]
+
 
 def _tg_post(token: str, method: str, payload: dict) -> dict:
     req = urllib.request.Request(
@@ -51,7 +64,7 @@ def _tg_post(token: str, method: str, payload: dict) -> dict:
 
 def sync_telegram_bot_menus() -> dict:
     """Pisahkan menu perintah Telegram User (global) dan Admin (chat_id admin & bot admin)."""
-    summary = {"user_bot": "skipped", "admin_chats": 0, "admin_bot": "skipped"}
+    summary = {"user_bot": "skipped", "admin_chats": 0, "admin_bot": "skipped", "notif_bot": "skipped"}
     user_token = os.getenv("OMAI_TELEGRAM_BOT_TOKEN", "").strip()
     admin_token = os.getenv("TOPUP_TELEGRAM_BOT_TOKEN", "").strip()
 
@@ -126,5 +139,34 @@ def sync_telegram_bot_menus() -> dict:
         except Exception as exc:
             logger.warning("Gagal memperbarui menu Bot Admin: %s", exc)
             summary["admin_bot"] = f"error:{exc}"
+
+    # Sinkronisasi menu Bot Notifikasi (@OMAI_Notif_Bot) — hanya perintah notifikasi.
+    notif_token = os.getenv("NOTIF_TELEGRAM_BOT_TOKEN", "").strip()
+    if notif_token:
+        try:
+            _tg_post(notif_token, "setMyCommands", {"commands": NOTIF_BOT_COMMANDS})
+            _tg_post(
+                notif_token,
+                "setMyCommands",
+                {"commands": NOTIF_BOT_COMMANDS, "scope": {"type": "all_private_chats"}},
+            )
+            for raw_cid in os.getenv("NOTIF_TELEGRAM_ADMIN_CHAT_ID", "").split(","):
+                cid_clean = raw_cid.strip()
+                if cid_clean.lstrip("-").isdigit():
+                    try:
+                        _tg_post(
+                            notif_token,
+                            "setMyCommands",
+                            {
+                                "commands": NOTIF_BOT_COMMANDS,
+                                "scope": {"type": "chat", "chat_id": int(cid_clean)},
+                            },
+                        )
+                    except Exception:
+                        pass
+            summary["notif_bot"] = "updated"
+        except Exception as exc:
+            logger.warning("Gagal memperbarui menu Bot Notifikasi: %s", exc)
+            summary["notif_bot"] = f"error:{exc}"
 
     return summary

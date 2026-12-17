@@ -38,6 +38,25 @@ GROQ_MODELS = {
 }
 
 
+def _is_light_prompt(
+    user_message: str,
+    file_text: str,
+    image_data_url: str | None,
+    document_mode: bool,
+) -> bool:
+    """Deteksi prompt ringan untuk fast routing: tanpa file/gambar/dokumen,
+    dan pesan cukup pendek (riwayat wajar)."""
+    if document_mode:
+        return False
+    if image_data_url:
+        return False
+    if file_text:
+        return False
+    msg = (user_message or "").strip()
+    # Batas ringan: pesan pendek + tanpa blok file/dokumen besar.
+    return len(msg) <= 400 and len(file_text or "") <= 500
+
+
 def _ask_groq(
     prompt: str,
     model_id: str,
@@ -840,6 +859,167 @@ def ask_ai(
         ) from legacy_error
 
 
+def master_agent_stream(
+    user_message: str,
+    profession: str = "umum",
+    history_text: str = "",
+    file_text: str = "",
+    prepared: dict | None = None,
+    model_id: str = "default",
+    document_mode: bool = False,
+    max_output_tokens: int = 4096,
+    image_data_url: str | None = None,
+    image_data_urls: list[str] | None = None,
+    cancel_event=None,
+):
+    """Generator: yield potongan jawaban (str) lalu dict metadata akhir.
+
+    Metadata akhir berbentuk {"__meta__": True, "answer": str, "prompt_tokens": ..,
+    "completion_tokens": .., "provider": .., "model": .., "provider_route": ..}.
+    Bila OpenRouter tidak tersedia, fallback ke Groq/Ai.sumopod non-stream (yield
+    jawaban utuh sebagai satu potongan + metadata).
+    """
+    prepared = prepared or prepare_master_prompt(
+        user_message=user_message,
+        profession=profession,
+        history_text=history_text,
+        file_text=file_text,
+        document_mode=document_mode,
+    )
+    if document_mode and max_output_tokens < 12000:
+        max_output_tokens = 12000
+
+    from app.services.llm_router import (
+        RouterCancelledError,
+        RouterFallbackError,
+        ask_groq_buffer,
+        ask_openrouter_primary,
+        ask_openrouter_fast,
+        iter_openrouter_primary,
+        is_sumopod_quota_or_balance_error,
+        mark_sumopod_unavailable,
+        sumopod_in_cooldown,
+    )
+
+    prompt = prepared.get("prompt") or ""
+    use_sumopod = _should_use_sumopod_primary(
+        user_message=user_message,
+        file_text=file_text,
+        document_mode=document_mode,
+        image_data_url=image_data_url,
+        image_data_urls=image_data_urls,
+    )
+
+    # Fast routing untuk prompt ringan (tanpa file/gambar/dokumen).
+    if not use_sumopod and _is_light_prompt(user_message, file_text, image_data_url, document_mode):
+        try:
+            chunks = []
+            for piece in ask_openrouter_fast(
+                prompt,
+                max_output_tokens=min(max_output_tokens, 1024),
+                cancel_event=cancel_event,
+            ):
+                if isinstance(piece, dict) and piece.get("__meta__"):
+                    yield {
+                        "__meta__": True,
+                        "answer": "".join(chunks),
+                        "prompt_tokens": piece.get("prompt_tokens", 0),
+                        "completion_tokens": piece.get("completion_tokens", 0),
+                        "provider": "openrouter",
+                        "model": piece.get("model", ""),
+                        "provider_route": "fast",
+                    }
+                    return
+                chunks.append(piece)
+            return
+        except (RouterCancelledError, RouterFallbackError, Exception):
+            if cancel_event is not None and cancel_event.is_set():
+                raise
+            # fall through to buffered path
+
+    # Early compaction untuk prompt panjang (seperti ask_ai).
+    _prep = prompt
+    if not _is_light_prompt(user_message, file_text, image_data_url, document_mode) and len(_prep) > 26000:
+        _head = int(26000 * 0.62)
+        _tail = 26000 - _head - 220
+        _prep = (
+            _prep[:_head]
+            + "\n\n[... Sebagian isi dokumen/riwayat panjang dipangkas otomatis ...]\n\n"
+            + _prep[-max(1200, _tail):]
+        )
+
+    # Stream OpenRouter primary.
+    if not use_sumopod and not image_data_url:
+        try:
+            chunks = []
+            meta = None
+            for piece in iter_openrouter_primary(
+                _prep,
+                max_output_tokens=max_output_tokens,
+                image_data_url=image_data_url,
+                image_data_urls=image_data_urls,
+                cancel_event=cancel_event,
+            ):
+                if isinstance(piece, dict) and piece.get("__meta__"):
+                    meta = piece
+                    continue
+                chunks.append(piece)
+                yield piece
+            if meta is not None:
+                yield {
+                    "__meta__": True,
+                    "answer": "".join(chunks),
+                    "prompt_tokens": meta.get("prompt_tokens", 0),
+                    "completion_tokens": meta.get("completion_tokens", 0),
+                    "provider": "openrouter",
+                    "model": meta.get("model", ""),
+                    "provider_route": "primary",
+                }
+            return
+        except (RouterCancelledError, RouterFallbackError, Exception):
+            if cancel_event is not None and cancel_event.is_set():
+                raise
+            # fallback ke groq/legacy buffered di bawah
+
+    # Fallback: Groq (buffer) lalu legacy.
+    try:
+        res = ask_groq_buffer(_prep, max_output_tokens=max_output_tokens, cancel_event=cancel_event)
+        yield res.get("text", "")
+        yield {
+            "__meta__": True,
+            "answer": res.get("text", ""),
+            "prompt_tokens": res.get("prompt_tokens", 0),
+            "completion_tokens": res.get("completion_tokens", 0),
+            "provider": "groq",
+            "model": res.get("model", ""),
+            "provider_route": "fallback_groq",
+        }
+        return
+    except (RouterCancelledError, RouterFallbackError, Exception):
+        if cancel_event is not None and cancel_event.is_set():
+            raise
+    res = ask_ai(
+        _prep,
+        model_id=model_id,
+        max_output_tokens=max_output_tokens,
+        image_data_url=image_data_url,
+        image_data_urls=image_data_urls,
+        prefer_sumopod=use_sumopod,
+        cancel_event=cancel_event,
+        cache_key=prepared.get("cache_key"),
+    )
+    yield res.get("text", "")
+    yield {
+        "__meta__": True,
+        "answer": res.get("text", ""),
+        "prompt_tokens": res.get("prompt_tokens", 0),
+        "completion_tokens": res.get("completion_tokens", 0),
+        "provider": res.get("provider", "unknown"),
+        "model": res.get("model", ""),
+        "provider_route": res.get("provider_route", "unknown"),
+    }
+
+
 def prepare_master_prompt(
     user_message: str,
     profession: str = "umum",
@@ -1205,16 +1385,46 @@ def master_agent(
         )
         else ""
     )
-    result = ask_ai(
-        prepared["prompt"],
-        model_id=model_id,
-        max_output_tokens=min(max_output_tokens, 16000),
-        image_data_url=image_data_url,
-        image_data_urls=image_data_urls,
-        prefer_sumopod=use_sumopod,
-        cancel_event=cancel_event,
-        cache_key=_clean_cache_key if _clean_cache_key else None,
-    )
+    # Optimasi kecepatan: (a) prompt sangat panjang dipangkas SEBELUM provider
+    # dipanggil (early compaction) untuk menurunkan TTFT/biaya; (b) prompt ringan
+    # (tanpa file/gambar/dokumen) dipakai model gratis cepat lebih dulu.
+    _prep_prompt = prepared.get("prompt") or ""
+    _is_light = _is_light_prompt(user_message, file_text, image_data_url, document_mode)
+    if not _is_light and len(_prep_prompt) > 26000:
+        _head = int(26000 * 0.62)
+        _tail = 26000 - _head - 220
+        _prep_prompt = (
+            _prep_prompt[:_head]
+            + "\n\n[... Sebagian isi dokumen/riwayat panjang dipangkas otomatis ...]\n\n"
+            + _prep_prompt[-max(1200, _tail):]
+        )
+
+    _fast_result = None
+    if _is_light and not image_data_url and not use_sumopod:
+        try:
+            from app.services.llm_router import ask_openrouter_fast
+
+            _fast_result = ask_openrouter_fast(
+                _prep_prompt,
+                max_output_tokens=min(max_output_tokens, 1024),
+                cancel_event=cancel_event,
+            )
+        except Exception:
+            _fast_result = None
+
+    if _fast_result is not None:
+        result = _fast_result
+    else:
+        result = ask_ai(
+            _prep_prompt,
+            model_id=model_id,
+            max_output_tokens=min(max_output_tokens, 16000),
+            image_data_url=image_data_url,
+            image_data_urls=image_data_urls,
+            prefer_sumopod=use_sumopod,
+            cancel_event=cancel_event,
+            cache_key=_clean_cache_key if _clean_cache_key else None,
+        )
 
     answer = result["text"]
     total_pt = int(result["prompt_tokens"])
