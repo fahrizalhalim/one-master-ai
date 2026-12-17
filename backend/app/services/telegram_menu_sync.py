@@ -35,7 +35,6 @@ ADMIN_BOT_COMMANDS = [
     {"command": "verify", "description": "Audit & verifikasi otomatis antrean Top Up pending"},
     {"command": "pending", "description": "Lihat daftar pengajuan Top Up menunggu verifikasi"},
     {"command": "rekap", "description": "Rekap keuangan & transaksi Top Up harian (WIT)"},
-    *ADMIN_ONLY_COMMANDS,
 ]
 
 
