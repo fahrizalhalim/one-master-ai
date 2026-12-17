@@ -515,7 +515,7 @@ def send_telegram_message(token: str, chat_id: int, text: str):
         pass
 
 
-_TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_LINE_RE = re.compile(r"\|\s*.*\|")
 
 
 def _format_for_telegram(text: str) -> str:
@@ -530,9 +530,9 @@ def _format_for_telegram(text: str) -> str:
     i = 0
     while i < len(lines):
         line = lines[i]
-        if _TABLE_LINE_RE.match(line):
+        if _TABLE_LINE_RE.search(line):
             table_lines = []
-            while i < len(lines) and _TABLE_LINE_RE.match(lines[i]):
+            while i < len(lines) and _TABLE_LINE_RE.search(lines[i]):
                 table_lines.append(lines[i])
                 i += 1
             out.append(_render_table_block(table_lines))
@@ -545,7 +545,8 @@ def _format_for_telegram(text: str) -> str:
 def _render_table_block(rows):
     cells = []
     for row in rows:
-        inner = row.strip().strip("|")
+        cleaned = re.sub(r"^\s*(?:\*|-)\s*", "", row.strip())
+        inner = cleaned.strip().strip("|")
         cols = [c.strip() for c in inner.split("|")]
         cells.append(cols)
     if not cells:
