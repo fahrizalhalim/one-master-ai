@@ -744,7 +744,7 @@ def ask_ai(
                 reason_low = sumopod_fail_reason.lower()
                 is_per_request_limit = (
                     not is_bill
-                    and any(k in reason_low for k in ("timeout", "context_length", "payload_too_large", "_400", "_413"))
+                    and any(k in reason_low for k in ("timeout", "context_length", "payload_too_large", "_400", "_413", "vision_empty_answer"))
                 )
                 print(f"[master_agent] Sumopod gagal ({sumopod_fail_reason}), auto-failover ke cadangan...", flush=True)
                 if not is_per_request_limit:

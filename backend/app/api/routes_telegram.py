@@ -2120,7 +2120,7 @@ async def telegram_webhook(
     # Opsi tindakan selanjutnya: selalu tampilkan setelah file diproses,
     # disesuaikan ekstensi file & profesi user (slot review gambar pertama
     # bila ada gambar tertanam yang belum direview).
-    if figure_file_id and isinstance(result, dict) and result.get("answer"):
+    if figure_file_id and isinstance(result, dict):
         try:
             from app.services.file_followups import (
                 UNIFIED_OPTIONS_MARKER,
@@ -2137,9 +2137,16 @@ async def telegram_webhook(
             from pathlib import Path as _Path
 
             _ext = _Path(figure_filename or "").suffix.lower()
-            if UNIFIED_OPTIONS_MARKER not in str(result["answer"]):
+            _answer = str(result.get("answer") or "").rstrip()
+            if not _answer:
+                _answer = (
+                    "Maaf, analisis dokumen ini tidak menghasilkan isi ulasan. "
+                    "Berikut opsi tindakan selanjutnya yang dapat Anda pilih:"
+                )
+                result["answer"] = _answer
+            if UNIFIED_OPTIONS_MARKER not in _answer:
                 result["answer"] = (
-                    str(result["answer"]).rstrip()
+                    _answer
                     + build_file_followup_block(
                         _ext,
                         figure_filename or "file ini",
