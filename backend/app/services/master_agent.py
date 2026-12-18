@@ -416,9 +416,11 @@ def _ask_legacy(
                 answer=answer,
             )
         if not answer:
+            # Tidak ada hasil analisis vision → tidak ada nilai bagi pengguna,
+            # refund seluruh cadangan agar saldo tidak terpotong sepihak.
             raise ProviderCallError(
                 "Model vision tidak memberikan hasil analisis gambar.",
-                safe_to_refund=False,
+                safe_to_refund=True,
                 reason="vision_empty_answer",
             )
         if usage is None:
