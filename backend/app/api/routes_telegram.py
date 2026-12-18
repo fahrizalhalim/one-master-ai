@@ -2020,7 +2020,7 @@ async def telegram_webhook(
         1,
         (len(prepared["prompt"]) + 2) // 3,
     )
-    requested_output_tokens = 4096
+    requested_output_tokens = 2048
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
 
     # Rate limit pesan AI per chat (mencegah spam membakar token/provider).

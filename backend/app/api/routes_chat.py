@@ -1072,7 +1072,7 @@ def _chat_impl(
     estimated_prompt_tokens = max(
         1, (len(prepared["prompt"]) + 2) // 3
     )
-    requested_output_tokens = 12000 if document_mode else 8192
+    requested_output_tokens = 12000 if document_mode else 2048
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
 
     # Reservasi saldo paket/top-up dan batas harian sebelum memanggil AI.
