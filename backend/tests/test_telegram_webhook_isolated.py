@@ -573,6 +573,105 @@ class TelegramWebhookTests(unittest.TestCase):
         )
         send_message.assert_called_once()
 
+    def test_13_new_file_replaces_pending_without_option_shows_menu(self):
+        self.account.status = "active"
+        self.account.telegram_owner_id = 700001
+        conversation = Conversation(
+            id=str(uuid.uuid4()),
+            user_id=self.user.id,
+            title="Tes menu-first",
+        )
+        self.db.add(conversation)
+        self.db.flush()
+        self.account.conversation_id = conversation.id
+        self.db.commit()
+
+        sent_texts = []
+
+        async def fake_send(token, chat_id, text):
+            sent_texts.append(text)
+            return True
+
+        downloads = iter(
+            [
+                ("FILE_FIRST", "lama.pdf", "ISI DOKUMEN LAMA", 100),
+                ("FILE_SECOND", "baru.pdf", "ISI DOKUMEN BARU", 200),
+            ]
+        )
+
+        async def fake_download(token, document, user_id, db):
+            return next(downloads)
+
+        def document_update(update_id, file_id, filename, caption):
+            return {
+                "update_id": update_id,
+                "message": {
+                    "message_id": update_id,
+                    "document": {
+                        "file_id": file_id,
+                        "file_name": filename,
+                        "file_size": 100,
+                    },
+                    "caption": caption,
+                    "from": {"id": 700001, "username": "pemilik_tes"},
+                    "chat": {"id": 700001, "type": "private"},
+                },
+            }
+
+        with patch(
+            "app.api.routes_telegram._download_telegram_document",
+            new_callable=AsyncMock,
+            side_effect=fake_download,
+        ), patch(
+            "app.api.routes_telegram.decrypt_bot_token",
+            return_value="fake-token",
+        ), patch(
+            "app.api.routes_telegram._send_telegram_message_checked",
+            new_callable=AsyncMock,
+            side_effect=fake_send,
+        ), patch(
+            "app.api.routes_telegram.master_agent",
+            side_effect=AssertionError(
+                "master_agent tidak boleh dipanggil saat menu-first"
+            ),
+        ):
+            first = self.client.post(
+                self.url,
+                headers=self.headers,
+                json=document_update(
+                    3001, "FILE_FIRST", "lama.pdf", "file pertama"
+                ),
+            )
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.json().get("status"), "file_menu")
+
+            self.db.refresh(conversation)
+            self.assertIn("ISI DOKUMEN LAMA", conversation.pending_file_content or "")
+            self.assertIn("Nama file: lama.pdf", conversation.pending_file_content or "")
+            self.assertEqual(conversation.pending_file_name, "lama.pdf")
+
+            second = self.client.post(
+                self.url,
+                headers=self.headers,
+                json=document_update(
+                    3002, "FILE_SECOND", "baru.pdf", "file baru"
+                ),
+            )
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(second.json().get("status"), "file_menu")
+
+            self.db.refresh(conversation)
+            self.assertIn("ISI DOKUMEN BARU", conversation.pending_file_content or "")
+            self.assertNotIn("ISI DOKUMEN LAMA", conversation.pending_file_content or "")
+            self.assertIn("Nama file: baru.pdf", conversation.pending_file_content or "")
+            self.assertEqual(conversation.pending_file_name, "baru.pdf")
+
+        self.assertEqual(len(sent_texts), 2)
+        from app.services.file_followups import UNIFIED_OPTIONS_MARKER
+
+        self.assertIn(UNIFIED_OPTIONS_MARKER, sent_texts[1])
+        self.assertNotIn("ISI DOKUMEN LAMA", sent_texts[1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

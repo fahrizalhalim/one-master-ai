@@ -1938,7 +1938,7 @@ async def telegram_webhook(
             skill="file_menu",
         )
         db.add(asst_msg)
-        conv.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        conv.updated_at = datetime.utcnow()
         db.commit()
         db.refresh(asst_msg)
 
