@@ -34,6 +34,7 @@ from app.services.token_service import (
     cancel_reservation,
     complete_reservation,
 )
+from app.services.token_counter import estimate_tokens
 
 
 router = APIRouter(prefix="/api/v1", tags=["chat"])
@@ -419,7 +420,7 @@ async def chat_stream(
         persona_block=persona_block,
         organization=current_user.organization or "",
     )
-    estimated_prompt_tokens = max(1, (len(prepared["prompt"]) + 2) // 3)
+    estimated_prompt_tokens = max(1, estimate_tokens(prepared["prompt"]))
     requested_output_tokens = 8192
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
     reservation = reserve_tokens(
@@ -1069,9 +1070,7 @@ def _chat_impl(
     )
 
     # Estimasi prompt dipisahkan dari kapasitas output provider.
-    estimated_prompt_tokens = max(
-        1, (len(prepared["prompt"]) + 2) // 3
-    )
+    estimated_prompt_tokens = max(1, estimate_tokens(prepared["prompt"]))
     requested_output_tokens = 12000 if document_mode else 2048
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
 
