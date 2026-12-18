@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from app.models.automation import AutomationWorkflow
 from app.models.database import SessionLocal
 from app.models.user import User
+from app.services.token_service import purge_expired_token_reservations
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ SCHEDULE_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _SCHEDULER_TASK: asyncio.Task | None = None
+_LAST_TOKEN_PURGE_AT: datetime | None = None
 
 
 def _load_schedules() -> dict[str, dict[str, Any]]:
@@ -229,6 +231,25 @@ async def _scheduler_loop() -> None:
                 _save_schedules(all_sched)
             for item in due_entries:
                 asyncio.create_task(_run_scheduled_entry(item))
+
+            # Purge reservasi token kadaluarsa setiap 10 menit.
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            if (
+                _LAST_TOKEN_PURGE_AT is None
+                or (now_utc - _LAST_TOKEN_PURGE_AT).total_seconds() >= 600
+            ):
+                try:
+                    db = SessionLocal()
+                    count = purge_expired_token_reservations(db)
+                    db.close()
+                    if count > 0:
+                        logger.info(
+                            "Token reservation purge: %d reservasi kadaluarsa dibatalkan dan direfund.",
+                            count,
+                        )
+                    _LAST_TOKEN_PURGE_AT = now_utc
+                except Exception as exc:
+                    logger.warning("Token reservation purge error: %s", exc)
         except Exception as exc:
             logger.warning("Automation scheduler tick error: %s", exc)
         await asyncio.sleep(25)

@@ -435,6 +435,70 @@ def cancel_reservation(
         raise
 
 
+def purge_expired_token_reservations(db: Session) -> int:
+    """Batalkan reservasi pending/needs_review yang sudah melewati waktu
+    kadaluarsa dan tidak punya bukti hasil AI, lalu refund cadangan Top Up
+    ke dompet pengguna. Mengembalikan jumlah reservasi yang dibatalkan."""
+    now = utc_now()
+    cutoff = now - timedelta(minutes=RESERVATION_TIMEOUT_MINUTES)
+
+    expired = (
+        db.query(TokenReservation)
+        .filter(
+            TokenReservation.status.in_(["pending", "needs_review"]),
+            (
+                (TokenReservation.expires_at.isnot(None)
+                 & (TokenReservation.expires_at < now))
+                | (TokenReservation.expires_at.is_(None)
+                   & (TokenReservation.created_at < cutoff))
+            ),
+        )
+        .all()
+    )
+
+    purged = 0
+    for res in expired:
+        # Lewati kalau sudah ada bukti hasil AI (ditangani di alur lain).
+        has_result = (
+            db.query(TokenReservationResult)
+            .filter(TokenReservationResult.reservation_id == res.id)
+            .first()
+        )
+        if has_result is not None:
+            continue
+
+        wallet = _get_wallet(db, res.user_id)
+        topup_refund = int(res.reserved_topup or 0)
+        wallet.topup_balance += topup_refund
+
+        res.status = "cancelled"
+        res.completed_at = now
+
+        if topup_refund > 0:
+            db.add(
+                TokenTransaction(
+                    id=str(uuid.uuid4()),
+                    user_id=res.user_id,
+                    transaction_type="refund",
+                    amount=topup_refund,
+                    balance_after=int(wallet.topup_balance),
+                    reference=res.reference,
+                    reservation_id=res.id,
+                    description=(
+                        f"Refund reservasi kadaluarsa: {topup_refund} token "
+                        "Top Up dikembalikan otomatis."
+                    ),
+                )
+            )
+
+        purged += 1
+
+    if purged > 0:
+        db.commit()
+
+    return purged
+
+
 def complete_reservation(
     db: Session,
     reservation_id: str,
