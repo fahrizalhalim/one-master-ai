@@ -4,7 +4,7 @@ import os
 import re
 import secrets
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -2129,57 +2129,59 @@ async def telegram_webhook(
             )
             return {"ok": True, "status": "failed_refunded"}
 
-        # Hasil tidak pasti: saldo ditahan dan tidak ada pemanggilan ulang.
-        if reservation is not None:
+        # Tagih hanya pemakaian aktual yang dikembalikan provider;
+        # sisanya dikembalikan ke saldo agar potongan sesuai pemakaian.
+        used_pt = max(0, int(getattr(exc, "prompt_tokens", 0) or 0))
+        used_ct = max(0, int(getattr(exc, "completion_tokens", 0) or 0))
+        used_total = used_pt + used_ct
+
+        if exc.answer:
+            assistant_message = Message(
+                conversation_id=conv.id,
+                role="assistant",
+                content=exc.answer,
+                skill=prepared["skill"],
+            )
+            db.add(assistant_message)
+            db.flush()
+
+        try:
             locked_reservation = db.get(TokenReservation, reservation.id)
             if locked_reservation is not None and locked_reservation.status == "pending":
-                locked_reservation.status = "needs_review"
-                locked_reservation.description = (
-                    (locked_reservation.description or "")
-                    + f" | Telegram provider review: {exc.reason}"
-                )[:2000]
-
-            if exc.answer:
-                assistant_message = Message(
-                    conversation_id=conv.id,
-                    role="assistant",
-                    content=exc.answer,
-                    skill=prepared["skill"],
-                )
-                db.add(assistant_message)
-                db.flush()
-
-                db.add(
-                    TokenReservationResult(
+                if used_total > 0:
+                    complete_reservation(
+                        db=db,
                         reservation_id=reservation.id,
-                        user_id=user.id,
-                        assistant_message_id=assistant_message.id,
-                        response_content=exc.answer,
+                        actual_tokens=used_total,
+                        prompt_tokens=used_pt,
+                        completion_tokens=used_ct,
                         skill=prepared["skill"],
-                        prompt_tokens=exc.prompt_tokens,
-                        completion_tokens=exc.completion_tokens,
-                        total_tokens=None,
-                        status="needs_review",
+                        model=getattr(exc, "model", None),
                     )
-                )
+                    update.status = "completed"
+                    update.error_code = None
+                else:
+                    cancel_reservation(db, reservation.id)
+                    update.status = "failed_refunded"
+                    update.error_code = None
+        except Exception:
+            db.rollback()
 
-        update.status = "needs_review"
-        update.error_code = "provider_result_uncertain"
         db.commit()
-        return {"ok": True, "status": "needs_review"}
+        return {"ok": True, "status": update.status}
 
     except Exception:
         if reservation is not None:
-            locked_reservation = db.get(TokenReservation, reservation.id)
-            if locked_reservation is not None and locked_reservation.status == "pending":
-                locked_reservation.status = "needs_review"
-                locked_reservation.description = (
-                    (locked_reservation.description or "")
-                    + " | Telegram unexpected provider error"
-                )[:2000]
-
-            update.status = "needs_review"
-            update.error_code = "unexpected_provider_error"
+            try:
+                locked_reservation = db.get(TokenReservation, reservation.id)
+                if locked_reservation is not None and locked_reservation.status == "pending":
+                    # Kembalikan seluruh cadangan karena pemakaian aktual
+                    # tidak dapat ditentukan pada error tak terduga.
+                    cancel_reservation(db, reservation.id)
+                    update.status = "failed_refunded"
+                    update.error_code = None
+            except Exception:
+                db.rollback()
         else:
             update.status = "failed"
             update.error_code = "unexpected_admin_provider_error"
@@ -2193,6 +2195,39 @@ async def telegram_webhook(
             "Silakan coba lagi dalam beberapa saat.",
         )
         return {"ok": True, "status": update.status}
+
+    # Tagih sesuai pemakaian aktual dan simpan hasil AI.
+    billed_total = result.get("total_tokens") or 0
+    billed_prompt = result.get("prompt_tokens") or 0
+    billed_comp = result.get("completion_tokens") or 0
+    try:
+        complete_reservation(
+            db=db,
+            reservation_id=reservation.id,
+            actual_tokens=billed_total,
+            prompt_tokens=billed_prompt,
+            completion_tokens=billed_comp,
+            skill=result.get("skill", "general"),
+            model=result.get("model"),
+        )
+    except Exception as exc:
+        # Settlement gagal: kembalikan seluruh cadangan, jangan simpan
+        # hasil AI, dan beri tahu pengguna agar tidak mencoba ulang segera.
+        try:
+            cancel_reservation(db, reservation.id)
+        except Exception:
+            db.rollback()
+        update.status = "failed"
+        update.error_code = "settlement_failed"
+        db.commit()
+        token = decrypt_bot_token(account)
+        await _send_telegram_message_checked(
+            token,
+            chat_id,
+            "Settlement token gagal. Cadangan token telah dikembalikan; "
+            "hasil AI tidak disimpan.",
+        )
+        return {"ok": True, "status": "failed_refunded"}
 
     # Opsi tindakan selanjutnya: selalu tampilkan setelah file diproses,
     # disesuaikan ekstensi file & profesi user (slot review gambar pertama
@@ -2257,6 +2292,7 @@ async def telegram_webhook(
     update.error_code = None
 
     if reservation is not None:
+        # Sudah di-settle di atas; tandai hasil sebagai settled.
         db.add(
             TokenReservationResult(
                 reservation_id=reservation.id,
@@ -2267,7 +2303,8 @@ async def telegram_webhook(
                 prompt_tokens=result["prompt_tokens"],
                 completion_tokens=result["completion_tokens"],
                 total_tokens=result["total_tokens"],
-                status="received",
+                status="settled",
+                settled_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
         )
     else:

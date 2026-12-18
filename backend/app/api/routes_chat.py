@@ -1125,7 +1125,24 @@ def _chat_impl(
                     ),
                 ) from exc
 
-            # Hasil provider tidak pasti. Tahan saldo dan minta pemeriksaan.
+            # Tagih hanya pemakaian aktual yang dikembalikan provider;
+            # sisanya dikembalikan ke saldo agar potongan sesuai pemakaian.
+            used_pt = max(0, int(getattr(exc, "prompt_tokens", 0) or 0))
+            used_ct = max(0, int(getattr(exc, "completion_tokens", 0) or 0))
+            used_total = used_pt + used_ct
+
+            # Tampilkan jawaban parsial yang dikembalikan provider (jika ada)
+            # tanpa memotong cadangan penuh.
+            if exc.answer:
+                assistant_message = Message(
+                    conversation_id=conv.id,
+                    role="assistant",
+                    content=exc.answer,
+                    skill=prepared["skill"],
+                )
+                db.add(assistant_message)
+                db.flush()
+
             try:
                 locked_reservation = (
                     db.query(TokenReservation)
@@ -1134,55 +1151,29 @@ def _chat_impl(
                     .first()
                 )
                 if locked_reservation is not None and locked_reservation.status == "pending":
-                    locked_reservation.status = "needs_review"
-                    locked_reservation.description = (
-                        (locked_reservation.description or "")
-                        + f" | Provider review: {exc.reason}"
-                    )[:2000]
-
-                    if exc.answer:
-                        assistant_message = Message(
-                            conversation_id=conv.id,
-                            role="assistant",
-                            content=exc.answer,
+                    if used_total > 0:
+                        complete_reservation(
+                            db=db,
+                            reservation_id=reservation.id,
+                            actual_tokens=used_total,
+                            prompt_tokens=used_pt,
+                            completion_tokens=used_ct,
                             skill=prepared["skill"],
+                            model=getattr(exc, "model", None),
                         )
-                        db.add(assistant_message)
-                        db.flush()
-
-                        db.add(
-                            TokenReservationResult(
-                                reservation_id=reservation.id,
-                                user_id=current_user.id,
-                                assistant_message_id=assistant_message.id,
-                                response_content=exc.answer,
-                                skill=prepared["skill"],
-                                prompt_tokens=exc.prompt_tokens,
-                                completion_tokens=exc.completion_tokens,
-                                total_tokens=None,
-                                status="needs_review",
-                            )
-                        )
-
+                    else:
+                        cancel_reservation(db, reservation.id)
                     db.commit()
                 else:
                     db.rollback()
             except Exception:
                 db.rollback()
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Status pemrosesan AI belum dapat dipastikan. "
-                        "Reservasi tidak boleh direfund otomatis."
-                    ),
-                ) from exc
 
             raise HTTPException(
-                status_code=503,
+                status_code=502,
                 detail=(
-                    "Pemrosesan AI belum dapat dipastikan. Token reservasi "
-                    "ditahan untuk pemeriksaan admin. Jangan kirim ulang "
-                    "permintaan yang sama."
+                    "Penyedia AI gagal memproses permintaan. "
+                    "Cadangan token yang tidak terpakai telah dikembalikan."
                 ),
             ) from exc
 
@@ -1219,11 +1210,9 @@ def _chat_impl(
                     .first()
                 )
                 if locked_reservation is not None and locked_reservation.status == "pending":
-                    locked_reservation.status = "needs_review"
-                    locked_reservation.description = (
-                        (locked_reservation.description or "")
-                        + " | Provider review: unexpected_error"
-                    )[:2000]
+                    # Kembalikan seluruh cadangan karena pemakaian aktual
+                    # tidak dapat ditentukan pada error tak terduga.
+                    cancel_reservation(db, reservation.id)
                     db.commit()
                 else:
                     db.rollback()
@@ -1264,29 +1253,12 @@ def _chat_impl(
     db.flush()
 
     if reservation is not None:
-        # Simpan hasil AI sebelum settlement. Keduanya di-commit bersama.
-        db.add(
-            TokenReservationResult(
-                reservation_id=reservation.id,
-                user_id=current_user.id,
-                assistant_message_id=assistant_message.id,
-                response_content=result["answer"],
-                skill=result["skill"],
-                prompt_tokens=result["prompt_tokens"],
-                completion_tokens=result["completion_tokens"],
-                total_tokens=result["total_tokens"],
-                status="received",
-            )
-        )
-        db.commit()
-
         # Semua rute provider ditagihkan sesuai pemakaian aktual tercatat,
         # termasuk model gratis (Groq/OpenRouter) dan semantic cache hit.
         billed_total = result["total_tokens"]
         billed_prompt = result["prompt_tokens"]
         billed_comp = result["completion_tokens"]
 
-        # Jika settlement gagal, hasil AI tetap tersimpan dengan status received.
         try:
             complete_reservation(
                 db=db,
@@ -1298,25 +1270,35 @@ def _chat_impl(
                 model=result.get("model"),
             )
         except Exception as exc:
+            # Settlement gagal: kembalikan seluruh cadangan dan jangan
+            # simpan hasil AI, agar potongan sesuai pemakaian (nol).
+            try:
+                cancel_reservation(db, reservation.id)
+            except Exception:
+                db.rollback()
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "Jawaban AI sudah tersimpan, tetapi settlement token "
-                    "belum berhasil. Hasil menunggu proses pemulihan; "
-                    "jangan mengirim ulang permintaan yang sama."
+                    "Settlement token gagal. Cadangan token telah "
+                    "dikembalikan; hasil AI tidak disimpan."
                 ),
             ) from exc
 
-        # Settlement berhasil. Tandai hasil sebagai settled.
-        stored_result = db.get(TokenReservationResult, reservation.id)
-        if stored_result is None:
-            raise HTTPException(
-                status_code=500,
-                detail="Hasil AI tersimpan tetapi catatan pemulihannya tidak ditemukan.",
+        # Simpan hasil AI dan tandai sebagai settled setelah settlement berhasil.
+        db.add(
+            TokenReservationResult(
+                reservation_id=reservation.id,
+                user_id=current_user.id,
+                assistant_message_id=assistant_message.id,
+                response_content=result["answer"],
+                skill=result["skill"],
+                prompt_tokens=billed_prompt,
+                completion_tokens=billed_comp,
+                total_tokens=billed_total,
+                status="settled",
+                settled_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
-
-        stored_result.status = "settled"
-        stored_result.settled_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        )
         db.commit()
 
     else:
