@@ -1890,8 +1890,11 @@ async def telegram_webhook(
         conv.pending_file_ext = None
         db.add(conv)
         db.commit()
-    elif file_text and conv and not conv.pending_file_content:
+    elif file_text and conv:
         # Unggahan file baru — simpan konteks, tampilkan opsi dulu, jangan proses AI segera.
+        # Bila ada file pending tanpa pilihan opsi (mis. pengguna mengirim file baru
+        # sebelum menutup menu sebelumnya), file baru menggantikan file pending dan
+        # menu tetap ditampilkan — paritas dengan web chat Condition B.
         from app.services.file_followups import (
             build_file_followup_block,
             followup_actions,
