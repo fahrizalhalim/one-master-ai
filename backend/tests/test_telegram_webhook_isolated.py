@@ -630,9 +630,9 @@ class TelegramWebhookTests(unittest.TestCase):
             new_callable=AsyncMock,
             side_effect=fake_send,
         ), patch(
-            "app.api.routes_telegram.master_agent",
+            "app.api.routes_telegram.master_agent_stream",
             side_effect=AssertionError(
-                "master_agent tidak boleh dipanggil saat menu-first"
+                "master_agent_stream tidak boleh dipanggil saat menu-first"
             ),
         ):
             first = self.client.post(

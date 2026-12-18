@@ -56,7 +56,7 @@ from app.services.workspace_service import (
     _unlink_workspace_file,
 )
 from app.services.master_agent import (
-    master_agent,
+    master_agent_stream,
     prepare_master_prompt,
     ProviderCallError,
 )
@@ -2087,8 +2087,16 @@ async def telegram_webhook(
         except Exception:
             _ph_msg_id = None
 
-        result = await asyncio.to_thread(
-            master_agent,
+        # Streaming hasil bertahap: edit placeholder "Sedang memproses..."
+        # seiring generate agar pengguna tahu bot aktif meski jawaban panjang.
+        import time as _time
+
+        _accum = ""
+        _last_edit = 0.0
+        _last_sent = 0
+        _meta = None
+
+        async for _piece in master_agent_stream(
             user_message=user_message,
             profession=user.profession or "umum",
             history_text=history_text,
@@ -2101,7 +2109,42 @@ async def telegram_webhook(
                 else 4096
             ),
             image_data_urls=image_data_urls,
-        )
+        ):
+            if isinstance(_piece, dict) and _piece.get("__meta__"):
+                _meta = _piece
+                continue
+            if isinstance(_piece, str):
+                _accum += _piece
+                _now = _time.monotonic()
+                if _ph_msg_id is not None and (
+                    _now - _last_edit >= 2.0
+                    or len(_accum) - _last_sent >= 60
+                ):
+                    await _edit_telegram_message(
+                        token,
+                        chat_id,
+                        _ph_msg_id,
+                        _accum + "...",
+                    )
+                    _last_edit = _now
+                    _last_sent = len(_accum)
+
+        # Akhir streaming: tampilkan jawaban final + opsi tindakan selanjutnya.
+        _pt = max(0, int((_meta or {}).get("prompt_tokens", 0) or 0))
+        _ct = max(0, int((_meta or {}).get("completion_tokens", 0) or 0))
+        _tt = (_meta or {}).get("total_tokens")
+        if not _tt:
+            _tt = _pt + _ct
+        answer = (_meta or {}).get("answer", "") or _accum
+        result = {
+            "answer": answer,
+            "skill": (_meta or {}).get("provider_route", "general"),
+            "prompt_tokens": _pt,
+            "completion_tokens": _ct,
+            "total_tokens": _tt,
+            "model": (_meta or {}).get("model"),
+            "provider": (_meta or {}).get("provider", "unknown"),
+        }
 
     except ProviderCallError as exc:
         if reservation is not None and exc.safe_to_refund:
