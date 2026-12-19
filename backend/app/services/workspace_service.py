@@ -611,7 +611,7 @@ def _read_file_unlocked(
         max_chars = max(1, min(int(max_chars), MAX_READ_CHARS))
 
         ext_lower = original.suffix.lower()
-        if ext_lower in {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac"} and (
+        if ext_lower in {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac", ".mp4", ".mov", ".mkv", ".avi", ".3gp"} and (
             not extract_path.is_file() or extract_path.stat().st_size == 0
         ):
             from app.services.audio_transcription_service import transcribe_audio_bytes

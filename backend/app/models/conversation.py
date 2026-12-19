@@ -26,6 +26,7 @@ class Conversation(Base):
     pending_file_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     pending_file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     pending_file_ext: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    pending_file_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
 
 class Message(Base):

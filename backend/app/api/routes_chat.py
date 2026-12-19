@@ -706,6 +706,7 @@ def _chat_impl(
         map_option_to_instruction,
     )
     from app.services.workspace_service import WorkspaceError
+    from app.services.audio_transcription_service import VIDEO_EXTENSIONS
     is_web_chat = reservation_reference is None
     try:
         cmd_res = handle_web_chat_command(db, current_user, data.message, conv_id=conv.id, template_id=data.template_id) if is_web_chat else None
@@ -747,7 +748,10 @@ def _chat_impl(
 
     # --- Menu-first file upload flow ---
     # Jika ada file yang tertunda (pending) dan pengguna memilih opsi, proses file pending tersebut.
-    if conv and conv.pending_file_content and _resolved_option_text:
+    if conv and _resolved_option_text and (
+        conv.pending_file_content
+        or (conv.pending_file_id and conv.pending_file_ext in VIDEO_EXTENSIONS)
+    ):
         option_instruction = map_option_to_instruction(_resolved_option_text)
         file_block = (
             f"{option_instruction}\n\n"
@@ -757,9 +761,42 @@ def _chat_impl(
         )
         attached_ext = conv.pending_file_ext or ""
         attached_filename = conv.pending_file_name or "dokumen"
+        pending_file_id = conv.pending_file_id
+
+        # C14: ekstraksi frame visual video untuk vision saat file pending diproses.
+        if pending_file_id and attached_ext in VIDEO_EXTENSIONS:
+            try:
+                from app.services.video_frames_service import get_workspace_video_frames
+
+                _video_frames = get_workspace_video_frames(
+                    str(current_user.id), pending_file_id
+                )
+            except Exception:
+                _video_frames = []
+            if _video_frames:
+                image_data_urls = _video_frames
+                file_context = {
+                    "id": pending_file_id,
+                    "filename": attached_filename,
+                    "frames": len(_video_frames),
+                }
+                _frame_labels = "\n".join(
+                    f"- Frame {i}" for i in range(1, len(_video_frames) + 1)
+                )
+                file_block += (
+                    f"\nCATATAN VIDEO VISION: {len(_video_frames)} frame dari video "
+                    f"terlampir mengikuti pesan ini secara berurutan:\n{_frame_labels}\n"
+                    "Frame di atas adalah cuplikan visual nyata dari video (yang tampak "
+                    "di layar: slide, papan tulis, objek, teks). Gabungkan isi visual "
+                    "frame dengan transkrip audio pada dokumen di atas bila membahas "
+                    "video ini, sebutkan sebagai Frame 1, Frame 2, dst. sesuai urutan. "
+                    "DILARANG mengarang isi frame yang tidak terlihat.\n"
+                )
+
         conv.pending_file_content = None
         conv.pending_file_name = None
         conv.pending_file_ext = None
+        conv.pending_file_id = None
         db.add(conv)
         db.commit()
         data.file_id = None
@@ -778,6 +815,7 @@ def _chat_impl(
             conv.pending_file_content = text
             conv.pending_file_name = attached_filename
             conv.pending_file_ext = attached_ext
+            conv.pending_file_id = data.file_id
             db.add(conv)
             db.commit()
         except (WorkspaceError, OSError, ValueError):
@@ -1094,6 +1132,10 @@ def _chat_impl(
     _save_message(db, conv.id, "user", data.message)
 
     try:
+        import sys as _sys
+        _debug_frames = len(image_data_urls or [])
+        _debug_file_block = len(file_block or "")
+        print(f"[C14_DEBUG] image_data_urls={_debug_frames} file_block_len={_debug_file_block} effective_user_message={effective_user_message[:60]!r}", file=_sys.stderr)
         result = master_agent(
             user_message=effective_user_message,
             profession=current_user.profession or "umum",
