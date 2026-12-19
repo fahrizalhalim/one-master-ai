@@ -90,3 +90,16 @@ Tes: test_point5_hardening.py baru (11 kasus) + penyesuaian patch target test_ra
 
 ## 20. SELESAI (16 Des 2026) — B9 token pendek + refresh per perangkat
 Token akses kini 15 menit (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 15) menggantikan 24 jam; refresh token opaque 30 hari (`REFRESH_TOKEN_EXPIRE_DAYS`) dalam cookie HttpOnly `omai_refresh` ber-path `/api/v1/auth`, hanya hash SHA-256 yang disimpan di tabel baru `refresh_sessions` (per perangkat: user_agent, ip, snapshot `token_version`, `expires_at`, `revoked_at`+`revoked_reason`, `last_used_at`). `POST /auth/refresh` melakukan rotasi (token lama dicabut beralasan `rotated`); grace 10 detik khusus baris `rotated` untuk tab yang balapan; reuse di luar grace = deteksi pencurian → seluruh sesi refresh akun dicabut. `POST /auth/logout` mencabut perangkat ini saja; `logout-all` dan ganti-password mencabut semua (+ ganti password menerbitkan sesi baru bagi perangkat aktif). `/auth/me` menerbitkan sesi refresh bagi pengguna lama yang belum punya cookie. Frontend `auth-context.tsx`: single-flight silent-refresh saat bootstrap/polling 401, adopsi token segar dari `/auth/me` hanya saat token berjalan kedaluwarsa/<60 dtk agar tidak me-reset komponen. Tes baru `test_b9_refresh_tokens.py` (10 kasus); suite penuh 398 passed. Live terverifikasi: exp akses tepat 900 dtk, rotasi cookie, reuse→401+revoke-all (token terbaru ikut 401), logout→refresh 401, login ulang normal.
+
+## 21. SIAP DIA PLIKAN — @SUperOMAI_bot sebagai Admin File Bot (belum di-deploy)
+
+Perubahan telah disiapkan di `/tmp/kilo/` tetapi file sumber yang terkait adalah **immutable** (`chattr +i`), sehingga belum dapat ditulis. Perlu `chattr -i` terlebih dahulu sebelum menyalin:
+
+- `/tmp/kilo/.env` → `/home/ubuntu/one-master-ai/.env`: ganti `OMAI_ADMIN_TELEGRAM_BOT_TOKEN` → `8984409346:AAFQ0BnZDIEHdtD9oWqB6b_flrd6KaDEeqo`, tambah `OMAI_ADMIN_TELEGRAM_BOT_USERNAME=SUperOMAI_bot`
+- `/tmp/kilo/config.py` → `/home/ubuntu/one-master-ai/backend/app/core/config.py`: tambah `OMAI_ADMIN_TELEGRAM_BOT_USERNAME`
+- `/tmp/kilo/routes_telegram_admin_bot.py` → `/home/ubuntu/one-master-ai/backend/app/api/routes_telegram_admin_bot.py`: tambah perintah file admin (`/files <email>`, `/download <email> <id>`, `/delete <email> <id>`) dengan dukungan preview teks PDF/DOCX, audit log, dan rate limit
+
+Setelah diterapkan, admin dengan Telegram ID `9206637444` (atau user role=admin via TelegramCentralLink) dapat mengelola file apapun melalui bot `@SUperOMAI_bot`, khususnya PDF dan DOCX.
+
+## Urutan rekomendasi tersisa
+Push → B6 → B9/B10 → B8 → E19 → C13–C15 (bila diminta) → B11 (bila pakai gateway) → Deploy @SUperOMAI_bot (bagian 21).
