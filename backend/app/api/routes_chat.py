@@ -619,6 +619,39 @@ def _latest_document_file_id(user_id: str) -> str | None:
     except Exception:
         return None
 
+def _compact_document_with_audit(raw_text: str) -> str:
+    import re
+    raw = str(raw_text or "")
+    words = len(re.findall(r"\b\w+\b", raw))
+    dbl_spaces = len(re.findall(r"[A-Za-z0-9.,;:] {2,}[A-Za-z0-9]", raw))
+    glued = list(dict.fromkeys(
+        re.findall(r"[a-z]{3,}[.;:,][A-Z][a-z]{2,}", raw)
+    ))[:12]
+    headings = re.findall(r"(?m)^(\d+(?:\.\d+){1,3})\s+([^\n]{3,55})", raw)
+    heading_list = ", ".join(f"{n} {t.strip()}" for n, t in headings[:45])
+
+    text = re.sub(r"\.{4,}", " ", raw)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    m = re.search(r"\n\s*LAMPIRAN\b", text, flags=re.IGNORECASE)
+    if m and len(text) - m.start() > 2200:
+        head = text[:m.start()]
+        tail = text[m.start():]
+        text = (
+            f"{head}\n\n{tail[:1100]}\n"
+            "[... bagian tengah kode/lampiran dipadatkan otomatis ...]\n"
+            f"{tail[-800:]}"
+        )
+
+    audit = (
+        "[HASIL AUDIT OTOMATIS SISTEM (PRE-CHECK)]\n"
+        f"- Estimasi jumlah kata utuh: {words} kata\n"
+        f"- Spasi ganda antar-kata terdeteksi: {dbl_spaces} titik\n"
+        f"- Contoh tanda baca tanpa spasi: {', '.join(glued) if glued else 'tidak ditemukan'}\n"
+        f"- Urutan nomor subbab terdeteksi: {heading_list or 'tidak terdeteksi'}\n\n"
+    )
+    return audit + text.strip()
 
 def _chat_impl(
     data: ChatRequest,
@@ -666,6 +699,11 @@ def _chat_impl(
         handle_web_chat_command,
         is_pure_export_command,
         try_export_last_assistant_message,
+    )
+    from app.services.file_followups import (
+        build_file_followup_block,
+        followup_actions,
+        map_option_to_instruction,
     )
     from app.services.workspace_service import WorkspaceError
     is_web_chat = reservation_reference is None
@@ -745,7 +783,6 @@ def _chat_impl(
         except (WorkspaceError, OSError, ValueError):
             raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan atau tidak dapat dibaca.")
 
-        from app.services.file_followups import build_file_followup_block, followup_actions, map_option_to_instruction
         _figure_count = 0
         _options_block = build_file_followup_block(
             attached_ext, attached_filename, current_user.profession or "umum", _figure_count
@@ -807,42 +844,6 @@ def _chat_impl(
         history_text = "\n\n".join(
             part for part in (history_text, past_history_text) if part
         )
-
-    # Konteks file langsung menggunakan Workspace agar Uploads dan Hasil AI
-    # sama-sama dapat diakses, tetap dengan pembatasan pemilik file.
-    def _compact_document_with_audit(raw_text: str) -> str:
-        import re
-        raw = str(raw_text or "")
-        words = len(re.findall(r"\b\w+\b", raw))
-        dbl_spaces = len(re.findall(r"[A-Za-z0-9.,;:] {2,}[A-Za-z0-9]", raw))
-        glued = list(dict.fromkeys(
-            re.findall(r"[a-z]{3,}[.;:,][A-Z][a-z]{2,}", raw)
-        ))[:12]
-        headings = re.findall(r"(?m)^(\d+(?:\.\d+){1,3})\s+([^\n]{3,55})", raw)
-        heading_list = ", ".join(f"{n} {t.strip()}" for n, t in headings[:45])
-
-        text = re.sub(r"\.{4,}", " ", raw)
-        text = re.sub(r"[ \t]{2,}", " ", text)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-
-        m = re.search(r"\n\s*LAMPIRAN\b", text, flags=re.IGNORECASE)
-        if m and len(text) - m.start() > 2200:
-            head = text[:m.start()]
-            tail = text[m.start():]
-            text = (
-                f"{head}\n\n{tail[:1100]}\n"
-                "[... bagian tengah kode/lampiran dipadatkan otomatis ...]\n"
-                f"{tail[-800:]}"
-            )
-
-        audit = (
-            "[HASIL AUDIT OTOMATIS SISTEM (PRE-CHECK)]\n"
-            f"- Estimasi jumlah kata utuh: {words} kata\n"
-            f"- Spasi ganda antar-kata terdeteksi: {dbl_spaces} titik\n"
-            f"- Contoh tanda baca tanpa spasi: {', '.join(glued) if glued else 'tidak ditemukan'}\n"
-            f"- Urutan nomor subbab terdeteksi: {heading_list or 'tidak terdeteksi'}\n\n"
-        )
-        return audit + text.strip()
 
     # Deteksi otomatis pembuatan dokumen (semua format) & konteks unggahan terakhir untuk web chat.
     web_doc_request: tuple[str, str] | None = None
