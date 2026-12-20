@@ -1,15 +1,11 @@
-"""Webhook Bot Admin Telegram (@OMAI_admin_bot) — Admin + File Pribadi User.
+"""Webhook Bot Admin Telegram (@OMAI_admin_bot) — Panel Admin (User Management).
 
-Bot ini berperan ganda:
-1. Bot admin (perintah operasional) untuk role=admin.
-2. Bot kerja pribadi user untuk mengelola file sendiri (PDF, DOCX, dll.)
-   melalui perintah /files, /download, /delete, /saldo tanpa parameter email.
+Bot ini khusus untuk administrator (role=admin) guna mengelola user:
+- /cek_user, /topup, /set_paket, /expiring, /stats, /health
+- /users_tg, /broadcast (/bc), /dm (/pesan)
 
-Akses dibagi:
-- Semua user yang sudah link via /start bisa gunakan perintah pribadi.
-- Perintah admin (/broadcast, /topup, /set_paket, /dm, /users_tg, /cek_user,
-  /expiring, /stats, /health) serta /files /download /delete dengan parameter
-  email hanya untuk role=admin.
+Manajemen file pribadi dan admin-by-email TIDAK tersedia di bot ini.
+Gunakan bot utama untuk file sendiri.
 """
 
 import asyncio
@@ -18,7 +14,6 @@ import secrets
 import shutil
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -34,7 +29,6 @@ from app.core.config import (
     OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET,
     OMAI_TELEGRAM_BOT_TOKEN,
 )
-from app.api.routes_files import ALLOWED_EXT, MAX_SIZE, _user_dir, extract_text
 from app.models.admin_action_log import AdminActionLog  # noqa: F401
 from app.models.database import get_db
 from app.models.subscription import (
@@ -46,17 +40,6 @@ from app.models.subscription import (
 from app.models.telegram_central_link import TelegramCentralLink
 from app.models.token_usage import TokenUsage
 from app.models.user import User
-from app.services.storage_service import (
-    calculate_storage_usage,
-    get_storage_policy,
-    user_storage_lock,
-)
-from app.services.workspace_service import (
-    WorkspaceError,
-    _validated_user_dir,
-    find_file_by_id,
-    _unlink_workspace_file,
-)
 
 logger = logging.getLogger(__name__)
 WIT_TZ = ZoneInfo("Asia/Jayapura")
@@ -80,39 +63,22 @@ HELP_TEXT_ADMIN = (
     "• `/expiring [hari]` — Langganan akan habis\n"
     "• `/stats` — Ringkasan statistik sistem\n"
     "• `/health` — Status database, disk & bot\n\n"
-    "Manajemen File User (admin):\n"
-    "• `/files <email>` — Daftar file user lain\n"
-    "• `/download <email> <id_file>` — Unduh file user lain\n"
-    "• `/delete <email> <id_file>` — Hapus file user lain\n\n"
-    "Perintah Pribadi (semua user terlink):\n"
-    "• `/files` — Daftar file sendiri\n"
-    "• `/download <id_file>` — Unduh file sendiri\n"
-    "• `/delete <id_file>` — Hapus file sendiri\n"
-    "• `/saldo` — Cek saldo token & paket\n"
+    "Perintah Umum:\n"
     "• `/start <kode>` — Hubungkan akun Telegram ini\n"
     "• `/help` — Tampilkan bantuan ini\n"
 )
 
 HELP_TEXT_USER = (
-    f"🤖 **@{ADMIN_USERNAME} — Bot Kerja Pribadi**\n\n"
-    "Manajemen File Sendiri:\n"
-    "• `/files` — Daftar file tersimpan (PDF, DOCX, dll.)\n"
-    "• `/download <id_file>` — Unduh file (dengan preview teks)\n"
-    "• `/delete <id_file>` — Hapus file permanen\n\n"
-    "Info Akun:\n"
-    "• `/saldo` — Cek saldo token & paket langganan\n"
-    "• `/start <kode>` — Hubungkan akun ONE MASTER AI Anda\n"
-    "• `/help` — Tampilkan bantuan ini\n\n"
-    "Catatan: Hubungkan dulu akun Anda melalui tautan pengaitan dari halaman "
-    "pengaturan ONE MASTER AI (web), lalu kirim `/start <kode>` di sini."
+    f"🤖 **@{ADMIN_USERNAME} — Bot Admin ONE MASTER AI**\n\n"
+    "Bot ini hanya untuk administrator (role=admin) guna mengelola user.\n"
+    "Untuk manajemen file pribadi, silakan gunakan bot utama ONE MASTER AI.\n"
+    "Ketik /start <kode> jika Anda adalah admin dan ingin menghubungkan akun."
 )
 
 ADMIN_ONLY_COMMANDS = {
     "/broadcast", "/bc", "/dm", "/pesan", "/cek_user", "/topup",
     "/set_paket", "/expiring", "/stats", "/health", "/users_tg",
 }
-
-ADMIN_FILE_COMMANDS_WITH_EMAIL = {"/files", "/download", "/delete"}
 
 
 def _set_admin_commands(token: str) -> None:
@@ -122,10 +88,6 @@ def _set_admin_commands(token: str) -> None:
     commands = [
         {"command": "start", "description": "Hubungkan akun & tampilkan bantuan"},
         {"command": "help", "description": "Daftar perintah bot"},
-        {"command": "files", "description": "Daftar file tersimpan"},
-        {"command": "download", "description": "Unduh file (gunakan ID)"},
-        {"command": "delete", "description": "Hapus file (gunakan ID)"},
-        {"command": "saldo", "description": "Cek saldo token & paket"},
     ]
     # Admin-only commands are not registered as bot commands (appear in help text only)
     try:
@@ -162,34 +124,6 @@ async def _tg_send(bot_token: str, chat_id: int, text_msg: str) -> tuple[bool, s
             return False, err
     except Exception as exc:
         logger.error("_tg_send exception ke chat_id=%s: %s", chat_id, str(exc))
-        return False, str(exc)
-
-
-async def _tg_send_document(
-    bot_token: str, chat_id: int, path: Path, original_name: str
-) -> tuple[bool, str]:
-    """Kirim dokumen asli ke user/admin via Telegram."""
-    if not bot_token:
-        return False, "Token bot belum dikonfigurasi."
-    url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-    try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            with path.open("rb") as fh:
-                res = await client.post(
-                    url,
-                    data={"chat_id": str(chat_id)},
-                    files={
-                        "document": (
-                            Path(original_name).name[:120],
-                            fh,
-                            "application/octet-stream",
-                        )
-                    },
-                )
-            if res.status_code == 200 and res.json().get("ok"):
-                return True, "ok"
-            return False, f"HTTP {res.status_code}: {res.text[:160]}"
-    except Exception as exc:
         return False, str(exc)
 
 
@@ -273,9 +207,6 @@ ADMIN_ACTION_RATE_LIMIT = {
     "/topup": (20, 3600),
     "/set_paket": (20, 3600),
     "/dm": (30, 3600),
-    "/files": (30, 3600),
-    "/download": (30, 3600),
-    "/delete": (30, 3600),
 }
 
 
@@ -298,38 +229,6 @@ def _check_admin_rate_limit(db: Session, action: str, admin_tg_id: int) -> str |
     if count >= max_calls:
         return f"⏳ Batas {action}/{window} detik tercapai ({count}/{max_calls}). Coba beberapa saat lagi."
     return None
-
-
-def _lookup_user_by_email(db: Session, email: str) -> User | None:
-    return db.query(User).filter(func.lower(User.email) == email.lower()).first()
-
-
-def _list_user_files(user_dir: Path) -> list[dict]:
-    entries = []
-    if not user_dir.exists():
-        return entries
-    for path in sorted(user_dir.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
-        if not path.is_file():
-            continue
-        if not path.stem.isalnum():
-            continue
-        if path.name.endswith(".name.txt") or path.name.endswith(".extract.txt"):
-            continue
-        name_path = user_dir / f"{path.stem}.name.txt"
-        original_name = (
-            name_path.read_text(encoding="utf-8", errors="ignore").strip()
-            if name_path.is_file()
-            else path.name
-        )
-        entries.append(
-            {
-                "id": path.stem,
-                "name": original_name[:120],
-                "size": path.stat().st_size,
-                "path": path,
-            }
-        )
-    return entries
 
 
 @router.post("/webhook")
@@ -363,6 +262,8 @@ async def telegram_admin_webhook(
     # Cek apakah user sudah terlink (via TelegramCentralLink)
     linked_user = _get_linked_user(db, int(tg_user_id))
     is_admin = _is_admin_user(db, int(tg_user_id))
+    # Admin yang belum ter-link: audit log pakai None (nullable), admin_tg_id tetap identitas.
+    admin_actor_id = linked_user.id if linked_user is not None else None
 
     parts = text_in.split(None, 1)
     cmd = parts[0].split("@", 1)[0].lower()
@@ -461,430 +362,39 @@ async def telegram_admin_webhook(
     # /help — Tampilkan bantuan sesuai status
     # =====================================================================
     if cmd == "/help":
-        if linked_user is None:
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), HELP_TEXT_USER)
-        elif is_admin:
+        if is_admin:
             await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), HELP_TEXT_ADMIN)
+        elif linked_user is None:
+            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), HELP_TEXT_USER)
         else:
             await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), HELP_TEXT_USER)
         return {"ok": True}
 
     # =====================================================================
-    # Tidak ada link — tolak semua perintah kecuali /start dan /help
+    # Otorisasi — bot ini hanya untuk admin (manajemen user).
+    # Admin (whitelist atau linked role=admin) boleh pakai perintah operasional
+    # TANPA link akun. Non-admin selalu ditolak kecuali /start dan /help.
     # =====================================================================
-    if linked_user is None:
+    if not is_admin and cmd not in {"/start", "/help"}:
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
             int(chat_id),
-            "⛔ Akun belum terhubung. Kirim /start untuk melihat cara menghubungkan.",
+            "⛔ Bot ini hanya untuk administrator (role=admin).",
         )
         return {"ok": True}
 
     # =====================================================================
-    # Admin-only commands — tolak jika bukan admin
+    # Manajemen file & saldo pribadi TIDAK ada di bot admin ini.
+    # Ditolak dengan jelas; gunakan bot utama ONE MASTER AI.
     # =====================================================================
-    if cmd in ADMIN_ONLY_COMMANDS and not is_admin:
+    if cmd in {"/files", "/download", "/delete", "/saldo"}:
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
             int(chat_id),
-            "⛔ Perintah ini khusus admin ONE MASTER AI.",
+            "ℹ️ Manajemen file & saldo pribadi tidak dikelola di bot admin ini. "
+            "Gunakan bot utama ONE MASTER AI untuk file dan saldo Anda.",
         )
         return {"ok": True}
-
-    # =====================================================================
-    # Perintah file dengan parameter email — admin only
-    # =====================================================================
-    if cmd in ADMIN_FILE_COMMANDS_WITH_EMAIL and not arg_str:
-        # Tanpa parameter email → treated as personal command below
-        pass
-
-    # =====================================================================
-    # PERSONAL FILE COMMANDS (no email parameter) — any linked user
-    # =====================================================================
-
-    if cmd == "/files" and not arg_str:
-        rate_err = _check_admin_rate_limit(db, "/files", int(tg_user_id))
-        if rate_err:
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
-            return {"ok": True}
-
-        try:
-            user_dir = _validated_user_dir(linked_user.id)
-        except WorkspaceError:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "❌ Direktori penyimpanan tidak dapat diakses.",
-            )
-            return {"ok": True}
-
-        entries = _list_user_files(user_dir)
-        _log_admin_action(
-            db, action="/files", target_email=linked_user.email,
-            detail=f"listed={len(entries)}", admin_user_id=linked_user.id,
-            admin_tg_id=int(tg_user_id),
-        )
-
-        if not entries:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "📁 Tidak ada file tersimpan. Kirim file PDF/DOCX/etc. ke bot ini atau lewat web.",
-            )
-            return {"ok": True}
-
-        lines = [f"📁 FILE ANDA ({len(entries)} file):\n"]
-        for i, e in enumerate(entries[:30], start=1):
-            size_kb = e["size"] / 1024
-            ext = Path(e["name"]).suffix.lower()
-            icon = "📄" if ext in {".pdf", ".docx"} else "📎"
-            lines.append(f"{i}. {icon} {e['name']}\n   ID: {e['id']} | {size_kb:.1f} KB")
-        if len(entries) > 30:
-            lines.append(f"\n...dan {len(entries) - 30} file lainnya.")
-        lines.append("\nUnduh: /download ID_FILE · Hapus: /delete ID_FILE")
-        await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), "\n".join(lines))
-        return {"ok": True}
-
-    if cmd == "/download":
-        if not arg_str:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "Format: /download <id_file>\nContoh: /download 1a2b3c4d",
-            )
-            return {"ok": True}
-
-        file_id = arg_str.strip().lower()
-
-        rate_err = _check_admin_rate_limit(db, "/download", int(tg_user_id))
-        if rate_err:
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
-            return {"ok": True}
-
-        if len(file_id) != 12 or any(c not in "0123456789abcdef" for c in file_id):
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "❌ Format ID file tidak valid (12 karakter hex).",
-            )
-            return {"ok": True}
-
-        try:
-            original = find_file_by_id(linked_user.id, file_id)
-            user_dir = _validated_user_dir(linked_user.id)
-        except WorkspaceError:
-            original = None
-
-        if original is None:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "❌ File tidak ditemukan atau ID tidak valid.",
-            )
-            return {"ok": True}
-
-        name_path = user_dir / f"{file_id}.name.txt"
-        original_name = (
-            name_path.read_text(encoding="utf-8", errors="ignore").strip()
-            if name_path.is_file()
-            else original.name
-        )
-        file_size = original.stat().st_size
-        ext = Path(original_name).suffix.lower()
-
-        _log_admin_action(
-            db, action="/download", target_email=linked_user.email,
-            detail=f"file_id={file_id} name={original_name}",
-            admin_user_id=linked_user.id, admin_tg_id=int(tg_user_id),
-        )
-
-        if ext in {".pdf", ".docx"}:
-            extracted = extract_text(original, ext)
-            preview = extracted[:2000] if extracted else "(tidak ada teks yang dapat diekstrak)"
-            preview_msg = (
-                f"📄 **Preview:** {original_name}\n"
-                f"• ID: {file_id}\n• Ukuran: {file_size} byte\n"
-                f"• Tipe: {ext}\n\n**Isi (2000 karakter pertama):**\n{preview}"
-            )
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), preview_msg)
-
-        ok, err = await _tg_send_document(
-            OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), original, original_name
-        )
-        if ok:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                f"✅ File terkirim: {original_name}",
-            )
-        else:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                f"❌ Gagal mengirim file: {err}",
-            )
-        return {"ok": True}
-
-    if cmd == "/delete":
-        if not arg_str:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "Format: /delete <id_file>\nContoh: /delete 1a2b3c4d",
-            )
-            return {"ok": True}
-
-        file_id = arg_str.strip().lower()
-
-        rate_err = _check_admin_rate_limit(db, "/delete", int(tg_user_id))
-        if rate_err:
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
-            return {"ok": True}
-
-        if len(file_id) != 12 or any(c not in "0123456789abcdef" for c in file_id):
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "❌ Format ID file tidak valid (12 karakter hex).",
-            )
-            return {"ok": True}
-
-        with user_storage_lock(linked_user.id):
-            try:
-                original = find_file_by_id(linked_user.id, file_id)
-                user_dir = _validated_user_dir(linked_user.id)
-            except WorkspaceError:
-                original = None
-
-            if original is None:
-                reply = "❌ File tidak ditemukan atau ID tidak valid."
-            else:
-                name_path = user_dir / f"{file_id}.name.txt"
-                original_name = (
-                    name_path.read_text(encoding="utf-8", errors="ignore").strip()
-                    if name_path.is_file()
-                    else original.name
-                )
-                targets = [
-                    original.parent / f"{file_id}.extract.txt",
-                    original.parent / f"{file_id}.name.txt",
-                    original,
-                ]
-                try:
-                    for target in targets:
-                        _unlink_workspace_file(user_dir, target)
-                    reply = f"✅ File berhasil dihapus: {original_name}"
-                except OSError:
-                    reply = (
-                        "❌ Penghapusan file tidak selesai dengan aman. "
-                        "Hubungi administrator."
-                    )
-
-        _log_admin_action(
-            db, action="/delete", target_email=linked_user.email,
-            detail=f"file_id={file_id}", admin_user_id=linked_user.id,
-            admin_tg_id=int(tg_user_id),
-        )
-        await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), reply)
-        return {"ok": True}
-
-    # =====================================================================
-    # /saldo — Cek saldo & paket (personal)
-    # =====================================================================
-    if cmd == "/saldo":
-        rate_err = _check_admin_rate_limit(db, "/saldo", int(tg_user_id))
-        if rate_err:
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
-            return {"ok": True}
-
-        wallet = db.query(TokenWallet).filter(TokenWallet.user_id == linked_user.id).first()
-        topup_bal = int(wallet.topup_balance or 0) if wallet else 0
-
-        now = _now_wit_naive()
-        sub_row = (
-            db.query(UserSubscription, SubscriptionPlan)
-            .join(SubscriptionPlan, UserSubscription.plan_id == SubscriptionPlan.id)
-            .filter(UserSubscription.user_id == linked_user.id)
-            .order_by(UserSubscription.current_period_end.desc())
-            .first()
-        )
-        if sub_row:
-            sub, plan = sub_row
-            is_curr = sub.status == "active" and sub.current_period_end > now
-            sisa_hari = max(0, (sub.current_period_end - now).days) if is_curr else 0
-            paket_info = (
-                f"{plan.name} ({plan.code}) — {'Aktif' if is_curr else sub.status}, "
-                f"sisa {sisa_hari} hari"
-            )
-        else:
-            paket_info = "Tidak ada langganan"
-
-        reply = (
-            f"💰 **Saldo & Paket**\n\n"
-            f"• Email: {linked_user.email}\n"
-            f"• Role: {linked_user.role}\n"
-            f"• Saldo Token: {topup_bal:,}\n"
-            f"• Paket: {paket_info}"
-        )
-        await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), reply)
-        return {"ok": True}
-
-    # =====================================================================
-    # ADMIN COMMANDS WITH EMAIL PARAMETER (/files <email>, /download, /delete)
-    # =====================================================================
-
-    if cmd in ADMIN_FILE_COMMANDS_WITH_EMAIL:
-        # These require email parameter + admin status (already checked above)
-        dl_parts = arg_str.split(None, 1)
-        if len(dl_parts) < 2:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                f"Format: /{cmd[1:]} <email> <id_file>\nContoh: /{cmd[1:]} user@gmail.com 1a2b3c4d",
-            )
-            return {"ok": True}
-
-        target_email, target_id = dl_parts[0].strip(), dl_parts[1].strip().lower()
-
-        rate_err = _check_admin_rate_limit(db, cmd, int(tg_user_id))
-        if rate_err:
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
-            return {"ok": True}
-
-        target_user = _lookup_user_by_email(db, target_email)
-        if target_user is None:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                f"❌ User '{target_email}' tidak ditemukan.",
-            )
-            return {"ok": True}
-
-        if len(target_id) != 12 or any(c not in "0123456789abcdef" for c in target_id):
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "❌ Format ID file tidak valid (12 karakter hex).",
-            )
-            return {"ok": True}
-
-        try:
-            original = find_file_by_id(target_user.id, target_id)
-            user_dir = _validated_user_dir(target_user.id)
-        except WorkspaceError:
-            original = None
-
-        if cmd == "/files":
-            # List another user's files
-            entries = _list_user_files(user_dir)
-            _log_admin_action(
-                db, action="/files", target_email=target_email,
-                detail=f"listed={len(entries)} by admin", admin_user_id=linked_user.id,
-                admin_tg_id=int(tg_user_id),
-            )
-            if not entries:
-                await _tg_send(
-                    OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                    int(chat_id),
-                    f"📁 Tidak ada file untuk user '{target_email}'.",
-                )
-                return {"ok": True}
-            lines = [f"📁 FILE USER: {target_email} ({len(entries)} file):\n"]
-            for i, e in enumerate(entries[:30], start=1):
-                size_kb = e["size"] / 1024
-                ext = Path(e["name"]).suffix.lower()
-                icon = "📄" if ext in {".pdf", ".docx"} else "📎"
-                lines.append(f"{i}. {icon} {e['name']}\n   ID: {e['id']} | {size_kb:.1f} KB")
-            if len(entries) > 30:
-                lines.append(f"\n...dan {len(entries) - 30} file lainnya.")
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), "\n".join(lines))
-            return {"ok": True}
-
-        if original is None:
-            await _tg_send(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                int(chat_id),
-                "❌ File tidak ditemukan atau ID tidak valid untuk user tersebut.",
-            )
-            return {"ok": True}
-
-        name_path = user_dir / f"{target_id}.name.txt"
-        original_name = (
-            name_path.read_text(encoding="utf-8", errors="ignore").strip()
-            if name_path.is_file()
-            else original.name
-        )
-        file_size = original.stat().st_size
-        ext = Path(original_name).suffix.lower()
-
-        _log_admin_action(
-            db, action=cmd, target_email=target_email,
-            detail=f"file_id={target_id} name={original_name} by admin",
-            admin_user_id=linked_user.id, admin_tg_id=int(tg_user_id),
-        )
-
-        if cmd == "/download":
-            if ext in {".pdf", ".docx"}:
-                extracted = extract_text(original, ext)
-                preview = extracted[:2000] if extracted else "(tidak ada teks yang dapat diekstrak)"
-                preview_msg = (
-                    f"📄 **Preview:** {original_name}\n"
-                    f"• User: {target_email}\n• ID: {target_id}\n"
-                    f"• Ukuran: {file_size} byte\n"
-                    f"• Tipe: {ext}\n\n**Isi (2000 karakter pertama):**\n{preview}"
-                )
-                await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), preview_msg)
-
-            ok, err = await _tg_send_document(
-                OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), original, original_name
-            )
-            if ok:
-                await _tg_send(
-                    OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                    int(chat_id),
-                    f"✅ File terkirim: {original_name}",
-                )
-            else:
-                await _tg_send(
-                    OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-                    int(chat_id),
-                    f"❌ Gagal mengirim file: {err}",
-                )
-            return {"ok": True}
-
-        if cmd == "/delete":
-            with user_storage_lock(target_user.id):
-                try:
-                    original = find_file_by_id(target_user.id, target_id)
-                    user_dir = _validated_user_dir(target_user.id)
-                except WorkspaceError:
-                    original = None
-
-                if original is None:
-                    reply = "❌ File tidak ditemukan atau ID tidak valid."
-                else:
-                    name_path = user_dir / f"{target_id}.name.txt"
-                    original_name = (
-                        name_path.read_text(encoding="utf-8", errors="ignore").strip()
-                        if name_path.is_file()
-                        else original.name
-                    )
-                    targets = [
-                        original.parent / f"{target_id}.extract.txt",
-                        original.parent / f"{target_id}.name.txt",
-                        original,
-                    ]
-                    try:
-                        for target in targets:
-                            _unlink_workspace_file(user_dir, target)
-                        reply = f"✅ File berhasil dihapus: {original_name}"
-                    except OSError:
-                        reply = (
-                            "❌ Penghapusan tidak selesai dengan aman. "
-                            "Hubungi administrator."
-                        )
-            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), reply)
-            return {"ok": True}
 
     # =====================================================================
     # EXISTING ADMIN OPERATIONAL COMMANDS
@@ -966,7 +476,7 @@ async def telegram_admin_webhook(
         _log_admin_action(
             db, action="/broadcast",
             detail=f"target={len(links)} sent={sent} failed={failed} msg={arg_str[:200]}",
-            admin_user_id=linked_user.id, admin_tg_id=int(tg_user_id),
+            admin_user_id=admin_actor_id, admin_tg_id=int(tg_user_id),
         )
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
@@ -1019,7 +529,7 @@ async def telegram_admin_webhook(
             db, action="/dm",
             target_email=None if target_key.isdigit() else target_key,
             detail=f"target_tg={target_tg_id} ok={ok} msg={dm_text[:200]}",
-            admin_user_id=linked_user.id, admin_tg_id=int(tg_user_id),
+            admin_user_id=admin_actor_id, admin_tg_id=int(tg_user_id),
         )
         if ok:
             await _tg_send(
@@ -1160,7 +670,7 @@ async def telegram_admin_webhook(
         _log_admin_action(
             db, action="/topup", target_email=u.email,
             detail=f"delta={delta:+d} bal={new_bal:,}",
-            admin_user_id=linked_user.id, admin_tg_id=int(tg_user_id),
+            admin_user_id=admin_actor_id, admin_tg_id=int(tg_user_id),
         )
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
@@ -1244,7 +754,7 @@ async def telegram_admin_webhook(
         _log_admin_action(
             db, action="/set_paket", target_email=u.email,
             detail=f"plan={plan.code} durasi={duration}d bonus={bonus_tokens} bal={new_bal}",
-            admin_user_id=linked_user.id, admin_tg_id=int(tg_user_id),
+            admin_user_id=admin_actor_id, admin_tg_id=int(tg_user_id),
         )
         bal_line = f"\n• Saldo top-up baru: {new_bal:,}" if new_bal is not None else ""
         await _tg_send(

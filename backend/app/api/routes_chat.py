@@ -811,6 +811,16 @@ def _chat_impl(
             )
             attached_ext = _Path(file_result.get("filename", "")).suffix.lower()
             attached_filename = file_result.get("filename", "file ini")
+        except (WorkspaceError, OSError, ValueError):
+            raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan atau tidak dapat dibaca.")
+
+        from app.api.routes_files import IMAGE_EXTENSIONS
+
+        # Gambar diproses langsung melalui jalur vision (bukan ditahan di menu
+        # pertama), sehingga perintah lanjutan dan balasan opsi bernomor (mis.
+        # "3" untuk OCR) tetap mengikat gambar yang baru diunggah sebagai sumber
+        # visual. Non-gambar tetap menggunakan alur menu pertama (paritas web).
+        if attached_ext not in IMAGE_EXTENSIONS:
             text = _compact_document_with_audit(file_result.get("content") or "")
             conv.pending_file_content = text
             conv.pending_file_name = attached_filename
@@ -818,35 +828,33 @@ def _chat_impl(
             conv.pending_file_id = data.file_id
             db.add(conv)
             db.commit()
-        except (WorkspaceError, OSError, ValueError):
-            raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan atau tidak dapat dibaca.")
 
-        _figure_count = 0
-        _options_block = build_file_followup_block(
-            attached_ext, attached_filename, current_user.profession or "umum", _figure_count
-        )
-        _actions = followup_actions(attached_ext, current_user.profession or "umum", _figure_count)
+            _figure_count = 0
+            _options_block = build_file_followup_block(
+                attached_ext, attached_filename, current_user.profession or "umum", _figure_count
+            )
+            _actions = followup_actions(attached_ext, current_user.profession or "umum", _figure_count)
 
-        _save_message(db, conv.id, "user", data.message)
-        asst_msg = Message(
-            conversation_id=conv.id,
-            role="assistant",
-            content=_options_block,
-            skill="file_menu",
-        )
-        db.add(asst_msg)
-        conv.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        db.commit()
-        db.refresh(asst_msg)
-        return ChatResponse(
-            conversation_id=conv.id,
-            skill="file_menu",
-            answer=_options_block,
-            assistant_message_id=asst_msg.id,
-            document_content=None,
-            file_context=None,
-            actions=_actions,
-        )
+            _save_message(db, conv.id, "user", data.message)
+            asst_msg = Message(
+                conversation_id=conv.id,
+                role="assistant",
+                content=_options_block,
+                skill="file_menu",
+            )
+            db.add(asst_msg)
+            conv.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
+            db.refresh(asst_msg)
+            return ChatResponse(
+                conversation_id=conv.id,
+                skill="file_menu",
+                answer=_options_block,
+                assistant_message_id=asst_msg.id,
+                document_content=None,
+                file_context=None,
+                actions=_actions,
+            )
 
     history_text = _build_bounded_conversation_history(
         history,

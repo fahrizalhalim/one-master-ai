@@ -487,6 +487,87 @@ class TelegramAdminApprovalTests(unittest.TestCase):
         self.assertFalse(result, "tanpa konfigurasi token -> False")
         print("LULUS: notifikasi registrasi tidak crash tanpa konfigurasi")
 
+    # --- Admin bot: unlinked admin boleh operasional, pribadi butuh link ---
+
+    def _post_admin_webhook(self, tg_user_id, text, secret="test-admin-secret", chat_id=None):
+        from app.api import routes_telegram_admin_bot as adm
+
+        sent = []
+
+        async def fake_send(token, chat_id_arg, msg):
+            sent.append(msg)
+            return True, "ok"
+
+        allowed = str(chat_id if chat_id is not None else tg_user_id)
+        with patch.object(adm, "OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET", secret), \
+             patch.object(adm, "OMAI_ADMIN_TELEGRAM_BOT_TOKEN", "123:test"), \
+             patch.object(adm, "OMAI_ADMIN_TELEGRAM_CHAT_IDS", allowed), \
+             patch.object(adm, "_tg_send", side_effect=fake_send):
+            response = self.client.post(
+                "/api/v1/telegram-admin/webhook",
+                json={
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 1,
+                        "from": {"id": tg_user_id, "is_bot": False, "first_name": "T"},
+                        "chat": {"id": tg_user_id, "type": "private"},
+                        "date": 0,
+                        "text": text,
+                    },
+                },
+                headers={"X-Telegram-Bot-Api-Secret-Token": secret},
+            )
+        self.assertEqual(response.status_code, 200)
+        return sent
+
+    def test_18_unlinked_admin_can_use_operational_commands(self):
+        # Admin whitelist TAPI belum ter-link: /stats harus jalan tanpa /start link.
+        sent = self._post_admin_webhook(888001, "/stats")
+        self.assertTrue(any("STATISTIK" in m for m in sent),
+                        f"admin unlinked harus dapat stats, dapat: {sent}")
+        print("LULUS: admin unlinked bisa /stats tanpa link")
+
+    def test_19_unlinked_admin_file_and_saldo_rejected(self):
+        # /saldo dan /files (pribadi) DIHAPUS dari bot admin: tolak dengan pesan
+        # "tidak dikelola di bot admin ini", bukan minta link.
+        for cmd in ("/saldo", "/files", "/files somebody@example.com",
+                    "/download somebody@example.com 1a2b3c4d",
+                    "/delete somebody@example.com 1a2b3c4d"):
+            sent = self._post_admin_webhook(888002, cmd)
+            self.assertTrue(
+                any("tidak dikelola di bot admin" in m.lower() for m in sent),
+                f"admin unlinked {cmd} harus tolak (bukan minta link), dapat: {sent}",
+            )
+        print("LULUS: admin unlinked /files & /saldo ditolak (bukan minta link)")
+
+    def test_20_non_admin_file_by_email_rejected(self):
+        # /files <email> untuk non-admin: tolak "hanya untuk administrator".
+        sent = self._post_admin_webhook(888004, f"/files {self.owner1.email}", chat_id=888001)
+        self.assertTrue(
+            any("hanya untuk administrator" in m.lower() for m in sent),
+            f"non-admin /files <email> harus ditolak, dapat: {sent}",
+        )
+        print("LULUS: non-admin /files <email> ditolak")
+
+    def test_21_non_admin_unlinked_is_rejected(self):
+        # ID 888005 bukan admin whitelist: kirim /stats -> tolak.
+        sent = self._post_admin_webhook(888005, "/stats", chat_id=888001)
+        self.assertTrue(
+            any("hanya untuk administrator" in m.lower() for m in sent),
+            f"non-admin unlinked harus tolak, dapat: {sent}",
+        )
+        print("LULUS: non-admin unlinked ditolak")
+
+    def test_22_admin_help_has_no_file_commands(self):
+        # /help untuk admin tidak boleh menyebut perintah file/saldo pribadi.
+        sent = self._post_admin_webhook(888006, "/help")
+        joined = " ".join(sent).lower()
+        self.assertNotIn("/files", joined, "HELP admin tidak boleh menyebut /files")
+        self.assertNotIn("/download", joined, "HELP admin tidak boleh menyebut /download")
+        self.assertNotIn("/delete", joined, "HELP admin tidak boleh menyebut /delete")
+        self.assertNotIn("/saldo", joined, "HELP admin tidak boleh menyebut /saldo")
+        print("LULUS: HELP admin tanpa perintah file/saldo")
+
 
 if __name__ == "__main__":
     try:
