@@ -1,4 +1,4 @@
-"""Webhook Bot Admin Telegram (@SUperOMAI_bot) — Admin + File Pribadi User.
+"""Webhook Bot Admin Telegram (@OMAI_admin_bot) — Admin + File Pribadi User.
 
 Bot ini berperan ganda:
 1. Bot admin (perintah operasional) untuk role=admin.
@@ -66,7 +66,7 @@ router = APIRouter(
     tags=["telegram-admin"],
 )
 
-ADMIN_USERNAME = (OMAI_ADMIN_TELEGRAM_BOT_USERNAME or "SUperOMAI_bot").lstrip("@")
+ADMIN_USERNAME = (OMAI_ADMIN_TELEGRAM_BOT_USERNAME or "OMAI_admin_bot").lstrip("@")
 
 HELP_TEXT_ADMIN = (
     f"🛡️ **PANEL ADMIN @{ADMIN_USERNAME}**\n\n"
