@@ -144,6 +144,7 @@ def _now_wit_naive() -> datetime:
 
 async def _tg_send(bot_token: str, chat_id: int, text_msg: str) -> tuple[bool, str]:
     if not bot_token:
+        logger.error("_tg_send: Token bot belum dikonfigurasi.")
         return False, "Token bot belum dikonfigurasi."
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {
@@ -156,8 +157,11 @@ async def _tg_send(bot_token: str, chat_id: int, text_msg: str) -> tuple[bool, s
             res = await client.post(url, json=payload)
             if res.status_code == 200 and res.json().get("ok"):
                 return True, "ok"
-            return False, f"HTTP {res.status_code}: {res.text[:160]}"
+            err = f"HTTP {res.status_code}: {res.text[:160]}"
+            logger.error("_tg_send gagal ke chat_id=%s: %s", chat_id, err)
+            return False, err
     except Exception as exc:
+        logger.error("_tg_send exception ke chat_id=%s: %s", chat_id, str(exc))
         return False, str(exc)
 
 
@@ -363,6 +367,7 @@ async def telegram_admin_webhook(
     parts = text_in.split(None, 1)
     cmd = parts[0].split("@", 1)[0].lower()
     arg_str = parts[1].strip() if len(parts) > 1 else ""
+    logger.info("WEBHOOK cmd=%s tg_user_id=%s chat_id=%s linked=%s admin=%s", cmd, tg_user_id, chat_id, bool(linked_user), is_admin)
 
     # =====================================================================
     # /start — Link akun Telegram ke akun ONE MASTER AI
