@@ -2192,7 +2192,7 @@ def set_telegram_central_webhook(
 
     if (
         base.scheme != "https"
-        or base.hostname != "gamalama-mht.my.id"
+        or base.hostname != "onemaster.ai.id"
         or base.port is not None
         or base.username is not None
         or base.password is not None
@@ -2206,7 +2206,7 @@ def set_telegram_central_webhook(
         )
 
     expected_url = (
-        "https://gamalama-mht.my.id/api/v1/telegram-central/webhook"
+        f"{base.scheme}://{base.netloc}/api/v1/telegram-central/webhook"
     )
 
     # Pastikan token benar-benar milik bot pusat.

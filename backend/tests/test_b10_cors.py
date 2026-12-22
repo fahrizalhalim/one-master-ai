@@ -35,12 +35,12 @@ def test_cors_allows_production_origin():
     r = client.options(
         "/health",
         headers={
-            "Origin": "https://gamalama-mht.my.id",
+            "Origin": "https://onemaster.ai.id",
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "authorization, content-type",
         },
     )
-    assert r.headers.get("access-control-allow-origin") == "https://gamalama-mht.my.id"
+    assert r.headers.get("access-control-allow-origin") == "https://onemaster.ai.id"
     allow_methods = (r.headers.get("access-control-allow-methods") or "").upper()
     assert "*" not in allow_methods
     assert "POST" in allow_methods
@@ -50,7 +50,7 @@ def test_cors_disallowed_header():
     r = client.options(
         "/health",
         headers={
-            "Origin": "https://gamalama-mht.my.id",
+            "Origin": "https://onemaster.ai.id",
             "Access-Control-Request-Method": "GET",
             "Access-Control-Request-Headers": "x-secret-header",
         },

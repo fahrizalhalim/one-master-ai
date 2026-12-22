@@ -93,7 +93,7 @@ Token akses kini 15 menit (`ACCESS_TOKEN_EXPIRE_MINUTES`, default 15) menggantik
 
 ## 21. SELESAI (20 Des 2026) — @OMAI_admin_bot sebagai Admin File Bot (menggantikan @SUperOMAI_bot)
 
-@SUperOMAI_bot (id 8984409346) dihapus (webhook di-`deleteWebhook`, webhook kosong). Semua fungsi & kemampuannya (admin ops: /broadcast /dm /cek_user /topup /set_paket /expiring /stats /health /users_tg + manajemen file pribadi/admin: /files /download /delete /saldo dengan preview teks PDF/DOCX, audit log, rate limit) dipindah ke **@OMAI_admin_bot** (id 9280519632, username OMAI_admin_bot) yang sudah memiliki webhook di `https://gamalama-mht.my.id/api/v1/telegram-admin/webhook`.
+@SUperOMAI_bot (id 8984409346) dihapus (webhook di-`deleteWebhook`, webhook kosong). Semua fungsi & kemampuannya (admin ops: /broadcast /dm /cek_user /topup /set_paket /expiring /stats /health /users_tg + manajemen file pribadi/admin: /files /download /delete /saldo dengan preview teks PDF/DOCX, audit log, rate limit) dipindah ke **@OMAI_admin_bot** (id 9280519632, username OMAI_admin_bot) yang sudah memiliki webhook di `https://onemaster.ai.id/api/v1/telegram-admin/webhook`.
 
 - `.env`: `OMAI_ADMIN_TELEGRAM_BOT_TOKEN=9280519632:AAHUNftctcG9OAajY61K3deAODjL4z_KLiw`, `OMAI_ADMIN_TELEGRAM_BOT_USERNAME=OMAI_admin_bot` (secret & chat_ids sama).
 - `backend/app/core/config.py` default username → `OMAI_admin_bot`.

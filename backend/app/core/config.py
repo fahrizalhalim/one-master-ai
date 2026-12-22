@@ -66,7 +66,7 @@ TELEGRAM_ENCRYPTION_KEY = _get("TELEGRAM_ENCRYPTION_KEY")
 # URL publik backend untuk menerima webhook Telegram.
 TELEGRAM_WEBHOOK_BASE_URL = _get(
     "TELEGRAM_WEBHOOK_BASE_URL",
-    "https://gamalama-mht.my.id",
+    "https://onemaster.ai.id",
 ).rstrip("/")
 
 
@@ -94,7 +94,7 @@ OPENROUTER_BASE_URL = _get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
 OPENROUTER_MODEL = _get("OPENROUTER_MODEL", "openrouter/free")
 OPENROUTER_VISION_MODEL = _get("OPENROUTER_VISION_MODEL", "openrouter/free")
 OPENROUTER_DAILY_LIMIT = int(_get("OPENROUTER_DAILY_LIMIT", "48") or "48")
-OPENROUTER_SITE_URL = _get("OPENROUTER_SITE_URL", "https://gamalama-mht.my.id")
+OPENROUTER_SITE_URL = _get("OPENROUTER_SITE_URL", "https://onemaster.ai.id")
 OPENROUTER_APP_NAME = _get("OPENROUTER_APP_NAME", "OM.AI")
 
 OPENAI_VISION_MODEL = _get("OPENAI_VISION_MODEL", "claude-haiku-5-5")

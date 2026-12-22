@@ -165,7 +165,7 @@ def compile_n8n_workflow(*, wf_name: str, webhook_path: str, delivery_mode: str,
             m = m if m in ("GET", "POST", "PUT", "PATCH", "DELETE") else "GET"
             raw_u = str(cfg.get("url") or "").strip()
             if "api.openalex.org" in raw_u and "mailto=" not in raw_u:
-                raw_u += ("&" if "?" in raw_u else "?") + "mailto=admin@gamalama-mht.my.id"
+                raw_u += ("&" if "?" in raw_u else "?") + "mailto=admin@onemaster.ai.id"
             if not raw_u:
                 raise HTTPException(status_code=422, detail=f"URL pada '{label}' wajib diisi.")
             url = _render_n8n_url(raw_u)

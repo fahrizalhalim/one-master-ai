@@ -216,14 +216,14 @@ VERIFIED_BLUEPRINTS: dict[str, dict[str, Any]] = {
     "web_uptime": {
         "title": "🌐 Cek Status & Uptime Website",
         "name": "Cek Status Website OM.AI",
-        "description": "Memeriksa status HTTP dan ketersediaan layanan portal gamalama-mht.my.id.",
+        "description": "Memeriksa status HTTP dan ketersediaan layanan portal onemaster.ai.id.",
         "steps": [
             BuilderStep(
                 type="http",
                 name="Ping Portal Web",
                 config={
                     "method": "GET",
-                    "url": "https://gamalama-mht.my.id",
+                    "url": "https://onemaster.ai.id",
                 },
             ),
             BuilderStep(
@@ -235,7 +235,7 @@ VERIFIED_BLUEPRINTS: dict[str, dict[str, Any]] = {
                         "const lines = [\n"
                         "  '🌐 Laporan Status & Uptime Website',\n"
                         "  '',\n"
-                        "  '1. Portal Gamalama Mind & Heart Tech (gamalama-mht.my.id)',\n"
+                        "  '1. Portal ONE MASTER AI (onemaster.ai.id)',\n"
                         "  `🕒 Waktu Cek: ${now} WIT`,\n"
                         "  'Server merespons normal (HTTP 200 OK) dan layanan dapat diakses dengan baik.',\n"
                         "];\n"

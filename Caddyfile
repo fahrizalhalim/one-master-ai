@@ -2,6 +2,10 @@
 # Salin isi file ini ke /etc/caddy/Caddyfile di VPS, lalu: sudo systemctl reload caddy
 
 gamalama-mht.my.id {
+	redir https://onemaster.ai.id{uri} permanent
+}
+
+onemaster.ai.id {
 	# API backend -> FastAPI (port 8000)
 	handle /api/* {
 		header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
@@ -16,8 +20,7 @@ gamalama-mht.my.id {
 	# Kompresi otomatis
 	encode gzip
 
-	# Header keamanan (satu blok; CSP halaman dipasang Next.js per-request
-	# lewat proxy.ts dengan nonce — B6, bukan lagi statis di sini)
+	# Header keamanan (CSP halaman dipasang Next.js per-request via nonce)
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
@@ -28,4 +31,8 @@ gamalama-mht.my.id {
 		-Via
 		-X-Powered-By
 	}
+}
+
+www.onemaster.ai.id {
+	redir https://onemaster.ai.id{uri} permanent
 }

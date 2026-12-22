@@ -308,7 +308,7 @@ class TelegramAdminApprovalTests(unittest.TestCase):
         release_lock.assert_called_once()
 
 
-    def post_central_set_webhook(self, fake_api, base_url="https://gamalama-mht.my.id"):
+    def post_central_set_webhook(self, fake_api, base_url="https://onemaster.ai.id"):
         from app.api import routes_admin
 
         with patch.object(routes_admin, "OMAI_TELEGRAM_BOT_TOKEN", "test-central-token"), \
@@ -335,7 +335,7 @@ class TelegramAdminApprovalTests(unittest.TestCase):
                 if count == 1:
                     return {"url": ""}
                 return {
-                    "url": "https://gamalama-mht.my.id/api/v1/telegram-central/webhook",
+                    "url": "https://onemaster.ai.id/api/v1/telegram-central/webhook",
                     "pending_update_count": 0,
                     "allowed_updates": ["message"],
                 }
@@ -356,7 +356,7 @@ class TelegramAdminApprovalTests(unittest.TestCase):
         kwargs = set_calls[0][1]
         self.assertEqual(
             kwargs["url"],
-            "https://gamalama-mht.my.id/api/v1/telegram-central/webhook",
+            "https://onemaster.ai.id/api/v1/telegram-central/webhook",
         )
         self.assertEqual(kwargs["secret_token"], "test-webhook-secret")
         self.assertEqual(kwargs["allowed_updates"], ["message"])
