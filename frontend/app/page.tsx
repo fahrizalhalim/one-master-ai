@@ -330,6 +330,8 @@ export default function Home() {
   const [input, setInput] = useState("");
   const [templateId, setTemplateId] = useState("");
   const [busy, setBusy] = useState(false);
+  const [streamStatus, setStreamStatus] = useState("");
+  const [busySeconds, setBusySeconds] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [attached, setAttached] = useState<AttachedFile | null>(null);
@@ -438,6 +440,19 @@ export default function Home() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy]);
 
+  // Timer indikator proses agar pengguna tahu OM.AI masih bekerja saat provider lambat.
+  useEffect(() => {
+    if (!busy) {
+      setBusySeconds(0);
+      return;
+    }
+    setBusySeconds(0);
+    const timer = window.setInterval(() => {
+      setBusySeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
   async function pickConversation(id: string) {
     const msgs = await loadConversation(id);
     if (msgs) {
@@ -479,9 +494,10 @@ export default function Home() {
     setMessages([]);
   }
 
-  async function send(overrideText?: string) {
+  async function send(overrideText?: string, opts?: { skipFileMenu?: boolean }) {
     const text = (typeof overrideText === "string" ? overrideText : input).trim();
     if ((!text && !attached) || busy || !token) return;
+    const skipFileMenu = Boolean(opts?.skipFileMenu || (attached?.id && text.length > 0));
 
     const displayText = attached
       ? `📎 ${attached.filename}\n${text || (/\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : /\.(mp3|wav|m4a|ogg|webm|flac|opus|aac|wma|aif|aiff|oga|mp4|mov|mkv|avi|3gp)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini.")}`
@@ -491,12 +507,14 @@ export default function Home() {
     const fileId = attached?.id;
     setAttached(null);
     setFileNotice(null);
+    setStreamStatus("Menyiapkan permintaan…");
     setBusy(true);
 
     try {
       const messageText = text || (attached && /\.(jpg|jpeg|png|webp|gif|bmp|tiff|tif|heic)$/i.test(attached.filename) ? "Analisis gambar ini." : attached && /\.(mp3|wav|m4a|ogg|webm|flac|opus|aac|wma|aif|aiff|oga|mp4|mov|mkv|avi|3gp)$/i.test(attached.filename) ? "Review, rapikan transkrip, dan tanggapi poin penting dari rekaman audio ini." : "Analisis dokumen ini.");
       let assistantText = "";
-      let streamOk = false;
+      let donePayload: any = null;
+      let fallbackToSync = false;
       try {
         const res = await fetch(`${API_URL}/api/v1/chat/stream`, {
           method: "POST",
@@ -508,11 +526,34 @@ export default function Home() {
             message: messageText,
             conversation_id: activeId,
             file_id: fileId,
+            skip_file_menu: skipFileMenu,
             model_id: "default",
             template_id: templateId || undefined,
           }),
+        }).catch(() => {
+          // Hanya kegagalan koneksi sebelum respons yang boleh memicu
+          // fallback non-stream; respons server berarti reservasi mungkin
+          // sudah diproses sehingga retry otomatis berisiko tagih ganda.
+          fallbackToSync = true;
+          return null;
         });
-        if (res.ok && res.body) {
+        if (res) {
+          if (!res.ok) {
+            const rawErr = await res.text();
+            let detail = "";
+            try {
+              const parsed = rawErr ? JSON.parse(rawErr) : {};
+              detail = parsed.detail || "";
+            } catch {
+              detail = rawErr.slice(0, 400);
+            }
+            throw new Error(
+              detail || `Server mengalami kendala sementara (HTTP ${res.status}). Silakan coba kembali.`
+            );
+          }
+          if (!res.body) {
+            throw new Error("Respons streaming tidak tersedia.");
+          }
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = "";
@@ -529,7 +570,11 @@ export default function Home() {
                 if (!line.startsWith("data: ")) continue;
                 let payload;
                 try { payload = JSON.parse(line.slice(6)); } catch { continue; }
+                if (payload && typeof payload.status === "string") {
+                  setStreamStatus(payload.status);
+                }
                 if (payload && payload.delta) {
+                  setStreamStatus("");
                   assistantText += payload.delta;
                   setMessages((m) => {
                     const last = m[m.length - 1];
@@ -541,28 +586,46 @@ export default function Home() {
                 }
                 if (payload && payload.done) {
                   finished = true;
+                  donePayload = payload;
                   assistantText = payload.answer || assistantText;
                 }
                 if (payload && payload.error) throw new Error(payload.error);
               }
             }
           }
-          if (finished) {
-            streamOk = true;
-            setMessages((m) => {
-              const last = m[m.length - 1];
-              if (last && last.role === "assistant" && last.__streaming) {
-                return [...m.slice(0, -1), { ...last, content: assistantText, __streaming: false }];
-              }
-              return [...m, { role: "assistant", content: assistantText, __streaming: false }];
-            });
+          if (!finished) {
+            throw new Error("Aliran jawaban terputus sebelum selesai. Silakan coba kembali.");
           }
+          const doneActions = Array.isArray(donePayload?.actions) ? donePayload.actions : [];
+          const doneSkill = donePayload?.skill || "general";
+          if (donePayload?.file_context?.filename) {
+            const fc = donePayload.file_context;
+            const figureNote =
+              typeof fc.figures === "number" && fc.figures > 0
+                ? ` · ${fc.figures} gambar ditinjau dengan vision`
+                : fc.figures === 0
+                  ? " · tidak ada gambar tertanam terdeteksi"
+                  : "";
+            setFileNotice(
+              (fc.auto
+                ? `Server otomatis melampirkan file terakhir untuk jawaban ini: ${fc.filename}`
+                : `Jawaban ini berdasarkan file: ${fc.filename}`) + figureNote
+            );
+          }
+          setMessages((m) => {
+            const last = m[m.length - 1];
+            if (last && last.role === "assistant" && last.__streaming) {
+              return [...m.slice(0, -1), { ...last, content: assistantText, skill: doneSkill, actions: doneActions, __streaming: false }];
+            }
+            return [...m, { role: "assistant", content: assistantText, skill: doneSkill, actions: doneActions, __streaming: false }];
+          });
         }
-      } catch {
-        streamOk = false;
+      } catch (streamErr) {
+        if (!fallbackToSync) throw streamErr;
       }
 
-      if (!streamOk) {
+      if (fallbackToSync) {
+        setStreamStatus("Menyiapkan jawaban…");
         const res = await fetch(`${API_URL}/api/v1/chat`, {
           method: "POST",
           headers: {
@@ -573,6 +636,7 @@ export default function Home() {
             message: messageText,
             conversation_id: activeId,
             file_id: fileId,
+            skip_file_menu: skipFileMenu,
             model_id: "default",
             template_id: templateId || undefined,
           }),
@@ -612,6 +676,12 @@ export default function Home() {
       refresh();
       loadQuota();
     } catch (err) {
+      setMessages((m) => {
+        if (!m.some((msg) => msg.__streaming)) return m;
+        return m.map((msg) =>
+          msg.__streaming ? { ...msg, __streaming: false } : msg
+        );
+      });
       const errorMessage =
         err instanceof Error ? err.message : "tidak diketahui";
 
@@ -654,6 +724,7 @@ export default function Home() {
       ]);
     } finally {
       setBusy(false);
+      setStreamStatus("");
 
       requestAnimationFrame(() => {
         chatInputRef.current?.focus();
@@ -703,9 +774,41 @@ export default function Home() {
     <form onSubmit={(e) => { e.preventDefault(); void send(); }} className="w-full">
       <div className="mx-auto w-full max-w-3xl rounded-[26px] border border-gray-800 bg-neutral-950 px-4 py-3.5 transition-colors focus-within:border-gray-700">
         {attached && (
-          <div className="mb-2.5 flex items-center justify-between rounded-xl border border-gray-800 bg-black px-3 py-1.5 text-xs text-gray-300">
-            <span className="truncate">📎 {attached.filename}</span>
-            <button type="button" onClick={() => setAttached(null)} className="ml-2 text-gray-500 hover:text-gray-200">✕</button>
+          <div className="mb-2.5 rounded-xl border border-gray-800 bg-black/90 px-3 py-2 text-xs text-gray-200">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate font-medium text-emerald-300">📎 {attached.filename}</span>
+              <button type="button" onClick={() => setAttached(null)} className="ml-2 shrink-0 text-gray-500 hover:text-gray-200" title="Lepas lampiran">✕</button>
+            </div>
+            {(attached.followupOptions?.length ?? 0) > 0 && (
+              <div className="mt-2 space-y-1.5">
+                <p className="text-[11px] text-gray-400">File berhasil diunggah. Pilih tindakan selanjutnya atau ketik perintah sendiri:</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {attached.followupOptions!.map((opt, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void send(opt, { skipFileMenu: true })}
+                      className="rounded-lg border border-neutral-700 bg-neutral-900 px-2.5 py-1 text-left text-[11px] text-gray-100 transition hover:border-emerald-500/70 hover:bg-neutral-800 disabled:opacity-40"
+                    >
+                      {idx + 1}. {opt}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const savedName = attached.filename;
+                      setAttached(null);
+                      setFileNotice(`File ${savedName} tersimpan di File Saya.`);
+                    }}
+                    className="rounded-lg border border-neutral-800 bg-transparent px-2.5 py-1 text-[11px] text-gray-400 transition hover:border-neutral-600 hover:text-gray-200 disabled:opacity-40"
+                  >
+                    Simpan saja
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
         {fileNotice && (
@@ -1093,6 +1196,12 @@ export default function Home() {
                     }`}
                   >
                     <ChatMarkdown content={m.content} />
+                    {m.role === "assistant" && m.__streaming && (
+                      <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-gray-500">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                        <span>Menerima jawaban bertahap…</span>
+                      </div>
+                    )}
                     {m.role === "assistant" && m.actions && m.actions.length > 0 && (
                       <ChatActionButtons
                         token={token}
@@ -1110,13 +1219,21 @@ export default function Home() {
                   </div>
                 </div>
               ))}
-              {busy && (
-                <div className="flex justify-start">
-                  <div className="rounded-xl border border-gray-800 bg-black px-4 py-2.5 text-xs text-gray-400">
-                    Memproses…
+              {busy && (() => {
+                const hasStreamingBubble = messages.some((msg) => msg.__streaming);
+                const statusText = hasStreamingBubble ? "Menulis jawaban…" : (streamStatus || "Memproses…");
+                return (
+                  <div className="flex justify-start">
+                    <div className="flex items-center gap-2 rounded-xl border border-gray-800 bg-black px-4 py-2.5 text-xs text-gray-400">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                      <span>{statusText}</span>
+                      {!/dtk/.test(statusText) && busySeconds >= 2 && (
+                        <span className="tabular-nums text-gray-500">· {busySeconds} dtk</span>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
               <div ref={bottomRef} />
             </div>

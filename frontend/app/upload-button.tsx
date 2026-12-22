@@ -4,7 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
-export type AttachedFile = { id: string; filename: string; chars: number };
+export type AttachedFile = {
+  id: string;
+  filename: string;
+  chars: number;
+  followupOptions?: string[];
+  followupActions?: { type: string; label: string; value: string }[];
+};
 
 type StorageInfo = {
   status: string;
@@ -63,6 +69,8 @@ function useWorkspaceUpload(token: string, onAttached: (f: AttachedFile) => void
           id: data.id,
           filename: data.filename,
           chars: data.chars,
+          followupOptions: Array.isArray(data.followup_options) ? data.followup_options : [],
+          followupActions: Array.isArray(data.followup_actions) ? data.followup_actions : [],
         });
         await refreshStorage();
         window.dispatchEvent(new Event("oma-storage-updated"));
@@ -112,7 +120,7 @@ export default function UploadButton({
           onClick={() => inputRef.current?.click()}
           disabled={busy || attached !== null || storage?.upload_allowed === false}
           className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-xl border border-neutral-700 bg-transparent text-gray-200 transition hover:border-neutral-500 hover:bg-neutral-800 hover:text-white disabled:opacity-40"
-          title="Lampirkan file dokumen/gambar (maks 5MB) atau audio MP3/WAV/M4A/OGG/WEBM/FLAC (maks 25MB)"
+          title="Lampirkan dokumen/gambar (maks 5–20MB sesuai paket), audio (maks 25MB), atau video (maks 26MB)"
           aria-label="Lampirkan file"
         >
           {busy ? (
