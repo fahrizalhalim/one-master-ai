@@ -132,8 +132,7 @@ SKILL_REGISTRY: list[dict[str, Any]] = [
 _FOLLOWUP_CUE = re.compile(
     r"\b("
     r"ini|tersebut|tadi|sebelumnya|lanjut(?:kan)?|revisi|perbaiki|ubah|sesuaikan|"
-    r"pasal|klausul|dokumen|file|berkas|lampiran|tabel(?:nya)?|matriks(?:nya)?|"
-    r"ekspor|buatkan|susun|ringkas|ulas|review|cek|periksa"
+    r"pasal|klausul|tabel(?:nya)?|matriks(?:nya)?|ringkas|ulas|bagian|bab|subbab"
     r")\b",
     flags=re.IGNORECASE,
 )
@@ -225,7 +224,7 @@ def resolve_skill_context(
 
     # Hanya gunakan riwayat 2 giliran terakhir jika pesan saat ini belum memicu skill baru
     # dan berbentuk perintah tindak lanjut singkat yang merujuk konteks sebelumnya.
-    if not scores and len(cur_text) <= 140 and _FOLLOWUP_CUE.search(cur_text):
+    if not scores and len(cur_text) <= 80 and _FOLLOWUP_CUE.search(cur_text):
         hist_text = _extract_recent_user_history(history, limit=2)
         if hist_text:
             for spec in SKILL_REGISTRY:
@@ -307,7 +306,7 @@ def match_academic_skills(
         hits = len(spec["pattern"].findall(primary_haystack))
         if hits > 0:
             scores[spec["file"]] = hits * 2
-    if not scores and len(cur_text) <= 140 and _FOLLOWUP_CUE.search(cur_text):
+    if not scores and len(cur_text) <= 80 and _FOLLOWUP_CUE.search(cur_text):
         hist_text = _extract_recent_user_history(history, limit=2)
         if hist_text:
             for spec in SKILL_REGISTRY:

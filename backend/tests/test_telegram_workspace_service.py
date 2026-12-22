@@ -146,6 +146,7 @@ async def test_valid_txt_document_is_saved(workspace_env, monkeypatch):
 @pytest.mark.anyio
 async def test_declared_size_over_limit_is_rejected(workspace_env, monkeypatch):
     db, user, _ = workspace_env
+    monkeypatch.setattr(service, "get_user_max_upload_mb", lambda _db, _uid: 5)
     install_fake_client(monkeypatch, [b"tidak boleh diunduh"])
 
     with pytest.raises(WorkspaceError, match="maksimal 5 MB"):
@@ -180,6 +181,7 @@ async def test_invalid_declared_size_is_rejected(workspace_env, monkeypatch):
 @pytest.mark.anyio
 async def test_stream_over_limit_is_rejected_without_saving(workspace_env, monkeypatch):
     db, user, upload_root = workspace_env
+    monkeypatch.setattr(service, "get_user_max_upload_mb", lambda _db, _uid: 5)
     install_fake_client(
         monkeypatch,
         [b"a" * (service.MAX_TELEGRAM_DOWNLOAD - 10), b"b" * 20],
@@ -251,3 +253,75 @@ async def test_unsupported_extension_is_rejected(workspace_env, monkeypatch):
         )
 
     assert not (upload_root / user.id).exists()
+
+
+@pytest.mark.anyio
+async def test_business_plan_document_capped_at_telegram_api_limit(workspace_env, monkeypatch):
+    db, user, _ = workspace_env
+    monkeypatch.setattr(service, "get_user_max_upload_mb", lambda _db, _uid: 20)
+    install_fake_client(monkeypatch, [b"tidak boleh diunduh"])
+
+    with pytest.raises(WorkspaceError, match="maksimal 20 MB"):
+        await service.upload_telegram_document(
+            db,
+            user,
+            {
+                "file_id": "telegram-file-id",
+                "file_name": "bisnis.txt",
+                "file_size": service.TELEGRAM_PUBLIC_API_MAX_BYTES + 1,
+            },
+        )
+
+
+@pytest.mark.anyio
+async def test_audio_and_video_limits_are_separated_from_doc_plan(workspace_env, monkeypatch):
+    db, user, _ = workspace_env
+    monkeypatch.setattr(service, "get_user_max_upload_mb", lambda _db, _uid: 5)
+    install_fake_client(monkeypatch, [b"tidak boleh diunduh"])
+
+    with pytest.raises(WorkspaceError, match=f"maksimal {service.TELEGRAM_AUDIO_MAX_MB} MB"):
+        await service.upload_telegram_document(
+            db,
+            user,
+            {
+                "file_id": "telegram-file-id",
+                "file_name": "rekaman.mp3",
+                "file_size": service.MAX_TELEGRAM_AUDIO_DOWNLOAD + 1,
+            },
+        )
+
+    with pytest.raises(WorkspaceError, match=f"maksimal {service.TELEGRAM_VIDEO_MAX_MB} MB"):
+        await service.upload_telegram_document(
+            db,
+            user,
+            {
+                "file_id": "telegram-file-id",
+                "file_name": "klip.mp4",
+                "file_size": service.MAX_TELEGRAM_VIDEO_DOWNLOAD + 1,
+            },
+        )
+
+    # 6 MB audio dan video lolos cek batas 5 MB paket Starter (gagal di validasi path palsu)
+    install_fake_client(monkeypatch, [b"konten"], "../outside.mp3")
+    with pytest.raises(WorkspaceError, match="Lokasi file Telegram tidak valid"):
+        await service.upload_telegram_document(
+            db,
+            user,
+            {
+                "file_id": "telegram-file-id",
+                "file_name": "rekaman.mp3",
+                "file_size": 6 * 1024 * 1024,
+            },
+        )
+
+    install_fake_client(monkeypatch, [b"konten"], "../outside.mp4")
+    with pytest.raises(WorkspaceError, match="Lokasi file Telegram tidak valid"):
+        await service.upload_telegram_document(
+            db,
+            user,
+            {
+                "file_id": "telegram-file-id",
+                "file_name": "klip.mp4",
+                "file_size": 6 * 1024 * 1024,
+            },
+        )

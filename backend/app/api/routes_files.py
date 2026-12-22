@@ -12,7 +12,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
@@ -36,6 +36,7 @@ from app.services.workspace_service import (
     read_file,
     open_file_for_download,
 )
+from app.services._max_upload_mb import get_user_max_upload_mb
 from app.services.workspace_folders import _parts, _safe_directory
 
 router = APIRouter(prefix="/api/v1/files", tags=["files"])
@@ -45,8 +46,13 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Batas ukuran 5 MB, ekstensi diizinkan
 from app.services.audio_transcription_service import (
+    ALL_AUDIO_EXTENSIONS,
     AUDIO_MAX_BYTES,
+    AUDIO_MAX_MB,
     MEDIA_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    VIDEO_MAX_BYTES,
+    VIDEO_MAX_MB,
     transcribe_audio_bytes,
 )
 
@@ -274,6 +280,8 @@ class FileInfo(BaseModel):
     chars: int
     created_at: str
     folder_path: str = ""
+    followup_options: list[str] = Field(default_factory=list)
+    followup_actions: list[dict] = Field(default_factory=list)
 
 
 def _user_dir(user_id: str) -> Path:
@@ -329,7 +337,7 @@ def _extract_zip_entry_texts(data: bytes, outer_name: str) -> str:
             entry_ext = Path(info.filename).suffix.lower()
             if entry_ext not in ALLOWED_EXT or entry_ext == ".zip":
                 continue
-            entry_cap = AUDIO_MAX_BYTES if entry_ext in MEDIA_EXTENSIONS else MAX_SIZE
+            entry_cap = VIDEO_MAX_BYTES if entry_ext in VIDEO_EXTENSIONS else (AUDIO_MAX_BYTES if entry_ext in ALL_AUDIO_EXTENSIONS else MAX_SIZE)
             if info.file_size > entry_cap:
                 continue
             try:
@@ -425,7 +433,7 @@ def _extract_archive_entry_texts(data: bytes, ext: str) -> str:
                 entry_ext = entry_file.suffix.lower()
                 if entry_ext not in ALLOWED_EXT or entry_ext in {".zip", ".7z", ".rar"}:
                     continue
-                entry_cap = AUDIO_MAX_BYTES if entry_ext in MEDIA_EXTENSIONS else MAX_SIZE
+                entry_cap = VIDEO_MAX_BYTES if entry_ext in VIDEO_EXTENSIONS else (AUDIO_MAX_BYTES if entry_ext in ALL_AUDIO_EXTENSIONS else MAX_SIZE)
                 if entry_file.stat().st_size > entry_cap:
                     continue
                 try:
@@ -834,8 +842,16 @@ async def upload_file(
         )
 
     content = await file.read()
-    max_bytes = AUDIO_MAX_BYTES if ext in MEDIA_EXTENSIONS else MAX_SIZE
-    max_mb = 25 if ext in MEDIA_EXTENSIONS else 5
+    if ext in VIDEO_EXTENSIONS:
+        max_bytes = VIDEO_MAX_BYTES
+        max_mb = VIDEO_MAX_MB
+    elif ext in ALL_AUDIO_EXTENSIONS:
+        max_bytes = AUDIO_MAX_BYTES
+        max_mb = AUDIO_MAX_MB
+    else:
+        max_plan_mb = get_user_max_upload_mb(db, current_user.id)
+        max_bytes = max_plan_mb * 1024 * 1024
+        max_mb = max_plan_mb
     if len(content) > max_bytes:
         raise HTTPException(status_code=413, detail=f"Ukuran file maksimal {max_mb} MB.")
 
@@ -935,6 +951,23 @@ async def upload_file(
                 detail="Metadata file gagal disimpan.",
             ) from exc
 
+    from app.services.file_followups import followup_items
+
+    _fu_options = [
+        opt
+        for opt in followup_items(
+            ext,
+            getattr(current_user, "profession", None) or "umum",
+            figure_count=0,
+            filename=safe_filename,
+        )
+        if not opt.lower().startswith("selesai")
+    ]
+    _fu_actions = [
+        {"type": "command", "label": opt, "value": opt}
+        for opt in _fu_options
+    ]
+
     return FileInfo(
         id=file_id,
         filename=safe_filename,
@@ -942,6 +975,8 @@ async def upload_file(
         chars=len(text),
         created_at=datetime.now().isoformat(),
         folder_path="/".join(folder_parts),
+        followup_options=_fu_options,
+        followup_actions=_fu_actions,
     )
 
 
@@ -1102,8 +1137,11 @@ async def transcribe_web_audio(
     audio_bytes = await file.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="File audio kosong.")
-    if len(audio_bytes) > AUDIO_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Ukuran media maksimal 25 MB.")
+    media_max_bytes = VIDEO_MAX_BYTES if ext in VIDEO_EXTENSIONS else AUDIO_MAX_BYTES
+    media_max_mb = VIDEO_MAX_MB if ext in VIDEO_EXTENSIONS else AUDIO_MAX_MB
+    if len(audio_bytes) > media_max_bytes:
+        media_label = "video" if ext in VIDEO_EXTENSIONS else "audio"
+        raise HTTPException(status_code=413, detail=f"Ukuran {media_label} maksimal {media_max_mb} MB.")
 
     _validate_upload_content(ext, audio_bytes)
 

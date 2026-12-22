@@ -20,9 +20,20 @@ from app.api.routes_files import (
     _validate_upload_content,
     extract_text,
 )
-from app.services.audio_transcription_service import MEDIA_EXTENSIONS
+from app.services._max_upload_mb import get_user_max_upload_mb
+from app.services.audio_transcription_service import (
+    ALL_AUDIO_EXTENSIONS,
+    MEDIA_EXTENSIONS,
+    TELEGRAM_AUDIO_MAX_BYTES,
+    TELEGRAM_AUDIO_MAX_MB,
+    TELEGRAM_PUBLIC_API_MAX_BYTES,
+    TELEGRAM_VIDEO_MAX_BYTES,
+    TELEGRAM_VIDEO_MAX_MB,
+    VIDEO_EXTENSIONS,
+)
 
-MAX_TELEGRAM_AUDIO_DOWNLOAD = 20 * 1024 * 1024
+MAX_TELEGRAM_AUDIO_DOWNLOAD = TELEGRAM_AUDIO_MAX_BYTES
+MAX_TELEGRAM_VIDEO_DOWNLOAD = TELEGRAM_VIDEO_MAX_BYTES
 from app.core.config import OMAI_TELEGRAM_BOT_TOKEN
 from app.models.database import SessionLocal
 from app.models.user import User
@@ -163,8 +174,9 @@ def workspace_menu_text() -> str:
         "/konfirmasi_hapus ID — lanjutkan penghapusan\n"
         "/hapus_folder path — hapus folder kosong\n\n"
         "Untuk mengunggah, kirim dokumen atau foto sebagai lampiran Telegram.\n"
-        "Format: PDF, DOCX, DOC, TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG. "
-        "Maksimal 5 MB."
+        "Format: PDF, DOCX, DOC, TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG "
+        "(maks. 5–20 MB sesuai paket), Audio (maks. 20 MB), "
+        "Video sebagai dokumen (maks. 20 MB)."
     )
 
 
@@ -289,6 +301,95 @@ def delete_user_file(user_id: str, file_id: str) -> str:
     return f"File {file_id} berhasil dihapus. Komponen dihapus: {deleted}."
 
 
+def delete_all_user_files(user_id: str) -> dict:
+    """Hapus seluruh file milik pengguna beserta artefak pendukung dan pin RAG."""
+    from .knowledge_rag_service import (
+        clear_rag_files,
+        get_pinned_rag_file_ids,
+        unpin_rag_file,
+    )
+    from .workspace_service import _list_files_unlocked
+
+    deleted_files = 0
+    deleted_components = 0
+    freed_bytes = 0
+    failed_files = 0
+    failed_ids: set[str] = set()
+
+    with user_storage_lock(user_id):
+        for _ in range(20):
+            batch = _list_files_unlocked(user_id, limit=500)
+            candidates = [
+                item
+                for item in batch
+                if str(item.get("id") or "").strip()
+                and str(item.get("id") or "").strip() not in failed_ids
+            ]
+            if not candidates:
+                break
+            progressed = 0
+            for item in candidates:
+                fid = str(item.get("id") or "").strip()
+                if not FILE_ID_RE.fullmatch(fid.lower()):
+                    failed_ids.add(fid)
+                    failed_files += 1
+                    continue
+                try:
+                    _, user_dir, original = _find_file_with_root(user_id, fid)
+                    try:
+                        fsize = original.stat().st_size
+                    except OSError:
+                        fsize = int(item.get("size_bytes") or item.get("size") or 0)
+                    stem = original.stem
+                    removed_any = False
+                    for path in (
+                        original,
+                        original.parent / f"{stem}.extract.txt",
+                        original.parent / f"{stem}.name.txt",
+                        original.parent / f".{stem}.request.json",
+                    ):
+                        if _unlink_workspace_file(user_dir, path, missing_ok=True):
+                            deleted_components += 1
+                            removed_any = True
+                    if removed_any:
+                        deleted_files += 1
+                        freed_bytes += max(0, fsize)
+                        progressed += 1
+                    else:
+                        failed_ids.add(fid)
+                        failed_files += 1
+                except (WorkspaceError, OSError, ValueError):
+                    failed_ids.add(fid)
+                    failed_files += 1
+            if progressed == 0:
+                break
+
+    cleared_rag = 0
+    try:
+        pinned_before = get_pinned_rag_file_ids(user_id)
+        if pinned_before and failed_files == 0:
+            clear_rag_files(user_id)
+            cleared_rag = len(pinned_before)
+        elif pinned_before and deleted_files > 0:
+            for pfid in list(pinned_before):
+                if pfid not in failed_ids:
+                    try:
+                        _find_file_with_root(user_id, pfid)
+                    except WorkspaceError:
+                        unpin_rag_file(user_id, pfid)
+                        cleared_rag += 1
+    except Exception:
+        pass
+
+    return {
+        "deleted_files": deleted_files,
+        "deleted_components": deleted_components,
+        "freed_bytes": freed_bytes,
+        "failed_files": failed_files,
+        "cleared_rag": cleared_rag,
+    }
+
+
 async def upload_telegram_document(
     db: Session,
     user: User,
@@ -299,8 +400,16 @@ async def upload_telegram_document(
 
     filename = _clean_filename(telegram_document.get("file_name") or "")
     ext = Path(filename).suffix.lower()
-    max_tg_bytes = MAX_TELEGRAM_AUDIO_DOWNLOAD if ext in MEDIA_EXTENSIONS else MAX_TELEGRAM_DOWNLOAD
-    max_tg_mb = 20 if ext in MEDIA_EXTENSIONS else 5
+    if ext in VIDEO_EXTENSIONS:
+        max_tg_bytes = MAX_TELEGRAM_VIDEO_DOWNLOAD
+        max_tg_mb = TELEGRAM_VIDEO_MAX_MB
+    elif ext in ALL_AUDIO_EXTENSIONS:
+        max_tg_bytes = MAX_TELEGRAM_AUDIO_DOWNLOAD
+        max_tg_mb = TELEGRAM_AUDIO_MAX_MB
+    else:
+        max_plan_mb = get_user_max_upload_mb(db, user.id)
+        max_tg_bytes = min(max_plan_mb * 1024 * 1024, TELEGRAM_PUBLIC_API_MAX_BYTES)
+        max_tg_mb = max_plan_mb
 
     declared_size = telegram_document.get("file_size")
     if declared_size is not None:

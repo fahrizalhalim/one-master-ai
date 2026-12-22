@@ -94,3 +94,46 @@ def test_auto_attach_creation_is_not_attached(monkeypatch):
     _fake_workspace(monkeypatch, [{"id": "f1", "folder_path": "", "modified_at": 10}])
     assert wcc.automatic_upload_context_file_id("u1", "buatkan proposal penelitian baru") is None
     assert wcc.automatic_upload_context_file_id("u1", "halo apa kabar") is None
+
+
+def test_quantity_number_ignored_for_procedural_list():
+    history = [
+        _msg("assistant", "Langkah singkat:\n1. Buka menu\n2. Simpan berkas\n3. Tutup aplikasi"),
+    ]
+    expanded, chosen = _resolve_numbered_option_reply(history, "10")
+    assert expanded == "10"
+    assert chosen is None
+
+
+def test_resolver_out_of_range_number_not_claimed():
+    history = [
+        _msg("assistant", "Pilih salah satu:\n1. Alpha\n2. Beta"),
+    ]
+    expanded, chosen = _resolve_numbered_option_reply(history, "9")
+    assert expanded == "9"
+    assert chosen is None
+
+
+def test_resolver_ordinal_and_multi_choice():
+    history = [
+        _msg("assistant", "Silakan pilih:\n1. Alpha\n2. Beta\n3. Gamma"),
+    ]
+    _, chosen = _resolve_numbered_option_reply(history, "kedua")
+    assert chosen == "Beta"
+    expanded, chosen_multi = _resolve_numbered_option_reply(history, "1 dan 3")
+    assert chosen_multi == "Alpha; Gamma"
+    assert "pilihan nomor 1, 3" in expanded
+
+
+def test_pending_option_bound_to_latest_fresh_assistant():
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace as SN
+    from app.api.routes_chat import _pending_option_bound
+
+    now = datetime.utcnow()
+    menu = SN(role="assistant", content="menu", id="menu-1", created_at=now)
+    history = [SN(role="user", content="upload"), menu]
+    assert _pending_option_bound(history, "menu-1") is True
+    assert _pending_option_bound(history, "menu-lain") is False
+    old_menu = SN(role="assistant", content="menu", id="menu-1", created_at=now - timedelta(hours=2))
+    assert _pending_option_bound([SN(role="user", content="upload"), old_menu], "menu-1") is False

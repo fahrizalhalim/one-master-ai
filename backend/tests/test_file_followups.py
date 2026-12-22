@@ -110,3 +110,32 @@ def test_resolver_legacy_figure_offer_still_works():
     assert chosen1 == "Ya, review semua gambar/grafik di dokumen ini"
     _, chosen2 = _resolve_numbered_option_reply(hist, "2")
     assert chosen2 == "Tidak, cukup review teksnya saja"
+
+
+def test_items_tailored_by_filename():
+    skripsi = " ".join(followup_items(".docx", "umum", filename="Skripsi Lengkap - Gustifana.docx"))
+    assert "naskah" in skripsi.lower()
+    assert "revisi" in skripsi.lower()
+    assert "penguji" in skripsi.lower()
+
+    kontrak = " ".join(followup_items(".pdf", "umum", filename="Kontrak_Kerja_2026.pdf"))
+    assert "klausul" in kontrak.lower()
+    assert "revisi" in kontrak.lower()
+
+    borang = " ".join(followup_items(".docx", "umum", filename="Borang_Akreditasi_TI.docx"))
+    assert "akreditasi" in borang.lower()
+
+    # Kata pendek "sk" tidak boleh salah cocok pada "task" / "deskripsi"
+    biasa = " ".join(followup_items(".pdf", "umum", filename="task_deskripsi.pdf"))
+    assert "klausul" not in biasa.lower()
+    assert "Review dan ulas isi dokumen ini" in biasa
+
+
+def test_map_option_to_instruction_extended():
+    from app.services.file_followups import map_option_to_instruction
+
+    assert "10 pertanyaan penguji" in map_option_to_instruction("Buatkan 10 pertanyaan penguji dari naskah ini").lower()
+    assert "sitasi" in map_option_to_instruction("Periksa kesesuaian sitasi, daftar pustaka").lower()
+    assert "audit kelengkapan" in map_option_to_instruction("Audit kelengkapan dokumen akreditasi ini").lower()
+    assert "notulen" in map_option_to_instruction("Buatkan notulen rapat").lower()
+    assert "opsi kustom unik" in map_option_to_instruction("Opsi kustom unik").lower()

@@ -10,6 +10,10 @@ from app.models.user import User
 from app.services.quota_service import daily_token_usage
 from app.services import telegram_workspace_service as ws_tg
 from app.services.template_registry import TEMPLATES, _normalize_key
+from app.services.doc_reference_markers import (
+    extract_doc_ref_markers,
+    strip_doc_ref_markers,
+)
 
 TEMPLATE_CHOICES = [
     ("executive_navy", "Executive Navy (Korporat & Laporan)"),
@@ -113,29 +117,38 @@ def _is_valid_export_source(text: str) -> bool:
 
 
 def _find_last_substantive_assistant_text(db: Session, user: User, conv_id: str | None) -> str | None:
-    if conv_id:
-        msgs = (
-            db.query(Message)
-            .filter(Message.conversation_id == conv_id, Message.role == "assistant")
-            .order_by(Message.created_at.desc())
-            .limit(12)
-            .all()
-        )
-        for m in msgs:
-            if _is_valid_export_source(m.content or ""):
-                return m.content.strip()
-    global_msgs = (
+    """Cari jawaban substantif terakhir HANYA di percakapan aktif (tanpa fallback lintas sesi)."""
+    if not conv_id:
+        return None
+    msgs = (
         db.query(Message)
-        .join(Conversation, Conversation.id == Message.conversation_id)
-        .filter(Conversation.user_id == user.id, Message.role == "assistant")
+        .filter(Message.conversation_id == conv_id, Message.role == "assistant")
         .order_by(Message.created_at.desc())
-        .limit(15)
+        .limit(12)
         .all()
     )
-    for m in global_msgs:
-        if _is_valid_export_source(m.content or ""):
-            return m.content.strip()
+    for m in msgs:
+        cleaned = strip_doc_ref_markers(m.content or "").strip()
+        if _is_valid_export_source(cleaned):
+            return cleaned
     return None
+
+
+def _looks_like_short_clarification(text: str) -> bool:
+    cleaned = strip_doc_ref_markers(text or "").strip()
+    if not cleaned:
+        return True
+    if "?" in cleaned:
+        return True
+    if len(cleaned) < 30:
+        return True
+    if re.match(
+        r"^\s*(?:mohon|silakan|tolong|harap|bolehkah|bisakah|apakah|data\s+apa|sebelum\s+saya)\b",
+        cleaned,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    return False
 
 
 def _infer_last_used_format(db: Session, user: User, conv_id: str | None) -> str:
@@ -950,9 +963,55 @@ def try_export_last_assistant_message(
     if not fmt_raw:
         return None
     fmt = _infer_last_used_format(db, user, conv_id) if fmt_raw == "__LAST__" else fmt_raw
+
+    latest_msg = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv_id, Message.role == "assistant")
+        .order_by(Message.created_at.desc())
+        .limit(1)
+        .first()
+    )
+    latest_clean = strip_doc_ref_markers((latest_msg.content if latest_msg else "") or "").strip()
     content = _find_last_substantive_assistant_text(db, user, conv_id)
+
+    if latest_msg is not None and latest_clean and not _is_valid_export_source(latest_clean):
+        if not _looks_like_short_clarification(latest_clean) and len(latest_clean) >= 30:
+            content = latest_clean
+        else:
+            if content and content != latest_clean:
+                preview = re.sub(r"\s+", " ", content.splitlines()[0] if content.splitlines() else content)[:80]
+                return {
+                    "skill": "workspace",
+                    "answer": (
+                        "Jawaban terakhir Anda masih berupa pertanyaan/klarifikasi singkat sehingga belum bisa diekspor langsung.\n\n"
+                        f"Jika yang dimaksud adalah jawaban sebelumnya (\"{preview}\"), klik tombol di bawah atau balas dengan jawaban final terlebih dahulu."
+                    ),
+                    "actions": [
+                        {
+                            "type": "command",
+                            "label": f"📄 Ekspor jawaban sebelumnya ke {fmt.upper()}",
+                            "value": f"/ekspor_ulang {fmt}",
+                        }
+                    ],
+                }
+            return {
+                "skill": "workspace",
+                "answer": (
+                    "Belum ada jawaban final di percakapan ini yang dapat diekspor. "
+                    "Selesaikan dulu jawaban/klarifikasi yang sedang berjalan, lalu minta ekspor kembali."
+                ),
+                "actions": [],
+            }
     if not content:
-        return None
+        return {
+            "skill": "workspace",
+            "answer": (
+                "Belum ada jawaban atau dokumen di percakapan ini yang dapat diekspor ulang. "
+                "Buka percakapan yang memuat jawaban tersebut lalu jalankan ekspor di sana, "
+                "atau kirim isi yang ingin dibuatkan file."
+            ),
+            "actions": [],
+        }
 
     chosen_tpl = extract_template_from_text(raw_text) or _normalize_key(template_id or "")
     if chosen_tpl:
@@ -999,7 +1058,126 @@ def try_export_last_assistant_message(
         "skill": "workspace",
         "answer": f"✅ Dokumen berhasil dibuat dalam format {fmt.upper()}{tpl_note}:\n📄 {smart_filename}\nID File: {file_id}",
         "actions": actions,
+        "doc_ref": {"file_id": file_id, "title": title, "filename": smart_filename},
     }
+
+
+_DOC_REF_NOUN_RE = re.compile(
+    r"\b(?:dokumen|file|berkas|draft|draf|naskah|makalah|laporan|proposal|skripsi|surat|presentasi|slide|salindia|tabel|bab|subbab|bagian)\b",
+    flags=re.IGNORECASE,
+)
+_DOC_REF_WORD_RE = re.compile(
+    r"\b(?:tadi|sebelumnya|tersebut|di\s*atas|itu|yang\s+sama|terakhir|barusan)\b",
+    flags=re.IGNORECASE,
+)
+_DOC_REVISION_VERB_RE = re.compile(
+    r"\b(?:revisi|revisikan|perbaiki|diperbaiki|lengkapi|dilengkapi|tambah(?:kan)?|tambahkan|sisip(?:kan)?|ubah|ganti|perbarui|update|lanjut(?:kan)?|koreksi|edit)\b",
+    flags=re.IGNORECASE,
+)
+_DOC_TITLE_STOPWORDS = {
+    "dokumen", "file", "berkas", "draft", "draf", "naskah", "makalah",
+    "laporan", "proposal", "skripsi", "surat", "presentasi", "slide",
+    "salindia", "tabel", "bab", "bagian", "subbab", "revisi", "revisikan",
+    "perbaiki", "tambahkan", "tambah", "lengkapi", "ubah", "ganti",
+    "perbarui", "update", "terbaru", "tadi", "sebelumnya", "tersebut",
+    "diatas", "sama", "untuk", "dengan", "dari", "yang", "dan", "atau",
+    "barusan", "terakhir", "yang", "pada", "ke", "di", "dalam", "tolong",
+    "mohon", "coba", "silakan", "bisa", "buat", "buatkan", "bikin",
+}
+
+
+def resolve_referenced_generated_doc(
+    user_id: str,
+    message: str,
+    history: list,
+    *,
+    db: Session | None = None,
+    conversation_id: str | None = None,
+) -> str | None:
+    """Resolve dokumen AI tersimpan dari percakapan aktif yang dirujuk pesan pengguna.
+
+    Urutan pencocokan: judul/nama file yang disebut di pesan, lalu dokumen
+    bertanda terbaru di percakapan ini. Hanya cocok bila file masih ada dan
+    terbaca di Workspace pengguna; tidak pernah mencari lintas percakapan.
+    """
+    text = str(message or "").strip()
+    if not text or (not history and not (db is not None and conversation_id)):
+        return None
+    candidates: list[dict] = []
+    seen: set[str] = set()
+    if db is not None and conversation_id:
+        source_messages = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation_id,
+                Message.role == "assistant",
+            )
+            .order_by(Message.created_at.desc())
+            .limit(50)
+            .all()
+        )
+    else:
+        source_messages = [
+            msg for msg in reversed(list(history or []))
+            if getattr(msg, "role", "") == "assistant"
+        ]
+    for msg in source_messages:
+        for marker in reversed(extract_doc_ref_markers(getattr(msg, "content", "") or "")):
+            if marker["id"] in seen:
+                continue
+            seen.add(marker["id"])
+            candidates.append(marker)
+    if not candidates:
+        return None
+
+    low = text.lower()
+    msg_tokens = [
+        w for w in re.findall(r"[a-z0-9_]{3,}", low)
+        if w not in _DOC_TITLE_STOPWORDS
+    ]
+    title_hit: dict | None = None
+    if msg_tokens:
+        for cand in candidates:
+            hay_raw = f"{cand.get('title', '')} {cand.get('filename', '')}".lower()
+            if not hay_raw.strip():
+                continue
+            hay_tokens = {
+                t for t in re.findall(r"[a-z0-9_]{3,}", hay_raw)
+                if t not in _DOC_TITLE_STOPWORDS
+            }
+            title_low = cand.get("title", "").lower().strip()
+            phrase_hit = bool(title_low and len(title_low) >= 5 and title_low in low)
+            distinctive_token = any(
+                len(w) >= 5 and (w in hay_raw or w in hay_tokens)
+                for w in msg_tokens
+            )
+            shared_tokens = [w for w in msg_tokens if w in hay_tokens]
+            if phrase_hit or distinctive_token or len(shared_tokens) >= 2:
+                title_hit = cand
+                break
+
+    has_ref_word = bool(_DOC_REF_WORD_RE.search(low))
+    has_doc_noun = bool(_DOC_REF_NOUN_RE.search(low))
+    has_revision_verb = bool(_DOC_REVISION_VERB_RE.search(low))
+    explicit_doc_ref = has_ref_word and (has_doc_noun or has_revision_verb)
+    revision_pair = has_revision_verb and has_doc_noun
+    if not (title_hit or explicit_doc_ref or revision_pair):
+        return None
+
+    ordered = ([title_hit] if title_hit else []) + [
+        c for c in candidates if not title_hit or c["id"] != title_hit["id"]
+    ]
+    try:
+        from app.services.workspace_service import read_file, WorkspaceError
+    except ImportError:
+        return None
+    for cand in ordered:
+        try:
+            read_file(str(user_id), cand["id"], max_chars=64)
+        except (WorkspaceError, OSError, ValueError):
+            continue
+        return cand["id"]
+    return None
 
 
 def detect_document_request(message: str) -> tuple[str, str] | None:

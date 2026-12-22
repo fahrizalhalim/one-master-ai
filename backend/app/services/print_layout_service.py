@@ -333,6 +333,10 @@ def parse_rich_blocks(text: str) -> list[tuple]:
                 if ci: items.append(("sub", ci) if sub else ("main", ci))
                 i += 1
             blocks.append(("ul", items)); continue
+        m_subh = re.match(r"^\*\*([a-zA-Z])\.\s+([^*]{3,110}?)\*\*:?$", s)
+        if m_subh and not m_subh.group(2).strip().endswith("."):
+            blocks.append(("h4", f"{m_subh.group(1)}. {m_subh.group(2).strip()}"))
+            i += 1; continue
         if _is_kv(s):
             blocks.append(("p", s)); i += 1; continue
         para = [s]; prev_br = raw.endswith("  "); i += 1
@@ -720,12 +724,20 @@ def build_docx_print_ready(title: str, body_text: str, path: Path) -> None:
         elif kind == "code":
             p = doc.add_paragraph(); r = p.add_run(content)
             r.font.name = "Courier New"; r.font.size = Pt(9)
+        elif kind == "h4":
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Cm(0.35)
+            p.paragraph_format.space_before = Pt(6)
+            p.paragraph_format.space_after = Pt(2)
+            p.paragraph_format.keep_with_next = True
+            _docx_runs(p, _clean_txt(content), size=Pt(10.5), color=primary, bold=True)
         elif kind == "ul":
             for entry in content:
-                sub, item = entry if isinstance(entry, tuple) else (False, entry)
+                sub_flag, item = entry if isinstance(entry, tuple) else (False, entry)
+                is_sub = (sub_flag is True) or (isinstance(sub_flag, str) and sub_flag.lower() == "sub")
                 p = doc.add_paragraph(style="List Bullet")
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY; p.paragraph_format.widow_control = True
-                if sub or after_ol: p.paragraph_format.left_indent = Cm(1.25)
+                if is_sub or after_ol: p.paragraph_format.left_indent = Cm(1.25)
                 p.paragraph_format.space_after = Pt(3); _docx_runs(p, _clean_txt(item))
         elif kind == "ol":
             after_ol = True
@@ -873,8 +885,75 @@ def _pdf_markup(text: str) -> str:
     s = re.sub(r"\*([^*\n]+)\*", r"<i>\1</i>", s)
     s = re.sub(r"`([^`]+)`", rf'<font name="{mono_font}">\1</font>', s)
     return s
+def _strip_chat_chrome(text: str) -> str:
+    """Buang badge mode spesialis, sapaan pembuka bot, penawaran lanjutan, dan menu Tindakan selanjutnya."""
+    raw = str(text or "")
+    if not raw.strip():
+        return raw
+    tpl_hdr = ""
+    m_tpl = re.match(r"^(\s*<!--\s*template\s*:[^>]+-->\s*\n?)", raw, flags=re.I)
+    if m_tpl:
+        tpl_hdr = m_tpl.group(1)
+        raw = raw[m_tpl.end():]
+
+    lines = raw.splitlines()
+    # 1. Buang baris badge "Mode Spesialis Aktif" di awal
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and re.match(r"^(?:\U0001f9ed\s*)?\*{0,2}\s*Mode Spesialis Aktif\s*:", lines[0].strip(), flags=re.I):
+        lines.pop(0)
+        while lines and not lines[0].strip():
+            lines.pop(0)
+
+    # 2. Rapikan sapaan pembuka percakapan (mis. "Halo, Ofu Sua. Berikut ...")
+    if lines:
+        ln0 = lines[0].strip()
+        m_gr = re.match(r"^(?:Halo|Hai|Selamat\s+(?:pagi|siang|sore|malam))(?:\s*,?\s*[^.!\n]{0,40})?[.!]\s*", ln0, flags=re.I)
+        if m_gr:
+            rem = ln0[m_gr.end():].strip()
+            if not rem:
+                lines.pop(0)
+            else:
+                rem = re.sub(r"^Berikut\s+", "", rem, flags=re.I).strip()
+                if rem and rem[0].islower():
+                    rem = rem[0].upper() + rem[1:]
+                lines[0] = rem
+
+    # 3. Potong blok footer "Tindakan selanjutnya" ke bawah
+    cut_idx = len(lines)
+    for i, ln in enumerate(lines):
+        if re.match(r"^(?:\u2753\s*|\?\s*)?\*{0,2}\s*Tindakan selanjutnya\b", ln.strip(), flags=re.I):
+            cut_idx = i
+            break
+    lines = lines[:cut_idx]
+
+    def _trim_tail_rules() -> None:
+        while lines and (not lines[-1].strip() or re.fullmatch(r"[-*_\u2500-\u257F=]{3,}", lines[-1].strip())):
+            lines.pop()
+
+    _trim_tail_rules()
+    # 4. Buang kalimat penawaran lanjutan bot di akhir (maks 2 baris terakhir)
+    for _ in range(2):
+        if not lines:
+            break
+        tail_low = lines[-1].strip().lower()
+        if (
+            "silakan pilih nomor tindakan lanjut" in tail_low
+            or ("bila anda ingin, saya dapat membantu" in tail_low)
+            or ("jika anda ingin, saya dapat membantu" in tail_low)
+            or ("apabila anda ingin, saya dapat membantu" in tail_low)
+        ):
+            lines.pop()
+            _trim_tail_rules()
+        else:
+            break
+
+    cleaned = "\n".join(lines).strip()
+    return (tpl_hdr + cleaned) if tpl_hdr else cleaned
+
+
 def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
-    body_text = strip_html_linebreaks(_html_tables_to_markdown(body_text))
+    body_text = _strip_chat_chrome(strip_html_linebreaks(_html_tables_to_markdown(body_text)))
     if is_formal_letter(title, body_text):
         build_formal_letter_pdf(title, body_text, path)
         return
@@ -911,8 +990,11 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
     st_h3 = ParagraphStyle("PH3", parent=base["Heading3"], fontName=p_bold, fontSize=10.5, leading=14, textColor=c_pri, spaceBefore=8, spaceAfter=3, keepWithNext=True)
     st_b = ParagraphStyle("PB", parent=base["Normal"], fontName=p_font, fontSize=10, leading=tpl.get("pdf_leading", 15.0), alignment=TA_JUSTIFY, allowWidows=0, allowOrphans=0, spaceAfter=5.5)
     st_b_in_ol = ParagraphStyle("PBOL", parent=st_b, leftIndent=16, alignment=TA_JUSTIFY, spaceAfter=4.5)
-    st_l = ParagraphStyle("PL", parent=st_b, leftIndent=16, firstLineIndent=-16, alignment=TA_JUSTIFY, spaceAfter=3.0)
-    st_l_sub = ParagraphStyle("PLS", parent=st_b, leftIndent=28, firstLineIndent=-12, alignment=TA_JUSTIFY, spaceAfter=2.5)
+    st_h4 = ParagraphStyle("PH4", parent=base["Heading4"], fontName=p_bold, fontSize=10, leading=14, textColor=c_pri, leftIndent=10, spaceBefore=6.5, spaceAfter=2.5, keepWithNext=True)
+    st_l = ParagraphStyle("PL", parent=st_b, leftIndent=18, firstLineIndent=0, bulletIndent=4, bulletFontName=p_font, bulletFontSize=10, alignment=TA_JUSTIFY, spaceAfter=3.0)
+    st_l_h4 = ParagraphStyle("PLH4", parent=st_b, leftIndent=28, firstLineIndent=0, bulletIndent=16, bulletFontName=p_font, bulletFontSize=10, alignment=TA_JUSTIFY, spaceAfter=2.6)
+    st_l_sub = ParagraphStyle("PLS", parent=st_b, leftIndent=36, firstLineIndent=0, bulletIndent=24, bulletFontName=p_font, bulletFontSize=10, alignment=TA_JUSTIFY, spaceAfter=2.4)
+    st_ol = ParagraphStyle("POL", parent=st_b, leftIndent=22, firstLineIndent=0, bulletIndent=2, bulletFontName=p_bold, bulletFontSize=10, alignment=TA_JUSTIFY, spaceAfter=3.5)
     st_q = ParagraphStyle("PQ", parent=st_b, fontName=p_font, fontSize=9.5, leading=14.0, alignment=TA_JUSTIFY, leftIndent=0, textColor=colors.HexColor(tpl["text"]), spaceAfter=0)
     st_c = ParagraphStyle("PC", parent=base["Code"], fontName=mono_font, fontSize=8.3, leading=11.5, backColor=colors.HexColor("#F1F5F9"), leftIndent=8, rightIndent=8)
     st_cell = ParagraphStyle("PCell", parent=base["Normal"], fontName=p_font, fontSize=8.5, leading=11.8, alignment=TA_JUSTIFY)
@@ -927,12 +1009,40 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
     else:
         from reportlab.platypus import HRFlowable
         story = [Paragraph(_pdf_markup(title), st_t), HRFlowable(width="100%", thickness=1.5 if tpl["banner_style"] == "top_bar" else 0.8, color=c_acc), Spacer(1, 8)]
-    for kind, content in blocks:
+    in_h4 = False
+    bi = 0
+    while bi < len(blocks):
+        kind, content = blocks[bi]
+        bi += 1
         if kind == "rule":
+            in_h4 = False
             from reportlab.platypus import HRFlowable
             story.extend([Spacer(1, 3), HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#CBD5E1")), Spacer(1, 5)])
-        elif kind in ("title", "h2"): story.append(Paragraph(_pdf_markup(content), st_h2))
-        elif kind == "h3": story.append(Paragraph(_pdf_markup(content), st_h3))
+        elif kind in ("title", "h2"):
+            in_h4 = False
+            story.append(Paragraph(_pdf_markup(content), st_h2))
+        elif kind == "h3":
+            in_h4 = False
+            story.append(Paragraph(_pdf_markup(content), st_h3))
+        elif kind == "h4":
+            in_h4 = True
+            h4_p = Paragraph(_pdf_markup(content), st_h4)
+            if bi < len(blocks) and blocks[bi][0] == "ul" and len(blocks[bi][1]) <= 4:
+                ul_group = [h4_p]
+                for entry in blocks[bi][1]:
+                    sub_flag, x = entry if isinstance(entry, tuple) else (False, entry)
+                    is_sub = (sub_flag is True) or (isinstance(sub_flag, str) and sub_flag.lower() == "sub")
+                    ul_group.append(
+                        Paragraph(
+                            _pdf_markup(x),
+                            st_l_sub if is_sub else st_l_h4,
+                            bulletText="–" if is_sub else "•",
+                        )
+                    )
+                story.append(KeepTogether(ul_group))
+                bi += 1
+            else:
+                story.append(h4_p)
         elif kind == "p":
             if _BOX_DRAWING_RE.search(str(content or "")):
                 story.extend([Preformatted(_pdf_sanitize_unicode(content), st_c, maxLineLength=90), Spacer(1, 6)])
@@ -963,11 +1073,19 @@ def build_pdf_print_ready(title: str, body_text: str, path: Path) -> None:
         elif kind == "code": story.extend([Preformatted(_pdf_sanitize_unicode(content), st_c, maxLineLength=90), Spacer(1, 6)])
         elif kind == "ul":
             for entry in content:
-                sub, x = entry if isinstance(entry, tuple) else (False, entry)
-                story.append(Paragraph(f"{'-' if sub else '•'}  {_pdf_markup(x)}", st_l_sub if sub else st_l))
+                sub_flag, x = entry if isinstance(entry, tuple) else (False, entry)
+                is_sub = (sub_flag is True) or (isinstance(sub_flag, str) and sub_flag.lower() == "sub")
+                story.append(
+                    Paragraph(
+                        _pdf_markup(x),
+                        st_l_sub if is_sub else (st_l_h4 if in_h4 else st_l),
+                        bulletText="–" if is_sub else "•",
+                    )
+                )
         elif kind == "ol":
+            in_h4 = False
             start_num, ol_items = content if isinstance(content, tuple) else (1, content)
-            story.extend(Paragraph(f"{idx}.&nbsp;&nbsp;{_pdf_markup(x)}", st_l) for idx, x in enumerate(ol_items, start_num))
+            story.extend(Paragraph(_pdf_markup(x), st_ol, bulletText=f"{idx}.") for idx, x in enumerate(ol_items, start_num))
         elif kind == "table" and content:
             tmeta = _analyze_table(content)
             w = tmeta["widths"]

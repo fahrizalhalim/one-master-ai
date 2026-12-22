@@ -44,6 +44,11 @@ def test_master_agent_answer_is_sanitized(monkeypatch):
             "provider_route": "primary",
         }
 
+    from app.services import llm_router
+
+    def _no_fast(*_a, **_k):
+        raise llm_router.RouterFallbackError("dinonaktifkan dalam tes", "test")
+    monkeypatch.setattr(llm_router, "ask_openrouter_fast", _no_fast)
     monkeypatch.setattr(ma, "ask_ai", fake_ask_ai)
     res = master_agent("halo", profession="Dosen")
     assert "<br" not in res["answer"].lower()

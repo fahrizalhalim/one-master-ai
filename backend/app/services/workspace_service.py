@@ -30,6 +30,7 @@ FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
 MAX_LIST_RESULTS = 200
 MAX_READ_CHARS = 150000
+MAX_READ_CHARS_CEILING = 1000000
 
 
 class WorkspaceError(Exception):
@@ -608,7 +609,7 @@ def _read_file_unlocked(
     extract_path = original.parent / f"{file_id}.extract.txt"
 
     try:
-        max_chars = max(1, min(int(max_chars), MAX_READ_CHARS))
+        max_chars = max(1, min(int(max_chars), MAX_READ_CHARS_CEILING))
 
         ext_lower = original.suffix.lower()
         if ext_lower in {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac", ".mp4", ".mov", ".mkv", ".avi", ".3gp"} and (

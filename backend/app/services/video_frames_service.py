@@ -97,7 +97,7 @@ def extract_video_frame_data_urls(video_bytes: bytes, ext: str) -> list[str]:
 
 def get_workspace_video_frames(user_id: str, file_id: str) -> list[str]:
     """Frame video milik pengguna dari workspace (kunci storage yang sama)."""
-    from app.services.audio_transcription_service import VIDEO_EXTENSIONS
+    from app.services.audio_transcription_service import VIDEO_EXTENSIONS, VIDEO_MAX_BYTES
     from app.services.storage_service import user_storage_lock
     from app.services.workspace_service import _find_file_with_root
 
@@ -106,7 +106,7 @@ def get_workspace_video_frames(user_id: str, file_id: str) -> list[str]:
         ext = original.suffix.lower()
         if ext not in VIDEO_EXTENSIONS:
             return []
-        if original.stat().st_size > _VIDEO_MAX_BYTES:
+        if original.stat().st_size > VIDEO_MAX_BYTES:
             return []
         data = original.read_bytes()
     return extract_video_frame_data_urls(data, ext)

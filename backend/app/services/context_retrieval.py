@@ -23,7 +23,34 @@ STOPWORDS = {
     "docx", "doc", "word", "pdf", "xlsx", "xls", "excel", "spreadsheet",
     "pertemuan", "minggu", "materi", "modul", "bab", "halaman",
     "ringkasan", "rangkuman", "outline", "kerangka", "tabel", "daftar",
+    "pernah", "bahas", "membahas", "dibahas", "bahasan", "kita", "kami",
+    "tadi", "kemarin", "barusan", "seperti", "maksud", "maksudnya",
+    "obrolan", "ngobrol", "bicara", "bicarakan", "membicarakan", "dibicarakan",
+    "sesi", "lain", "lama", "terdahulu", "sama", "hal", "coba", "ingat",
+    "ingatkan", "sebutkan", "ceritakan", "terangkan", "waktu", "saat", "lalu",
+    "dulu", "lagi", "udah", "masih", "mau", "ingin", "pengen", "punya",
+    "merupakan", "menjadi", "secara", "mengenai", "terkait", "soal", "topik",
+    "mari", "ayo", "dia", "beliau", "kalian", "kalian", "begitu", "tadi",
 }
+
+_PREFIXES = ("meng", "meny", "mem", "men", "me", "peng", "peny", "pem", "pen", "pe", "ber", "be", "di", "ter", "ke", "se")
+_SUFFIXES = ("nya", "kan", "an", "lah", "kah", "pun")
+
+
+def _stem_id(word: str) -> str:
+    """Stemming ringan bahasa Indonesia untuk pencocokan kata kunci (bukan linguistik penuh)."""
+    w = str(word or "").lower()
+    if len(w) <= 4:
+        return w
+    for suffix in _SUFFIXES:
+        if w.endswith(suffix) and len(w) - len(suffix) >= 4:
+            w = w[: -len(suffix)]
+            break
+    for prefix in _PREFIXES:
+        if w.startswith(prefix) and len(w) - len(prefix) >= 4:
+            w = w[len(prefix):]
+            break
+    return w
 
 
 def _keywords(text: str) -> list[str]:
@@ -31,8 +58,13 @@ def _keywords(text: str) -> list[str]:
     unique = []
 
     for word in words:
-        if word not in STOPWORDS and word not in unique:
-            unique.append(word)
+        if word in STOPWORDS:
+            continue
+        stem = _stem_id(word)
+        if not stem or stem in STOPWORDS or len(stem) < 3:
+            continue
+        if stem not in unique:
+            unique.append(stem)
 
     return unique[:8]
 
@@ -110,6 +142,13 @@ def search_past_conversations(
     for entry in scored.values():
         entry["score"] = len(entry["matched_words"])
 
+    min_score = 1 if len(keywords) == 1 else 2
+    scored = {
+        cid: entry for cid, entry in scored.items() if entry["score"] >= min_score
+    }
+    if not scored:
+        return ""
+
     ranked = sorted(
         scored.values(),
         key=lambda item: (
@@ -122,6 +161,8 @@ def search_past_conversations(
 
     output = []
     remaining = max(500, int(max_chars))
+
+    from app.services.doc_reference_markers import render_doc_ref_markers_for_prompt
 
     for entry in ranked:
         conversation = entry["conversation"]
@@ -164,7 +205,7 @@ def search_past_conversations(
 
         for message in selected:
             role = "User" if message.role == "user" else "Asisten"
-            content = str(message.content or "").strip()
+            content = render_doc_ref_markers_for_prompt(str(message.content or "")).strip()
 
             if content:
                 block.append(f"{role}: {content[:900]}")
@@ -182,7 +223,9 @@ def search_past_conversations(
         return ""
 
     return (
-        "KONTEKS PERCAKAPAN TERDAHULU (hasil pencarian):\n\n"
+        "KONTEKS PERCAKAPAN LAIN (hasil pencarian otomatis berdasarkan kata kunci; "
+        "gunakan HANYA bagian yang relevan dengan permintaan pengguna saat ini dan "
+        "sebutkan bahwa informasi berasal dari percakapan lama yang dikutip):\n\n"
         + "\n\n---\n\n".join(output)
     )
 

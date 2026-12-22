@@ -13,10 +13,19 @@ logger = logging.getLogger(__name__)
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac"}
 EXTRA_AUDIO_EXTENSIONS = {".opus", ".aac", ".wma", ".aif", ".aiff", ".oga"}
+ALL_AUDIO_EXTENSIONS = AUDIO_EXTENSIONS | EXTRA_AUDIO_EXTENSIONS
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".3gp"}
-MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | EXTRA_AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
+MEDIA_EXTENSIONS = ALL_AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 WHISPER_NATIVE_EXTENSIONS = AUDIO_EXTENSIONS
-AUDIO_MAX_BYTES = 25 * 1024 * 1024  # Batas maksimal Groq Whisper free tier (25 MB)
+AUDIO_MAX_MB = 25
+VIDEO_MAX_MB = 26
+AUDIO_MAX_BYTES = AUDIO_MAX_MB * 1024 * 1024  # Batas upload audio Web API / Groq Whisper
+VIDEO_MAX_BYTES = VIDEO_MAX_MB * 1024 * 1024  # Batas upload & ekstraksi frame video Web API
+TELEGRAM_PUBLIC_API_MAX_BYTES = 20 * 1000000
+TELEGRAM_AUDIO_MAX_MB = 20
+TELEGRAM_VIDEO_MAX_MB = 20
+TELEGRAM_AUDIO_MAX_BYTES = TELEGRAM_AUDIO_MAX_MB * 1000000
+TELEGRAM_VIDEO_MAX_BYTES = TELEGRAM_VIDEO_MAX_MB * 1000000
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
 
 
@@ -73,13 +82,22 @@ def transcribe_audio_bytes(audio_bytes: bytes, filename: str) -> str:
         raise RuntimeError("GROQ_API_KEY belum dikonfigurasi.")
     if not audio_bytes:
         return ""
-    if len(audio_bytes) > AUDIO_MAX_BYTES:
-        raise RuntimeError("Ukuran file audio melebihi batas 25 MB.")
-
-    if Path(filename).suffix.lower() not in WHISPER_NATIVE_EXTENSIONS:
+    suffix = Path(filename).suffix.lower()
+    if suffix in VIDEO_EXTENSIONS:
+        if len(audio_bytes) > VIDEO_MAX_BYTES:
+            raise RuntimeError(f"Ukuran file video melebihi batas {VIDEO_MAX_MB} MB.")
         audio_bytes, filename = _extract_audio_with_ffmpeg(audio_bytes, filename)
-
-    audio_bytes, filename = _compress_audio_if_needed(audio_bytes, filename)
+        audio_bytes, filename = _compress_audio_if_needed(audio_bytes, filename)
+        if len(audio_bytes) > AUDIO_MAX_BYTES:
+            raise RuntimeError(
+                f"Ukuran trek audio hasil ekstraksi video melebihi batas {AUDIO_MAX_MB} MB."
+            )
+    else:
+        if len(audio_bytes) > AUDIO_MAX_BYTES:
+            raise RuntimeError(f"Ukuran file audio melebihi batas {AUDIO_MAX_MB} MB.")
+        if suffix not in WHISPER_NATIVE_EXTENSIONS:
+            audio_bytes, filename = _extract_audio_with_ffmpeg(audio_bytes, filename)
+        audio_bytes, filename = _compress_audio_if_needed(audio_bytes, filename)
     mime_type = mimetypes.guess_type(filename)[0] or "audio/mpeg"
     url = f"{GROQ_BASE_URL.rstrip('/')}/audio/transcriptions"
 
