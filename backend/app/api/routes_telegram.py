@@ -44,6 +44,7 @@ from app.api.routes_files import (
     _validate_upload_content,
     extract_text,
 )
+from app.services._max_upload_mb import get_user_max_upload_mb
 from app.services.storage_service import (
     calculate_storage_usage,
     get_storage_policy,
@@ -64,8 +65,13 @@ from app.services.master_agent import (
 from app.api.routes_chat import (
     _build_bounded_conversation_history,
     _is_figure_review_request,
+    _iterate_stream_pieces,
     _latest_document_file_id,
+    _mark_reservation_needs_review,
+    _pending_file_expired,
+    _pending_option_bound,
     _resolve_numbered_option_reply,
+    _resolve_numbered_option_reply_ex,
 )
 from app.services.token_service import (
     reserve_tokens,
@@ -73,7 +79,7 @@ from app.services.token_service import (
     complete_reservation,
     utc_now,
 )
-from app.services.token_counter import estimate_tokens
+from app.services.token_counter import estimate_image_tokens, estimate_tokens
 
 
 router = APIRouter(prefix="/api/v1/telegram", tags=["telegram"])
@@ -197,6 +203,17 @@ def _extract_media(message: dict) -> dict | None:
     return None
 
 
+def _validate_declared_file_size(declared_size) -> int:
+    """Validasi ukuran file yang dilaporkan Telegram (wajib int positif)."""
+    if (
+        isinstance(declared_size, bool)
+        or not isinstance(declared_size, int)
+        or declared_size < 1
+    ):
+        raise ValueError("Ukuran dokumen harus lebih dari 0.")
+    return declared_size
+
+
 async def _download_telegram_document(
     token: str,
     document: dict,
@@ -206,20 +223,36 @@ async def _download_telegram_document(
 ) -> tuple[str, str, str, int]:
     """Unduh, periksa kuota, dan simpan file Telegram secara aman."""
     telegram_file_id = document.get("file_id")
-    declared_size = document.get("file_size")
+    declared_size = _validate_declared_file_size(document.get("file_size"))
     original_name = str(document.get("file_name") or "dokumen")[:120]
     ext = str(document.get("ext") or Path(original_name).suffix.lower())
 
     if not isinstance(telegram_file_id, str) or not telegram_file_id:
         raise ValueError("Identitas dokumen Telegram tidak valid.")
 
-    if (
-        isinstance(declared_size, bool)
-        or not isinstance(declared_size, int)
-        or declared_size < 1
-        or declared_size > MAX_SIZE
-    ):
-        raise ValueError("Ukuran dokumen maksimal 5 MB.")
+    # Batas ukuran: audio & video terpisah, non-media mengikuti paket langganan
+    from app.services.audio_transcription_service import (
+        ALL_AUDIO_EXTENSIONS,
+        TELEGRAM_AUDIO_MAX_BYTES,
+        TELEGRAM_AUDIO_MAX_MB,
+        TELEGRAM_PUBLIC_API_MAX_BYTES,
+        TELEGRAM_VIDEO_MAX_BYTES,
+        TELEGRAM_VIDEO_MAX_MB,
+        VIDEO_EXTENSIONS,
+    )
+    if ext in VIDEO_EXTENSIONS:
+        effective_max = TELEGRAM_VIDEO_MAX_BYTES
+        effective_mb = TELEGRAM_VIDEO_MAX_MB
+    elif ext in ALL_AUDIO_EXTENSIONS:
+        effective_max = TELEGRAM_AUDIO_MAX_BYTES
+        effective_mb = TELEGRAM_AUDIO_MAX_MB
+    else:
+        max_plan_mb = get_user_max_upload_mb(db, user_id)
+        effective_max = min(max_plan_mb * 1024 * 1024, TELEGRAM_PUBLIC_API_MAX_BYTES)
+        effective_mb = max_plan_mb
+
+    if declared_size > effective_max:
+        raise ValueError(f"Ukuran dokumen maksimal {effective_mb} MB.")
 
     _check_telegram_ext(ext)
 
@@ -254,8 +287,8 @@ async def _download_telegram_document(
 
             async for chunk in response.aiter_bytes():
                 total_size += len(chunk)
-                if total_size > MAX_SIZE:
-                    raise ValueError("Ukuran dokumen melebihi 5 MB.")
+                if total_size > effective_max:
+                    raise ValueError(f"Ukuran dokumen melebihi {effective_mb} MB.")
                 chunks.append(chunk)
 
     if total_size == 0:
@@ -1870,13 +1903,62 @@ async def telegram_webhook(
     # Balasan angka singkat ("1") dipetakan ke opsi jawaban asisten
     # sebelumnya — sama seperti web chat — BUKAN untuk pesan ber-caption
     # dokumen (regex hanya cocok bila seluruh pesan berupa angka).
-    user_message, _chosen_option = _resolve_numbered_option_reply(
+    _raw_incoming = (user_message or "").strip().lower()
+    user_message, _chosen_option, _option_source_id = _resolve_numbered_option_reply_ex(
         history, user_message
     )
+    _has_pending = bool(conv and (conv.pending_file_content or conv.pending_file_id))
+    if _has_pending and not media and _pending_file_expired(history):
+        conv.pending_file_content = None
+        conv.pending_file_name = None
+        conv.pending_file_ext = None
+        conv.pending_file_id = None
+        db.add(conv)
+        db.commit()
+        _has_pending = False
 
     # --- Menu-first file upload flow (paritas web chat) ---
-    # Jika ada file yang tertunda (pending) dan pengguna memilih opsi, proses file pending tersebut.
-    if conv and conv.pending_file_content and _chosen_option:
+    # Jika ada file yang tertunda (pending) dan pengguna memilih opsi dari menu
+    # terakhir yang masih segar, proses file pending tersebut.
+    _pending_selesai = bool(
+        (_chosen_option and str(_chosen_option).strip().lower().startswith("selesai"))
+        or _raw_incoming in {"selesai", "batal", "batal saja", "selesai ya", "cukup", "tidak usah", "gak usah"}
+    )
+    if _has_pending and _pending_selesai:
+        _done_name = conv.pending_file_name or "file"
+        conv.pending_file_content = None
+        conv.pending_file_name = None
+        conv.pending_file_ext = None
+        conv.pending_file_id = None
+        _done_reply = (
+            f"Baik, tidak ada tindakan tambahan untuk {_done_name}. "
+            "File tetap tersimpan di File Saya dan dapat diproses kapan saja."
+        )
+        from app.models.conversation import Message as _Message
+        db.add(_Message(conversation_id=conv.id, role="user", content=user_message))
+        _done_msg = _Message(
+            conversation_id=conv.id,
+            role="assistant",
+            content=_done_reply,
+            skill="file_menu",
+        )
+        db.add(_done_msg)
+        conv.updated_at = datetime.utcnow()
+        db.commit()
+        token = decrypt_bot_token(account)
+        await _send_telegram_message_checked(token, chat_id, _done_reply)
+        return {"ok": True, "status": "file_menu_done"}
+
+    _pending_bound = _pending_option_bound(history, _option_source_id)
+    if _has_pending and _chosen_option and not _pending_bound:
+        # Menu usang atau opsi merujuk pesan lain: jangan proses file pending.
+        conv.pending_file_content = None
+        conv.pending_file_name = None
+        conv.pending_file_ext = None
+        conv.pending_file_id = None
+        db.add(conv)
+        db.commit()
+    elif _has_pending and _chosen_option and _pending_bound:
         from app.services.file_followups import map_option_to_instruction
 
         option_instruction = map_option_to_instruction(_chosen_option)
@@ -1889,6 +1971,7 @@ async def telegram_webhook(
         conv.pending_file_content = None
         conv.pending_file_name = None
         conv.pending_file_ext = None
+        conv.pending_file_id = None
         db.add(conv)
         db.commit()
     elif file_text and conv:
@@ -1999,7 +2082,7 @@ async def telegram_webhook(
     # sehingga balasan angka kehilangan rujukannya (kasus nyata 15 Des:
     # opsi "Jelaskan isi gambar ini secara detail" dijawab soal lain).
     history_text = _build_bounded_conversation_history(
-        history, has_file=bool(file_text)
+        history, has_file=bool(file_text), current_message=user_message
     )
     if file_text and history_text:
         history_text = (
@@ -2017,7 +2100,11 @@ async def telegram_webhook(
         user_role=user.role or "user",
     )
 
-    estimated_prompt_tokens = max(1, estimate_tokens(prepared["prompt"]))
+    estimated_prompt_tokens = max(
+        1,
+        estimate_tokens(prepared["prompt"])
+        + estimate_image_tokens(None, image_data_urls),
+    )
     requested_output_tokens = 2048
     estimated_tokens = estimated_prompt_tokens + requested_output_tokens
 
@@ -2066,6 +2153,10 @@ async def telegram_webhook(
     )
     db.commit()
 
+    _accum = ""
+    _meta = None
+    _ph_msg_id: int | None = None
+
     try:
         # Indikator "mengetik" + placeholder agar pengguna tahu bot sedang memproses.
         try:
@@ -2077,7 +2168,6 @@ async def telegram_webhook(
         except httpx.RequestError:
             pass
 
-        _ph_msg_id: int | None = None
         try:
             _ph_msg_id = await _send_telegram_message_id(
                 token,
@@ -2091,24 +2181,24 @@ async def telegram_webhook(
         # seiring generate agar pengguna tahu bot aktif meski jawaban panjang.
         import time as _time
 
-        _accum = ""
         _last_edit = 0.0
         _last_sent = 0
-        _meta = None
 
-        async for _piece in master_agent_stream(
-            user_message=user_message,
-            profession=user.profession or "umum",
-            history_text=history_text,
-            file_text=file_text,
-            prepared=prepared,
-            model_id="default",
-            max_output_tokens=(
-                reservation.max_output_tokens
-                if reservation is not None
-                else 4096
-            ),
-            image_data_urls=image_data_urls,
+        async for _piece in _iterate_stream_pieces(
+            master_agent_stream(
+                user_message=user_message,
+                profession=user.profession or "umum",
+                history_text=history_text,
+                file_text=file_text,
+                prepared=prepared,
+                model_id="default",
+                max_output_tokens=(
+                    reservation.max_output_tokens
+                    if reservation is not None
+                    else 4096
+                ),
+                image_data_urls=image_data_urls,
+            )
         ):
             if isinstance(_piece, dict) and _piece.get("__meta__"):
                 _meta = _piece
@@ -2130,15 +2220,30 @@ async def telegram_webhook(
                     _last_sent = len(_accum)
 
         # Akhir streaming: tampilkan jawaban final + opsi tindakan selanjutnya.
-        _pt = max(0, int((_meta or {}).get("prompt_tokens", 0) or 0))
-        _ct = max(0, int((_meta or {}).get("completion_tokens", 0) or 0))
-        _tt = (_meta or {}).get("total_tokens")
-        if not _tt:
+        if _meta is not None:
+            _pt = max(0, int(_meta.get("prompt_tokens", 0) or 0))
+            _ct = max(0, int(_meta.get("completion_tokens", 0) or 0))
+            answer = _meta.get("answer", "") or _accum
+            if _pt + _ct <= 0:
+                _pt = max(1, estimated_prompt_tokens)
+                if answer:
+                    _ct = max(1, estimate_tokens(answer))
+            _tt = _meta.get("total_tokens")
+        else:
+            if not _accum.strip():
+                raise RuntimeError(
+                    "Metadata pemakaian token dari provider tidak tersedia."
+                )
+            answer = _accum
+            _pt = max(1, estimated_prompt_tokens)
+            _ct = max(1, estimate_tokens(answer))
+            _tt = None
+        if not _tt or int(_tt) < _pt + _ct:
             _tt = _pt + _ct
-        answer = (_meta or {}).get("answer", "") or _accum
         result = {
             "answer": answer,
-            "skill": (_meta or {}).get("provider_route", "general"),
+            "skill": prepared["skill"],
+            "provider_route": (_meta or {}).get("provider_route"),
             "prompt_tokens": _pt,
             "completion_tokens": _ct,
             "total_tokens": _tt,
@@ -2147,7 +2252,7 @@ async def telegram_webhook(
         }
 
     except ProviderCallError as exc:
-        if reservation is not None and exc.safe_to_refund:
+        if reservation is not None and exc.safe_to_refund and not _accum.strip():
             try:
                 cancel_reservation(db, reservation.id)
             except Exception:
@@ -2170,17 +2275,25 @@ async def telegram_webhook(
             )
             return {"ok": True, "status": "failed_refunded"}
 
-        # Tagih hanya pemakaian aktual yang dikembalikan provider;
-        # sisanya dikembalikan ke saldo agar potongan sesuai pemakaian.
+        # Tagih pemakaian aktual yang dikembalikan provider; bila usage tidak
+        # tersedia pada kegagalan ambigu, tagih estimasi tiktoken agar
+        # pemakaian model (termasuk model gratis) tidak bocor.
         used_pt = max(0, int(getattr(exc, "prompt_tokens", 0) or 0))
         used_ct = max(0, int(getattr(exc, "completion_tokens", 0) or 0))
         used_total = used_pt + used_ct
+        answer_text = exc.answer or _accum
 
-        if exc.answer:
+        if used_total <= 0:
+            used_pt = max(1, estimated_prompt_tokens)
+            used_ct = estimate_tokens(answer_text) if answer_text else 0
+            used_total = used_pt + used_ct
+
+        assistant_message = None
+        if answer_text:
             assistant_message = Message(
                 conversation_id=conv.id,
                 role="assistant",
-                content=exc.answer,
+                content=answer_text,
                 skill=prepared["skill"],
             )
             db.add(assistant_message)
@@ -2201,6 +2314,30 @@ async def telegram_webhook(
                     )
                     update.status = "completed"
                     update.error_code = None
+                    try:
+                        db.add(
+                            TokenReservationResult(
+                                reservation_id=reservation.id,
+                                user_id=user.id,
+                                assistant_message_id=(
+                                    assistant_message.id
+                                    if assistant_message
+                                    else None
+                                ),
+                                response_content=answer_text,
+                                skill=prepared["skill"],
+                                prompt_tokens=used_pt,
+                                completion_tokens=used_ct,
+                                total_tokens=used_total,
+                                status="settled",
+                                settled_at=datetime.now(timezone.utc).replace(
+                                    tzinfo=None
+                                ),
+                            )
+                        )
+                        db.commit()
+                    except Exception:
+                        db.rollback()
                 else:
                     cancel_reservation(db, reservation.id)
                     update.status = "failed_refunded"
@@ -2211,16 +2348,66 @@ async def telegram_webhook(
         db.commit()
         return {"ok": True, "status": update.status}
 
-    except Exception:
+    except Exception as exc:
         if reservation is not None:
             try:
-                locked_reservation = db.get(TokenReservation, reservation.id)
-                if locked_reservation is not None and locked_reservation.status == "pending":
-                    # Kembalikan seluruh cadangan karena pemakaian aktual
-                    # tidak dapat ditentukan pada error tak terduga.
-                    cancel_reservation(db, reservation.id)
-                    update.status = "failed_refunded"
-                    update.error_code = None
+                if _accum.strip():
+                    used_pt = max(1, estimated_prompt_tokens)
+                    used_ct = max(1, estimate_tokens(_accum))
+                    used_total = used_pt + used_ct
+                    assistant_message = Message(
+                        conversation_id=conv.id,
+                        role="assistant",
+                        content=_accum,
+                        skill=prepared["skill"],
+                    )
+                    db.add(assistant_message)
+                    db.flush()
+                    locked_reservation = db.get(TokenReservation, reservation.id)
+                    if (
+                        locked_reservation is not None
+                        and locked_reservation.status == "pending"
+                    ):
+                        complete_reservation(
+                            db=db,
+                            reservation_id=reservation.id,
+                            actual_tokens=used_total,
+                            prompt_tokens=used_pt,
+                            completion_tokens=used_ct,
+                            skill=prepared["skill"],
+                        )
+                        try:
+                            db.add(
+                                TokenReservationResult(
+                                    reservation_id=reservation.id,
+                                    user_id=user.id,
+                                    assistant_message_id=assistant_message.id,
+                                    response_content=_accum,
+                                    skill=prepared["skill"],
+                                    prompt_tokens=used_pt,
+                                    completion_tokens=used_ct,
+                                    total_tokens=used_total,
+                                    status="settled",
+                                    settled_at=datetime.now(timezone.utc).replace(
+                                        tzinfo=None
+                                    ),
+                                )
+                            )
+                            db.commit()
+                        except Exception:
+                            db.rollback()
+                        update.status = "completed"
+                        update.error_code = "provider_partial_settled"
+                    else:
+                        db.rollback()
+                else:
+                    _mark_reservation_needs_review(
+                        db,
+                        reservation.id,
+                        f"telegram_ambiguous_{type(exc).__name__}",
+                    )
+                    update.status = "needs_review"
+                    update.error_code = "provider_outcome_unknown"
             except Exception:
                 db.rollback()
         else:

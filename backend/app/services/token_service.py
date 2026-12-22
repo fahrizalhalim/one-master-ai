@@ -436,16 +436,17 @@ def cancel_reservation(
 
 
 def purge_expired_token_reservations(db: Session) -> int:
-    """Batalkan reservasi pending/needs_review yang sudah melewati waktu
-    kadaluarsa dan tidak punya bukti hasil AI, lalu refund cadangan Top Up
-    ke dompet pengguna. Mengembalikan jumlah reservasi yang dibatalkan."""
+    """Batalkan reservasi pending yang kadaluarsa dan tidak punya bukti
+    hasil AI, lalu refund cadangan Top Up. Reservasi needs_review sengaja
+    ditahan untuk pemeriksaan Admin (tidak direfund otomatis).
+    Mengembalikan jumlah reservasi yang dibatalkan."""
     now = utc_now()
     cutoff = now - timedelta(minutes=RESERVATION_TIMEOUT_MINUTES)
 
     expired = (
         db.query(TokenReservation)
         .filter(
-            TokenReservation.status.in_(["pending", "needs_review"]),
+            TokenReservation.status == "pending",
             (
                 (TokenReservation.expires_at.isnot(None)
                  & (TokenReservation.expires_at < now))

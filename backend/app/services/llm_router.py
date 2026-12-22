@@ -9,6 +9,7 @@ from app.core.config import (
     OPENROUTER_VISION_MODEL, OPENROUTER_DAILY_LIMIT,
     OPENROUTER_SITE_URL, OPENROUTER_APP_NAME,
 )
+from app.services.token_counter import estimate_tokens
 
 try:
     import psycopg
@@ -30,7 +31,7 @@ class RouterCancelledError(RuntimeError):
 
 
 def _stream_chat(cli, *, model: str, messages: list, kw: dict, prompt: str, provider: str, route: str, cancel_ev) -> tuple[str, int, int, str]:
-    est_pt = max(1, (len(prompt) + 2) // 3)
+    est_pt = max(1, estimate_tokens(prompt))
     chunks, pt_act, ct_act, used_m = [], None, None, model
     stream = cli.chat.completions.create(model=model, messages=messages, stream=True, stream_options={"include_usage": True}, **kw)
     try:
@@ -45,20 +46,22 @@ def _stream_chat(cli, *, model: str, messages: list, kw: dict, prompt: str, prov
             if ch:
                 pc = getattr(getattr(ch[0], "delta", None), "content", None)
                 if pc: chunks.append(pc)
-            if cancel_ev.is_set():
+            if cancel_ev is not None and cancel_ev.is_set():
                 try: stream.close()
                 except Exception: pass
                 part = "".join(chunks)
-                raise RouterCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), provider, used_m, route)
+                raise RouterCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else estimate_tokens(part), provider, used_m, route)
     except RouterCancelledError:
         raise
     except Exception as exc:
-        if cancel_ev.is_set():
+        if cancel_ev is not None and cancel_ev.is_set():
             part = "".join(chunks)
-            raise RouterCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else (max(1, (len(part) + 2) // 3) if part else 0), provider, used_m, route) from exc
+            raise RouterCancelledError(pt_act if pt_act is not None else est_pt, ct_act if ct_act is not None else estimate_tokens(part), provider, used_m, route) from exc
         raise
     ans = "".join(chunks).strip()
-    return ans, (pt_act if pt_act else max(1, len(prompt) // 4)), (ct_act if ct_act else max(1, len(ans) // 4)), used_m
+    pt = pt_act if pt_act else est_pt
+    ct = ct_act if ct_act else max(1, estimate_tokens(ans))
+    return ans, pt, ct, used_m
 
 
 def _check_free_model(name: str) -> str:
@@ -200,7 +203,7 @@ def _parse_usage(resp, prompt: str, answer: str) -> tuple[int, int]:
     pt, ct = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
     if isinstance(pt, int) and isinstance(ct, int) and not isinstance(pt, bool) and not isinstance(ct, bool) and pt >= 0 and ct >= 0 and (pt + ct) > 0:
         return pt, ct
-    return max(1, len(prompt) // 4), max(1, len(answer) // 4)
+    return max(1, estimate_tokens(prompt)), max(1, estimate_tokens(answer))
 
 
 def ask_openrouter_primary(prompt: str, max_output_tokens: int = 4096, image_data_url: str | None = None, cancel_event=None, image_data_urls: list[str] | None = None) -> dict:
@@ -327,26 +330,62 @@ def iter_openrouter_primary(
                 max_tokens=max(1, min(int(max_output_tokens), 4096)),
             )
             pt_act, ct_act, used_m = None, None, m
-            for ev in stream:
-                if getattr(ev, "model", None):
-                    used_m = ev.model
-                u = getattr(ev, "usage", None)
-                if u is not None:
-                    pv, cv = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
-                    if isinstance(pv, int) and pv >= 0:
-                        pt_act = pv
-                    if isinstance(cv, int) and cv >= 0:
-                        ct_act = cv
-                ch = getattr(ev, "choices", None)
-                if ch:
-                    pc = getattr(getattr(ch[0], "delta", None), "content", None)
-                    if pc:
-                        yield pc
+            emitted_parts: list[str] = []
+            emitted_text = False
+            try:
+                for ev in stream:
+                    if getattr(ev, "model", None):
+                        used_m = ev.model
+                    u = getattr(ev, "usage", None)
+                    if u is not None:
+                        pv, cv = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
+                        if isinstance(pv, int) and pv >= 0:
+                            pt_act = pv
+                        if isinstance(cv, int) and cv >= 0:
+                            ct_act = cv
+                    ch = getattr(ev, "choices", None)
+                    if ch:
+                        pc = getattr(getattr(ch[0], "delta", None), "content", None)
+                        if pc:
+                            if pc.strip():
+                                emitted_text = True
+                            emitted_parts.append(pc)
+                            yield pc
+                    if cancel_event is not None and cancel_event.is_set():
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                        raise RouterCancelledError(
+                            pt_act if pt_act is not None else max(1, estimate_tokens(safe_prompt)),
+                            ct_act if ct_act is not None else estimate_tokens("".join(emitted_parts)),
+                            "openrouter",
+                            used_m,
+                            "stream",
+                        )
+            finally:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             if cancel_event is not None and cancel_event.is_set():
-                raise RouterCancelledError(pt_act or 0, ct_act or 0, "openrouter", used_m, "stream")
-            if not pt_act and not ct_act:
-                pt_act = max(1, len(safe_prompt) // 4)
-                ct_act = max(1, 1)
+                raise RouterCancelledError(
+                    pt_act if pt_act is not None else max(1, estimate_tokens(safe_prompt)),
+                    ct_act if ct_act is not None else estimate_tokens("".join(emitted_parts)),
+                    "openrouter",
+                    used_m,
+                    "stream",
+                )
+            if not emitted_text:
+                tracker.set_cooldown(f"or:{m}", 30)
+                last_reason = "empty_answer"
+                print(f"[llm_router] stream OpenRouter {m} kosong (tanpa teks jawaban)", flush=True)
+                continue
+            if not pt_act:
+                pt_act = max(1, estimate_tokens(safe_prompt))
+            if not ct_act:
+                ct_act = max(1, estimate_tokens("".join(emitted_parts)))
             yield {
                 "__meta__": True,
                 "prompt_tokens": pt_act,
@@ -380,15 +419,18 @@ def ask_groq_buffer(prompt: str, max_output_tokens: int = 4096, cancel_event=Non
         raise RouterCancelledError(0, 0, "groq", GROQ_DEFAULT_MODEL, "fallback_groq")
     if not GROQ_API_KEY:
         raise RouterFallbackError("Groq key belum diset", "not_configured")
-    est_in = max(1, len(prompt) // 4)
+    est_in = max(1, estimate_tokens(prompt))
     if est_in > max(GROQ_MAX_INPUT_TOKENS, 6500):
+        raise RouterFallbackError("Konteks melebihi batas TPM Groq", "context_too_large")
+    max_out_capacity = 7500 - est_in
+    if max_out_capacity <= 0:
         raise RouterFallbackError("Konteks melebihi batas TPM Groq", "context_too_large")
     if tracker.in_cooldown("groq"):
         raise RouterFallbackError("Groq cooldown", "cooldown")
     ok, used = tracker.try_consume("groq", GROQ_DAILY_LIMIT)
     if not ok:
         raise RouterFallbackError("Limit harian Groq tercapai", "daily_limit")
-    safe_out = max(1024, min(int(max_output_tokens), 7800 - est_in))
+    safe_out = max(1, min(int(max_output_tokens), max_out_capacity))
     try:
         if cancel_event is not None:
             ans, pt, ct, _ = _stream_chat(gr_client, model=GROQ_DEFAULT_MODEL, messages=[{"role": "user", "content": prompt}], kw={"max_completion_tokens": safe_out}, prompt=prompt, provider="groq", route="fallback_groq", cancel_ev=cancel_event)
@@ -415,10 +457,12 @@ def ask_groq_buffer(prompt: str, max_output_tokens: int = 4096, cancel_event=Non
 
 # Model gratis cepat untuk prompt ringan (tanpa file/gambar/dokumen besar).
 # Dipakai "fast routing" sebelum provider cadangan yang lebih lambat.
+# Reasoning dimatikan karena model reasoning-only menghabiskan max_tokens
+# tanpa sempat mengeluarkan teks jawaban.
 _OR_FAST_MODELS = (
-    "nvidia/nemotron-3.5-lightning:free",
-    "liquid/lfm-3-1.7b:free",
+    "nvidia/nemotron-3.5-super-vl:free",
 )
+_OR_FAST_EXTRA_BODY = {"reasoning": {"enabled": False}}
 
 
 def ask_openrouter_fast(
@@ -426,10 +470,10 @@ def ask_openrouter_fast(
     max_output_tokens: int = 1024,
     cancel_event=None,
 ) -> dict:
-    """Jalur cepat untuk prompt ringan: coba model lightning, lalu lfm-3-1.7b.
+    """Jalur cepat untuk prompt ringan: coba model super-vl tanpa reasoning.
 
     Mengembalikan dict hasil seperti ask_openrouter_primary, atau melempar
-    RouterFallbackError bila semua model cepat gagal (caller fall through).
+    RouterFallbackError bila model cepat gagal (caller fall through).
     """
     if cancel_event is not None and cancel_event.is_set():
         raise RouterCancelledError(0, 0, "openrouter", "fast", "primary")
@@ -457,7 +501,10 @@ def ask_openrouter_fast(
                 or_client,
                 model=m,
                 messages=msgs,
-                kw={"max_tokens": max(1, min(int(max_output_tokens), 1024))},
+                kw={
+                    "max_tokens": max(1, min(int(max_output_tokens), 1024)),
+                    "extra_body": _OR_FAST_EXTRA_BODY,
+                },
                 prompt=safe_prompt,
                 provider="openrouter",
                 route="fast",
@@ -493,6 +540,127 @@ def ask_openrouter_fast(
             "model": used_model,
             "provider_route": "fast",
         }
+    raise RouterFallbackError(str(last_err or "Semua model cepat OpenRouter sibuk"), last_reason)
+
+
+def iter_openrouter_fast(
+    prompt: str,
+    max_output_tokens: int = 1024,
+    cancel_event=None,
+):
+    """Generator streaming jalur cepat OpenRouter: yield potongan teks lalu metadata."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RouterCancelledError(0, 0, "openrouter", "fast", "primary")
+    if not OPENROUTER_API_KEY:
+        raise RouterFallbackError("OpenRouter key belum diset", "not_configured")
+    ok, used = tracker.try_consume("openrouter", OPENROUTER_DAILY_LIMIT)
+    if not ok:
+        raise RouterFallbackError("Limit harian OpenRouter tercapai", "daily_limit")
+    safe_prompt = prompt
+    if len(safe_prompt) > 32000:
+        safe_prompt = (
+            safe_prompt[:20000]
+            + "\n\n[... Potongan tengah dokumen panjang dipangkas otomatis ...]\n\n"
+            + safe_prompt[-11500:]
+        )
+    msgs = [{"role": "user", "content": safe_prompt}]
+    last_err, last_reason = None, "cooldown"
+    for m in _OR_FAST_MODELS:
+        if tracker.in_cooldown(f"or:{m}"):
+            continue
+        if cancel_event is not None and cancel_event.is_set():
+            raise RouterCancelledError(0, 0, "openrouter", m, "fast")
+        try:
+            stream = or_client.chat.completions.create(
+                model=m,
+                messages=msgs,
+                stream=True,
+                stream_options={"include_usage": True},
+                max_tokens=max(1, min(int(max_output_tokens), 1024)),
+                extra_body=_OR_FAST_EXTRA_BODY,
+            )
+            pt_act, ct_act, used_m = None, None, m
+            emitted_parts: list[str] = []
+            emitted_text = False
+            try:
+                for ev in stream:
+                    if getattr(ev, "model", None):
+                        used_m = ev.model
+                    u = getattr(ev, "usage", None)
+                    if u is not None:
+                        pv, cv = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
+                        if isinstance(pv, int) and pv >= 0:
+                            pt_act = pv
+                        if isinstance(cv, int) and cv >= 0:
+                            ct_act = cv
+                    ch = getattr(ev, "choices", None)
+                    if ch:
+                        pc = getattr(getattr(ch[0], "delta", None), "content", None)
+                        if pc:
+                            if pc.strip():
+                                emitted_text = True
+                            emitted_parts.append(pc)
+                            yield pc
+                    if cancel_event is not None and cancel_event.is_set():
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                        raise RouterCancelledError(
+                            pt_act if pt_act is not None else max(1, estimate_tokens(safe_prompt)),
+                            ct_act if ct_act is not None else estimate_tokens("".join(emitted_parts)),
+                            "openrouter",
+                            used_m,
+                            "fast",
+                        )
+            finally:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if cancel_event is not None and cancel_event.is_set():
+                raise RouterCancelledError(
+                    pt_act if pt_act is not None else max(1, estimate_tokens(safe_prompt)),
+                    ct_act if ct_act is not None else estimate_tokens("".join(emitted_parts)),
+                    "openrouter",
+                    used_m,
+                    "fast",
+                )
+            if not emitted_text:
+                tracker.set_cooldown(f"or:{m}", 30)
+                last_reason = "empty_answer"
+                print(f"[llm_router] stream fast {m} kosong (tanpa teks jawaban)", flush=True)
+                continue
+            if not pt_act:
+                pt_act = max(1, estimate_tokens(safe_prompt))
+            if not ct_act:
+                ct_act = max(1, estimate_tokens("".join(emitted_parts)))
+            yield {
+                "__meta__": True,
+                "prompt_tokens": pt_act,
+                "completion_tokens": ct_act,
+                "model": used_m,
+                "provider_route": "fast",
+            }
+            return
+        except RouterCancelledError:
+            raise
+        except Exception as exc:
+            code = getattr(exc, "status_code", None)
+            err_low = str(exc).lower()
+            print(f"[llm_router] stream fast {m} error ({used}/{OPENROUTER_DAILY_LIMIT}): {exc}", flush=True)
+            if _is_daily_err(exc):
+                tracker.mark_blocked("openrouter")
+                raise RouterFallbackError(str(exc), "daily_exhausted") from exc
+            is_ctx_err = code == 413 or any(
+                k in err_low
+                for k in ("context_length", "maximum context", "too many tokens", "too large")
+            )
+            if not is_ctx_err:
+                tracker.set_cooldown(f"or:{m}", 300 if code == 429 else 45)
+            last_err, last_reason = exc, ("context_too_large" if is_ctx_err else f"error_{code or 'unknown'}")
+            continue
     raise RouterFallbackError(str(last_err or "Semua model cepat OpenRouter sibuk"), last_reason)
 
 

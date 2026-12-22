@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.config import DATABASE_URL
 from app.services import embedding_service
+from app.services.token_counter import estimate_tokens
 
 try:
     import psycopg
@@ -86,28 +87,64 @@ def _get_embedding(text: str) -> list[float] | None:
     return vecs[0]
 
 
-def lookup_semantic_cache(prompt: str) -> dict | None:
+def _scope_prefix(scope: str | None) -> str:
+    clean = "".join(ch for ch in str(scope or "").strip().lower() if ch.isalnum() or ch in "_-")[:40]
+    return f"[scope:{clean}] " if clean else ""
+
+
+def _scoped_text(prompt: str, scope: str | None) -> str:
+    clean = (prompt or "").strip()
+    prefix = _scope_prefix(scope)
+    return f"{prefix}{clean}" if prefix else clean
+
+
+def lookup_semantic_cache(prompt: str, scope: str | None = None) -> dict | None:
     if not psycopg or not _DSN:
         return None
-    emb = _get_embedding(prompt)
+    clean_prompt = (prompt or "").strip()
+    scoped_prompt = _scoped_text(clean_prompt, scope)
+    emb = _get_embedding(scoped_prompt)
     if not emb:
         return None
     vec_literal = "[" + ",".join(f"{x:.6f}" for x in emb) + "]"
+    prefix = _scope_prefix(scope)
     try:
         with psycopg.connect(_DSN, connect_timeout=2) as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, response_text, provider, model,
-                           1 - (embedding <=> %s::vector) AS similarity
-                    FROM semantic_cache
-                    WHERE expires_at > NOW()
-                      AND 1 - (embedding <=> %s::vector) >= %s
-                    ORDER BY embedding <=> %s::vector ASC
-                    LIMIT 1;
-                    """,
-                    (vec_literal, vec_literal, _SIMILARITY_THRESHOLD, vec_literal),
-                )
+                if prefix:
+                    cur.execute(
+                        """
+                        SELECT id, response_text, provider, model,
+                               1 - (embedding <=> %s::vector) AS similarity
+                        FROM semantic_cache
+                        WHERE expires_at > NOW()
+                          AND LEFT(query_text, %s) = %s
+                          AND 1 - (embedding <=> %s::vector) >= %s
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT 1;
+                        """,
+                        (
+                            vec_literal,
+                            len(prefix),
+                            prefix,
+                            vec_literal,
+                            _SIMILARITY_THRESHOLD,
+                            vec_literal,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, response_text, provider, model,
+                               1 - (embedding <=> %s::vector) AS similarity
+                        FROM semantic_cache
+                        WHERE expires_at > NOW()
+                          AND 1 - (embedding <=> %s::vector) >= %s
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT 1;
+                        """,
+                        (vec_literal, vec_literal, _SIMILARITY_THRESHOLD, vec_literal),
+                    )
                 row = cur.fetchone()
                 if row:
                     cid, ans, prov, mod, sim = row
@@ -115,11 +152,11 @@ def lookup_semantic_cache(prompt: str) -> dict | None:
                     conn.commit()
                     print(f"[semantic_cache] CACHE_HIT id={cid} sim={sim:.4f} asal={prov}:{mod}", flush=True)
                     # Cache hit tetap ditagihkan ke kuota user secara proporsional
-                    # (estimasi dari panjang prompt & jawaban), bukan 0 token.
+                    # memakai estimasi token tiktoken yang sama dengan jalur lain.
                     return {
                         "text": ans,
-                        "prompt_tokens": max(1, (len(prompt) + 2) // 3),
-                        "completion_tokens": max(1, (len(ans) + 2) // 3),
+                        "prompt_tokens": max(1, estimate_tokens(clean_prompt)),
+                        "completion_tokens": max(1, estimate_tokens(ans)),
                         "provider": f"cache:{prov}",
                         "model": mod,
                         "provider_route": "semantic_cache",
@@ -129,10 +166,17 @@ def lookup_semantic_cache(prompt: str) -> dict | None:
     return None
 
 
-def store_semantic_cache(prompt: str, answer: str, provider: str, model: str) -> None:
+def store_semantic_cache(
+    prompt: str,
+    answer: str,
+    provider: str,
+    model: str,
+    scope: str | None = None,
+) -> None:
     if not psycopg or not _DSN or not answer or len(answer.strip()) < 10:
         return
-    emb = _get_embedding(prompt)
+    scoped_prompt = _scoped_text(prompt, scope)
+    emb = _get_embedding(scoped_prompt)
     if not emb:
         return
     vec_literal = "[" + ",".join(f"{x:.6f}" for x in emb) + "]"
@@ -144,7 +188,7 @@ def store_semantic_cache(prompt: str, answer: str, provider: str, model: str) ->
                     INSERT INTO semantic_cache (query_text, embedding, response_text, provider, model, expires_at)
                     VALUES (%s, %s::vector, %s, %s, %s, NOW() + (%s || ' hours')::INTERVAL);
                     """,
-                    (prompt.strip(), vec_literal, answer.strip(), provider, model, str(_CACHE_TTL_HOURS)),
+                    (scoped_prompt, vec_literal, answer.strip(), provider, model, str(_CACHE_TTL_HOURS)),
                 )
             conn.commit()
     except Exception as exc:

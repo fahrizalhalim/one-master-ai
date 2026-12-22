@@ -8,6 +8,7 @@ from app.api.dependencies import get_current_user
 from app.models.conversation import Conversation, Message
 from app.models.database import get_db
 from app.models.user import User
+from app.services.doc_reference_markers import strip_doc_ref_markers
 
 router = APIRouter(prefix="/api/v1/conversations", tags=["conversations"])
 
@@ -93,7 +94,7 @@ def get_conversation(
                 id=m.id,
                 role=m.role,
                 skill=m.skill,
-                content=m.content,
+                content=strip_doc_ref_markers(m.content or ""),
                 created_at=m.created_at.isoformat(),
             )
             for m in msgs

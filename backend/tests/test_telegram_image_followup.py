@@ -69,6 +69,12 @@ def test_image_file_id_processes_vision_not_menu():
     bukan balasan menu pertama (skill file_menu)."""
     db, user, conv, Session, engine = _setup()
     try:
+        reserved = {}
+
+        def _fake_reserve(**kwargs):
+            reserved.update(kwargs)
+            return _reservation()
+
         with (
             patch(
                 "app.services.workspace_service.read_file",
@@ -82,7 +88,7 @@ def test_image_file_id_processes_vision_not_menu():
                 "app.services.workspace_service.read_image_data_url",
                 return_value="data:image/jpeg;base64,QUJD",
             ),
-            patch("app.api.routes_chat.reserve_tokens", return_value=_reservation()),
+            patch("app.api.routes_chat.reserve_tokens", side_effect=_fake_reserve),
             patch("app.api.routes_chat.complete_reservation"),
             patch("app.api.routes_chat.cancel_reservation"),
             patch(
@@ -111,6 +117,10 @@ def test_image_file_id_processes_vision_not_menu():
 
         assert result.skill != "file_menu", "Gambar tidak boleh tahan di menu pertama"
         assert "Jawaban vision" in (result.answer or "")
+
+        from app.services.token_counter import IMAGE_TOKEN_ESTIMATE
+
+        assert reserved["estimated_prompt_tokens"] >= IMAGE_TOKEN_ESTIMATE + 1
 
         # master_agent harus menerima image_data_url (vision) dan file_block
         # instruksi analisis gambar.

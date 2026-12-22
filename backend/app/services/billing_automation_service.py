@@ -34,6 +34,7 @@ from app.models.topup import TopUpRequest
 from app.models.user import User
 from app.services.document_service import STORAGE_DIR
 from app.services.quota_service import WIT, daily_token_usage
+from app.services.token_counter import estimate_tokens
 from app.services.token_service import _get_wallet, _lock_user, utc_now, wit_now
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ PLAN_AUTOMATION_LIMITS: dict[str, dict[str, Any]] = {
 DEFAULT_PLAN_LIMIT = PLAN_AUTOMATION_LIMITS["starter"]
 AUTOMATION_BASE_NON_AI_TOKENS = 50
 AUTOMATION_RESERVE_ESTIMATE = 2500
+AUTOMATION_MAX_BILLABLE_TOKENS = 100_000
 
 
 # ==============================================================================
@@ -261,6 +263,13 @@ def get_user_limits_summary(db: Session, user: User) -> dict[str, Any]:
 # ==============================================================================
 # 2. Ekstraksi Penggunaan Token Nyata dari Hasil Workflow n8n
 # ==============================================================================
+def _safe_token_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def extract_automation_token_usage(
     result: Any,
     input_data: dict[str, Any] | None = None,
@@ -281,24 +290,49 @@ def extract_automation_token_usage(
                 usage_obj = elem.get("_omai_usage")
                 break
 
-    if usage_obj:
-        p_tok = max(0, int(usage_obj.get("prompt_tokens") or 0))
-        c_tok = max(0, int(usage_obj.get("completion_tokens") or 0))
-        t_tok = max(p_tok + c_tok, int(usage_obj.get("total_tokens") or 0))
-        model_name = str(usage_obj.get("model") or "automation-ai").strip()[:95]
-        if t_tok > 0:
-            return p_tok, c_tok, t_tok, model_name
-
-    # Fallback proporsional bagi workflow lama yang belum mengembalikan _omai_usage
     try:
         out_str = json.dumps(result, ensure_ascii=False, default=str)
         in_str = json.dumps(input_data or {}, ensure_ascii=False, default=str)
     except Exception:
         out_str, in_str = str(result or ""), ""
 
+    input_est = max(1, estimate_tokens(in_str))
+    output_est = max(1, estimate_tokens(out_str))
+    prompt_cap = min(
+        AUTOMATION_MAX_BILLABLE_TOKENS,
+        max(4_000, input_est * 4 + 2_000),
+    )
+    completion_cap = min(
+        AUTOMATION_MAX_BILLABLE_TOKENS,
+        max(8_000, output_est * 4 + 2_000),
+    )
+
+    if usage_obj:
+        p_tok = _safe_token_int(usage_obj.get("prompt_tokens"))
+        c_tok = _safe_token_int(usage_obj.get("completion_tokens"))
+        t_tok = _safe_token_int(usage_obj.get("total_tokens"))
+        if p_tok == 0 and c_tok == 0 and t_tok > 0:
+            p_tok = min(t_tok, input_est)
+            c_tok = max(0, t_tok - p_tok)
+        elif p_tok == 0 and c_tok > 0 and t_tok > c_tok:
+            p_tok = t_tok - c_tok
+        elif c_tok == 0 and p_tok > 0 and t_tok > p_tok:
+            c_tok = t_tok - p_tok
+        p_tok = min(p_tok, prompt_cap)
+        c_tok = min(c_tok, completion_cap)
+        if p_tok + c_tok > AUTOMATION_MAX_BILLABLE_TOKENS:
+            c_tok = max(0, AUTOMATION_MAX_BILLABLE_TOKENS - p_tok)
+        t_tok = p_tok + c_tok
+        model_name = str(usage_obj.get("model") or "automation-ai").strip()[:95]
+        if t_tok > 0:
+            return p_tok, c_tok, t_tok, model_name
+
+    # Fallback proporsional bagi workflow lama yang belum mengembalikan _omai_usage
     if len(out_str) > 600:
-        est_prompt = max(40, len(in_str) // 4 + 80)
-        est_comp = max(40, len(out_str) // 4)
+        est_prompt = min(prompt_cap, max(40, input_est + 80))
+        est_comp = min(completion_cap, max(40, output_est))
+        if est_prompt + est_comp > AUTOMATION_MAX_BILLABLE_TOKENS:
+            est_comp = max(0, AUTOMATION_MAX_BILLABLE_TOKENS - est_prompt)
         return est_prompt, est_comp, est_prompt + est_comp, "automation-workflow"
 
     return 25, 25, AUTOMATION_BASE_NON_AI_TOKENS, "automation-http"

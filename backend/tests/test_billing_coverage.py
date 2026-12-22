@@ -139,14 +139,19 @@ def test_semantic_cache_lookup_returns_billable_estimate(monkeypatch):
     monkeypatch.setattr(sc, "_get_embedding", lambda _t: [0.0] * 384)
 
     hit = sc.lookup_semantic_cache("jelaskan pengertian basis data")
+    from app.services.token_counter import estimate_tokens
+
     assert hit is not None
     assert hit["provider_route"] == "semantic_cache"
-    assert hit["prompt_tokens"] >= 1
-    assert hit["completion_tokens"] >= 1
+    assert hit["prompt_tokens"] == max(
+        1, estimate_tokens("jelaskan pengertian basis data")
+    )
+    assert hit["completion_tokens"] == max(1, estimate_tokens(answer))
 
 
 def test_master_agent_cache_hit_tokens_from_prepared_prompt(monkeypatch):
     import app.services.master_agent as ma
+    from app.services.token_counter import estimate_tokens
 
     def _fake_ask_ai(*a, **k):
         return {
@@ -158,6 +163,11 @@ def test_master_agent_cache_hit_tokens_from_prepared_prompt(monkeypatch):
             "provider_route": "semantic_cache",
         }
 
+    from app.services import llm_router
+
+    def _no_fast(*_a, **_k):
+        raise llm_router.RouterFallbackError("dinonaktifkan dalam tes", "test")
+    monkeypatch.setattr(llm_router, "ask_openrouter_fast", _no_fast)
     monkeypatch.setattr(ma, "ask_ai", _fake_ask_ai)
     result = ma.master_agent(
         user_message="jelaskan pengertian basis data",
@@ -165,8 +175,8 @@ def test_master_agent_cache_hit_tokens_from_prepared_prompt(monkeypatch):
         history_text="",
         file_text="",
     )
-    assert result["prompt_tokens"] == (3000 + 2) // 3
-    assert result["completion_tokens"] == (90 + 2) // 3
+    assert result["prompt_tokens"] == max(1, estimate_tokens("P" * 3000))
+    assert result["completion_tokens"] == max(1, estimate_tokens("A" * 90))
     assert result["total_tokens"] == result["prompt_tokens"] + result["completion_tokens"]
 
 

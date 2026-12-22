@@ -289,12 +289,14 @@ async def execute_automation_workflow(
         "telegram_chat_id": tg_chat_id,
     }
 
+    raw_result_for_usage: Any = None
     try:
         result = await execute_webhook(
             workflow.webhook_path,
             webhook_payload,
             workflow.timeout_seconds,
         )
+        raw_result_for_usage = result
 
         if workflow.output_schema:
             validate_schema(workflow.output_schema, result, "output")
@@ -339,11 +341,17 @@ async def execute_automation_workflow(
     execution.finished_at = datetime.utcnow()
     execution.duration_ms = int((time.monotonic() - started) * 1000)
 
-    # Settlement token nyata jika sukses, atau refund otomatis jika gagal
+    # Settlement token nyata jika sukses, tahan untuk review saat timeout,
+    # atau refund otomatis hanya jika workflow definitif gagal.
     metered_usage: dict[str, Any] | None = None
     if execution.status == "completed":
+        usage_source = (
+            raw_result_for_usage
+            if raw_result_for_usage is not None
+            else execution.result_data
+        )
         p_tok, c_tok, t_tok, used_model = extract_automation_token_usage(
-            execution.result_data,
+            usage_source,
             input_data,
         )
         if isinstance(execution.result_data, dict) and "_omai_usage" in execution.result_data:
@@ -369,12 +377,41 @@ async def execute_automation_workflow(
                 )
             except Exception:
                 db.rollback()
+                try:
+                    from app.api.routes_chat import _mark_reservation_needs_review
+                    _mark_reservation_needs_review(
+                        db,
+                        reservation.id,
+                        "automation_settlement_failed",
+                    )
+                except Exception:
+                    db.rollback()
+    elif execution.status == "unknown":
+        if reservation is not None:
+            try:
+                from app.api.routes_chat import _mark_reservation_needs_review
+                _mark_reservation_needs_review(
+                    db,
+                    reservation.id,
+                    "automation_webhook_timeout_unknown",
+                )
+            except Exception:
+                db.rollback()
     else:
         if reservation is not None:
             try:
                 cancel_reservation(db, reservation.id)
             except Exception:
                 db.rollback()
+                try:
+                    from app.api.routes_chat import _mark_reservation_needs_review
+                    _mark_reservation_needs_review(
+                        db,
+                        reservation.id,
+                        "automation_refund_failed",
+                    )
+                except Exception:
+                    db.rollback()
 
     try:
         db.commit()

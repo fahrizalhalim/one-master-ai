@@ -22,7 +22,11 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
 from app.api.routes_auth import build_user_info
-from app.api.routes_chat import ChatRequest, _chat_impl
+from app.api.routes_chat import (
+    ChatRequest,
+    _chat_impl,
+    _mark_reservation_needs_review,
+)
 from app.api.routes_automation import (
     AutomationExecuteRequest,
     list_available_workflows,
@@ -48,6 +52,7 @@ from app.models.subscription import (
 )
 from app.models.topup import TopUpRequest
 from app.services.quota_service import WIT, daily_token_usage
+from app.services.token_counter import estimate_tokens
 from app.services.token_service import wit_now
 from app.services.telegram_workspace_service import (
     WorkspaceError,
@@ -142,7 +147,7 @@ def _format_insufficient_token_telegram_html(
         f"{reason_line}\n\n"
         f"💰 <b>Saldo Token Saat Ini:</b> {b_txt}\n"
         f"📊 <b>Sisa Batas Harian:</b> {h_txt}\n\n"
-        "💡 Silakan lakukan <b>Top Up Token</b> di Web App (https://gamalama-mht.my.id) "
+        "💡 Silakan lakukan <b>Top Up Token</b> di Web App (https://onemaster.ai.id) "
         "atau tekan menu <b>🪙 Token & TopUp</b> di bawah untuk melihat status paket Anda."
     )
 
@@ -174,10 +179,15 @@ def _is_pure_export_command(message_text: str) -> bool:
     if not normalized or len(normalized) > 90:
         return False
     if re.search(
-        r"\b(ringkas|rangkum|perbaiki|revisi|ubah isi|tambahkan|hapus|terjemahkan|translate|buat baru|tentang|mengenai|bahas)\b",
+        r"\b(ringkas|rangkum|perbaiki|revisi|ubah isi|tambahkan|hapus|terjemahkan|translate|buat baru|tentang|mengenai|bahas|analisis|analisa|evaluasi|periksa|koreksi|telaah|audit|reviu)\b",
         normalized,
     ):
         return False
+    normalized = re.sub(
+        r"\b(?:hasil\s+review|review\s+(?:tadi|sebelumnya|di\s*atas|diatas|tersebut|lama))\b",
+        "reviewnya",
+        normalized,
+    )
     filler = {
         "buat", "buatkan", "jadikan", "ubah", "konversi", "export", "ekspor",
         "simpan", "cetak", "kirim", "kirimkan", "format", "versi", "dalam", "bentuk", "ke",
@@ -188,7 +198,7 @@ def _is_pure_export_command(message_text: str) -> bool:
         "jpg", "jpeg", "png", "bikin", "bikinkan", "convert", "generate", "proses",
         "tolong", "mohon", "bisa", "coba", "minta", "silakan", "chat", "isi", "percakapan",
         "di", "atas", "diatas", "tersebut", "tadi", "sebelumnya", "hasil",
-        "hasilnya", "jawaban", "jawabannya", "review", "reviewnya",
+        "hasilnya", "jawaban", "jawabannya", "reviewnya",
         "ini", "itu", "nya", "dong", "ya", "aja", "saja", "please", "yang", "dari", "untuk", "langsung",
     }
     if not re.search(
@@ -448,7 +458,7 @@ def _is_telegram_pure_export(msg: str) -> bool:
         r"(?:tolong\s+|mohon\s+|coba\s+|silakan\s+)?"
         r"(?:buat(?:kan)?|bikin(?:kan)?|jadikan|ubah|konversi|convert|ekspor|export|simpan|cetak|unduh|download)"
         r"(?:\s+(?:ulang|lagi|kembali))?"
-        r"(?:\s+(?:ini|itu|tadi|hasil(?:nya)?|jawaban(?:nya)?|review(?:nya)?|ringkasan(?:nya)?|transkrip(?:nya)?|dokumen(?:nya)?|file(?:nya)?))?"
+        r"(?:\s+(?:ini|itu|tadi|hasil(?:nya)?|jawaban(?:nya)?|reviewnya|ringkasan(?:nya)?|transkrip(?:nya)?|dokumen(?:nya)?|file(?:nya)?))?"
         r"(?:\s+(?:ulang|lagi|kembali))?"
         r"(?:\s+(?:ke|dalam|menjadi|jadi|sebagai|format))?"
         r"\s+(?:file\s+)?(?:pdf|docx|doc|word|xlsx|xls|excel|pptx|ppt|powerpoint|txt|md)(?:\s+nya)?\b[.!?]?",
@@ -713,6 +723,12 @@ def _format_filesaya_opsi1_chunks(user_id: str) -> list[str]:
 
 async def _send_filesaya_list(chat_id: int, user_id: str) -> None:
     chunks = _format_filesaya_opsi1_chunks(user_id)
+    has_files = False
+    try:
+        from app.services.workspace_service import list_files
+        has_files = bool(list_files(user_id, limit=1))
+    except Exception:
+        has_files = False
     for idx, chunk in enumerate(chunks):
         payload: dict = {
             "chat_id": chat_id,
@@ -721,7 +737,14 @@ async def _send_filesaya_list(chat_id: int, user_id: str) -> None:
             "disable_web_page_preview": True,
         }
         if idx == len(chunks) - 1:
-            payload["reply_markup"] = _workspace_menu_markup()
+            if has_files:
+                payload["reply_markup"] = {
+                    "inline_keyboard": [[
+                        {"text": "🗑️ Hapus Semua File", "callback_data": "fdelall:ask"},
+                    ]]
+                }
+            else:
+                payload["reply_markup"] = _workspace_menu_markup()
         await _send_raw_telegram_method("sendMessage", payload)
 
 
@@ -748,6 +771,68 @@ async def _send_delete_confirmation(chat_id: int, user_id: str, fid: str) -> Non
                 "inline_keyboard": [[
                     {"text": "🗑 Hapus", "callback_data": f"fcdel:{fid}"},
                     {"text": "✖️ Batal", "callback_data": f"fcancel:{fid}"},
+                ]]
+            },
+        },
+    )
+
+
+async def _send_delete_all_confirmation(chat_id: int, user_id: str) -> None:
+    from app.services.knowledge_rag_service import get_pinned_rag_file_ids
+    from app.services.telegram_workspace_service import (
+        _combined_storage_usage,
+        _format_size,
+    )
+    from app.services.workspace_service import list_files
+
+    try:
+        files = list_files(user_id, limit=1000)
+    except Exception:
+        files = []
+
+    total_files = len(files)
+    if total_files == 0:
+        await _send_raw_telegram_method(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Belum ada file yang tersimpan untuk dihapus.",
+                "reply_markup": _workspace_menu_markup(),
+            },
+        )
+        return
+
+    try:
+        total_bytes = _combined_storage_usage(user_id)
+    except Exception:
+        total_bytes = sum(int(f.get("size_bytes") or f.get("size") or 0) for f in files)
+    try:
+        pinned_count = len(get_pinned_rag_file_ids(user_id))
+    except Exception:
+        pinned_count = 0
+
+    suffix = "+" if total_files >= 1000 else ""
+    rag_line = (
+        f"\n• Termasuk <b>{pinned_count} dokumen yang sedang di-pin RAG</b> (pin akan ikut dilepas)."
+        if pinned_count > 0
+        else ""
+    )
+    text = (
+        "⚠️ <b>Konfirmasi Hapus Semua File</b>\n\n"
+        f"Tindakan ini akan menghapus permanen <b>{total_files}{suffix} file</b> "
+        f"(total ruang sekitar <b>{_format_size(total_bytes)}</b>) dari <b>File Saya</b>.{rag_line}\n\n"
+        "File yang sudah dihapus tidak dapat dikembalikan. Lanjutkan?"
+    )
+    await _send_raw_telegram_method(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [[
+                    {"text": "✅ Ya, Hapus Semua", "callback_data": "fdelall:confirm"},
+                    {"text": "❌ Batal", "callback_data": "fdelall:cancel"},
                 ]]
             },
         },
@@ -1064,6 +1149,489 @@ async def _handle_conversation_callback(
     return {"ok": True, "conversation_switched": target_conv.id}
 
 
+async def _send_file_upload_followup_menu(
+    *,
+    chat_id: int,
+    user: User,
+    link: TelegramCentralLink,
+    db: Session,
+    file_id: str,
+    file_name: str,
+    upload_reply: str,
+    preview_html: str = "",
+    extra_html: str = "",
+) -> None:
+    """Simpan konteks file pending lalu kirim opsi tindakan bernomor + tombol inline."""
+    import html as _html
+    from pathlib import Path as _Path
+    from app.services.file_followups import (
+        UNIFIED_OPTIONS_MARKER,
+        build_file_followup_block,
+        followup_items,
+    )
+    from app.services.workspace_service import read_file
+
+    clean_name = str(file_name or "file").strip() or "file"
+    ext = _Path(clean_name).suffix.lower()
+    raw_content = ""
+    truncated = False
+    try:
+        file_res = read_file(str(user.id), file_id, max_chars=1000000)
+        ext = str(file_res.get("extension") or ext).lower()
+        clean_name = str(file_res.get("filename") or clean_name)
+        raw_content = str(file_res.get("content") or "")
+        truncated = bool(file_res.get("truncated"))
+    except Exception:
+        raw_content = ""
+
+    compact_content = raw_content
+    if raw_content:
+        try:
+            from app.api.routes_chat import _compact_document_with_audit
+            compact_content = _compact_document_with_audit(raw_content)
+        except Exception:
+            compact_content = raw_content[:120000]
+        try:
+            from app.services.document_context_budget import fit_document_text_to_budget
+            compact_content = fit_document_text_to_budget(compact_content)
+        except Exception:
+            compact_content = compact_content[:120000]
+        if truncated:
+            compact_content += (
+                "\n\n[... DOKUMEN SUMBER TERPOTONG: ukuran melebihi batas baca "
+                "1.000.000 karakter; bagian setelah batas tidak disertakan ...]"
+            )
+
+    conv = None
+    if link.conversation_id:
+        conv = db.get(Conversation, link.conversation_id)
+        if conv is None or str(conv.user_id) != str(user.id):
+            conv = None
+    if conv is None:
+        conv = Conversation(user_id=user.id, title=f"File: {clean_name}"[:60])
+        db.add(conv)
+        db.flush()
+        link.conversation_id = conv.id
+
+    conv.pending_file_id = file_id
+    conv.pending_file_name = clean_name
+    conv.pending_file_ext = ext
+    conv.pending_file_content = compact_content or None
+    conv.updated_at = _utc_now()
+
+    profession = getattr(user, "profession", None) or "umum"
+    items = followup_items(ext, profession, figure_count=0, filename=clean_name)
+    followup_md = (
+        f"File berhasil diunggah: **{clean_name}**"
+        + build_file_followup_block(ext, clean_name, profession, figure_count=0)
+    )
+    db.add(
+        Message(
+            conversation_id=conv.id,
+            role="assistant",
+            content=followup_md,
+            skill="file_menu",
+        )
+    )
+    db.add(conv)
+    db.commit()
+
+    option_lines = [
+        f"{i}. {_html.escape(opt)}"
+        for i, opt in enumerate(items, start=1)
+    ]
+    menu_html = (
+        f"❓ <b>{_html.escape(UNIFIED_OPTIONS_MARKER)}</b> — "
+        "klik tombol di bawah, balas nomornya, atau ketik perintah sendiri:\n"
+        + "\n".join(option_lines)
+    )
+    parts = [_html.escape(upload_reply)]
+    if preview_html:
+        parts.append(preview_html.strip())
+    parts.append(menu_html)
+    if extra_html:
+        parts.append(extra_html.strip())
+    full_html = "\n\n".join(p for p in parts if p)
+
+    keyboard = []
+    for i, opt in enumerate(items, start=1):
+        if opt.lower().startswith("selesai"):
+            label = f"{i}. Simpan saja"
+        else:
+            label = f"{i}. {opt[:42]}…" if len(opt) > 43 else f"{i}. {opt}"
+        keyboard.append(
+            [{"text": label, "callback_data": f"fu:{file_id}:{i}"}]
+        )
+
+    await _send_raw_telegram_method(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": full_html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": {"inline_keyboard": keyboard},
+        },
+    )
+
+
+_FU_BG_TASKS: set = set()
+_FU_CALLBACK_LOCK = None
+_FU_CALLBACK_SEEN: dict[str, float] = {}
+
+
+def _get_fu_lock():
+    import threading
+    global _FU_CALLBACK_LOCK
+    if _FU_CALLBACK_LOCK is None:
+        _FU_CALLBACK_LOCK = threading.Lock()
+    return _FU_CALLBACK_LOCK
+
+
+def _fu_claim_callback(cb_id: str, ttl_seconds: float = 600.0) -> bool:
+    """True bila cb_id belum pernah diklaim di proses ini dalam jendela TTL."""
+    import time
+    if not cb_id:
+        return True
+    now = time.monotonic()
+    with _get_fu_lock():
+        expired = [k for k, ts in _FU_CALLBACK_SEEN.items() if now - ts > ttl_seconds]
+        for k in expired:
+            _FU_CALLBACK_SEEN.pop(k, None)
+        if cb_id in _FU_CALLBACK_SEEN:
+            return False
+        _FU_CALLBACK_SEEN[cb_id] = now
+        return True
+
+
+def _fu_is_balance_error(status_code: int, detail: str) -> bool:
+    low = (detail or "").lower()
+    if "provider" in low or "penyedia" in low or status_code in (500, 502, 503, 504):
+        return False
+    if status_code in (402, 429):
+        return True
+    return any(k in low for k in ("saldo", "tidak mencukupi", "tidak cukup", "kuota harian", "habis"))
+
+
+async def _handle_file_followup_callback(
+    callback_query: dict,
+    db: Session,
+) -> dict | None:
+    """Tangani klik tombol inline opsi tindakan pasca-upload (fu:<file_id>:<idx>)."""
+    import asyncio
+    from pathlib import Path as _Path
+    from sqlalchemy import text as _sa_text
+    from app.models.database import SessionLocal
+    from app.services.file_followups import followup_items, map_option_to_instruction
+    from app.services.workspace_service import read_file
+
+    cb_id = str(callback_query.get("id") or "").strip()
+    data = str(callback_query.get("data") or "")
+    sender = callback_query.get("from") or {}
+    msg = callback_query.get("message") or {}
+    chat = msg.get("chat") or {}
+
+    if not data.startswith("fu:"):
+        return None
+
+    async def _safe_answer(payload: dict) -> None:
+        try:
+            await _send_raw_telegram_method("answerCallbackQuery", payload)
+        except Exception:
+            pass
+
+    parts = data.split(":", 2)
+    if len(parts) != 3 or not re.fullmatch(r"[a-fA-F0-9]{8,24}", parts[1]) or not parts[2].isdigit():
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "Opsi file tidak valid.", "show_alert": True}
+        )
+        return {"ok": True, "ignored": True}
+
+    fid = parts[1].lower()
+    idx = int(parts[2])
+
+    sender_id = sender.get("id")
+    chat_id = chat.get("id")
+    if (
+        chat.get("type") != "private"
+        or not isinstance(sender_id, int)
+        or isinstance(sender_id, bool)
+        or not isinstance(chat_id, int)
+        or isinstance(chat_id, bool)
+        or sender_id != chat_id
+    ):
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "Hanya tersedia di chat pribadi.", "show_alert": True}
+        )
+        return {"ok": True, "ignored": True}
+
+    if not _fu_claim_callback(cb_id):
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "Permintaan ini sudah diproses."}
+        )
+        return {"ok": True, "duplicate_callback": True}
+
+    if cb_id:
+        try:
+            ref_prefix = f"telegram-central:fu:{cb_id}:"
+            dup_row = db.execute(
+                _sa_text(
+                    "SELECT 1 FROM token_reservations "
+                    "WHERE left(reference, length(:prefix)) = :prefix LIMIT 1"
+                ),
+                {"prefix": ref_prefix},
+            ).first()
+            if dup_row is not None:
+                await _safe_answer(
+                    {"callback_query_id": cb_id, "text": "Permintaan ini sudah diproses."}
+                )
+                return {"ok": True, "duplicate_callback": True}
+        except Exception:
+            pass
+
+    link = (
+        db.query(TelegramCentralLink)
+        .filter(
+            TelegramCentralLink.telegram_user_id == sender_id,
+            TelegramCentralLink.is_active.is_(True),
+        )
+        .first()
+    )
+    user = db.get(User, link.user_id) if link and link.user_id else None
+    if not link or not user or not user.is_active or user.status != "active":
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "Akun Telegram belum terhubung.", "show_alert": True}
+        )
+        return {"ok": True, "unlinked": True}
+
+    try:
+        file_res = read_file(str(user.id), fid, max_chars=1000)
+        file_name = str(file_res.get("filename") or "file")
+        ext = str(file_res.get("extension") or _Path(file_name).suffix).lower()
+    except Exception:
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "File tidak ditemukan atau sudah dihapus.", "show_alert": True}
+        )
+        return {"ok": True, "file_missing": True}
+
+    profession = getattr(user, "profession", None) or "umum"
+    items = followup_items(ext, profession, figure_count=0, filename=file_name)
+    if idx < 1 or idx > len(items):
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "Nomor opsi tidak tersedia.", "show_alert": True}
+        )
+        return {"ok": True, "invalid_option": True}
+
+    chosen = items[idx - 1]
+    if msg.get("message_id"):
+        try:
+            await _send_raw_telegram_method(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg.get("message_id"),
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
+        except Exception:
+            pass
+
+    conv_id = link.conversation_id
+    if conv_id:
+        conv = db.get(Conversation, conv_id)
+        if conv is not None and str(conv.pending_file_id or "").lower() == fid:
+            conv.pending_file_content = None
+            conv.pending_file_name = None
+            conv.pending_file_ext = None
+            conv.pending_file_id = None
+            conv.updated_at = _utc_now()
+            db.add(conv)
+            db.commit()
+
+    if chosen.lower().startswith("selesai"):
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "File disimpan di File Saya."}
+        )
+        await _send_message(
+            chat_id,
+            f"✅ Baik, file {file_name} tetap tersimpan di File Saya. Kirim pesan kapan saja jika ingin memprosesnya.",
+            reply_markup=_workspace_menu_markup(),
+        )
+        return {"ok": True, "followup_done": True}
+
+    await _safe_answer(
+        {"callback_query_id": cb_id, "text": f"Memproses: {chosen[:40]}"}
+    )
+
+    is_naskah_review = _is_reviewable_naskah(file_name) and "review" in chosen.lower()
+    is_tanya_penguji = "pertanyaan penguji" in chosen.lower()
+    wants_pdf = is_naskah_review or is_tanya_penguji
+
+    if is_naskah_review:
+        from app.services.thesis_template_policy import is_ti_ummu_thesis_context
+        is_ti_ummu = is_ti_ummu_thesis_context(
+            organization=user.organization or "",
+            profession=user.profession or "",
+            filename=file_name,
+        )
+        tpl_spec = (
+            "Template Skripsi Informatika UMMU 2026"
+            if is_ti_ummu
+            else "pedoman/template yang diberikan pengguna (atau jika tidak ada, gunakan Template Skripsi Baku Nasional Terbaru & Populer dengan sitasi APA 7th Edition / IEEE — BUKAN aturan UMMU)"
+        )
+        prompt_text = (
+            f"Lakukan review lengkap file '{file_name}' menggunakan {tpl_spec}: "
+            "(1) struktur & kesesuaian template, (2) ejaan judul halaman sampul kata per kata, "
+            "(3) keselarasan rumusan-tujuan-kesimpulan, (4) kajian terdahulu dan relevansi referensi, "
+            "(5) sitasi vs daftar pustaka, (6) novelty/gap, (7) validitas pengujian, "
+            "(8) pra-integritas: duplikasi internal, indikasi gaya AI, kredensial, "
+            "(9) checklist perbaikan bernomor, (10) poin yang sudah bagus. Akhiri dengan keputusan kelayakan. "
+            "BATASAN PENTING: jangan mengulas gambar, foto, atau ilustrasi dalam naskah — gambar tidak terbaca "
+            "dari ekstraksi teks dan jangan pernah mengarang isinya. Untuk penilaian kualitas visual gambar, "
+            "cukup catat satu baris: 'kualitas gambar diperiksa manual oleh dosen'."
+        )
+    else:
+        prompt_text = f"{chosen}\n\n{map_option_to_instruction(chosen)}"
+
+    user_id = user.id
+    res_ref = f"telegram-central:fu:{cb_id}:{fid}:{idx}"
+
+    def _run_sync_followup() -> dict:
+        wdb = SessionLocal()
+        try:
+            w_user = wdb.get(User, user_id)
+            w_link = (
+                wdb.query(TelegramCentralLink)
+                .filter(
+                    TelegramCentralLink.telegram_user_id == sender_id,
+                    TelegramCentralLink.is_active.is_(True),
+                )
+                .first()
+            )
+            if not w_user or not w_user.is_active or w_user.status != "active" or not w_link:
+                return {"mode": "error", "is_balance": False, "detail": "Sesi akun Telegram tidak aktif."}
+
+            with _telegram_processing_indicator(
+                chat_id,
+                is_document=wants_pdf,
+                status_text=f"⚙️ Sedang memproses: {chosen[:48]}...",
+            ):
+                res = _chat_impl(
+                    ChatRequest(
+                        message=prompt_text,
+                        conversation_id=w_link.conversation_id or conv_id,
+                        file_id=fid,
+                        skip_file_menu=True,
+                    ),
+                    current_user=w_user,
+                    db=wdb,
+                    reservation_reference=res_ref,
+                    document_mode=wants_pdf,
+                )
+            w_link.conversation_id = res.conversation_id
+            wdb.commit()
+
+            if wants_pdf and res.document_content:
+                out_fid = hashlib.sha256(
+                    f"{user_id}:fu:{cb_id}:{fid}:{idx}".encode("utf-8")
+                ).hexdigest()[:12]
+                doc_title = (
+                    f"Review {file_name}"
+                    if is_naskah_review
+                    else f"10 Pertanyaan Penguji {file_name}"
+                )
+                create_user_document(
+                    db=wdb,
+                    user=w_user,
+                    title=doc_title,
+                    body_text=res.document_content,
+                    file_format="pdf",
+                    file_id=out_fid,
+                )
+                return {"mode": "pdf", "out_fid": out_fid, "doc_title": doc_title}
+            return {"mode": "text", "answer": (res.answer or "Pemrosesan selesai.").strip()}
+        except HTTPException as exc:
+            try:
+                wdb.rollback()
+            except Exception:
+                pass
+            detail_str = str(exc.detail or "").strip()
+            print(
+                f"[telegram] fu HTTPException ({fid}:{idx}, status={exc.status_code}): {detail_str}",
+                flush=True,
+            )
+            return {
+                "mode": "error",
+                "is_balance": _fu_is_balance_error(exc.status_code, detail_str),
+                "detail": detail_str,
+            }
+        except Exception as exc:
+            try:
+                wdb.rollback()
+            except Exception:
+                pass
+            print(
+                f"[telegram] fu gagal ({fid}:{idx}): {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return {"mode": "error", "is_balance": False, "detail": ""}
+        finally:
+            wdb.close()
+
+    async def _run_bg() -> None:
+        try:
+            outcome = await asyncio.to_thread(_run_sync_followup)
+            if outcome["mode"] == "pdf":
+                sent = await send_generated_document(
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    file_id=outcome["out_fid"],
+                    file_format="pdf",
+                    title=outcome["doc_title"],
+                )
+                note = (
+                    f"📄 {outcome['doc_title']} terlampir dalam PDF."
+                    if sent
+                    else f"📄 {outcome['doc_title']} tersimpan di File Saya."
+                )
+                await _send_message(chat_id, note, reply_markup=_workspace_menu_markup())
+            elif outcome["mode"] == "text":
+                await _send_message(
+                    chat_id,
+                    outcome["answer"],
+                    reply_markup=_workspace_menu_markup(),
+                )
+            elif outcome.get("is_balance"):
+                await _send_message(
+                    chat_id,
+                    f"⚠️ Saldo token tidak cukup untuk memproses permintaan ini ({outcome['detail']}). "
+                    "Silakan Top Up token di https://onemaster.ai.id. File tetap tersimpan di File Saya.",
+                    reply_markup=_workspace_menu_markup(),
+                )
+            elif outcome.get("detail"):
+                await _send_message(
+                    chat_id,
+                    f"⚠️ Gagal memproses '{chosen}': {outcome['detail']} "
+                    "Silakan coba beberapa saat lagi atau pilih opsi lain. File tetap tersimpan di File Saya.",
+                    reply_markup=_workspace_menu_markup(),
+                )
+            else:
+                await _send_message(
+                    chat_id,
+                    f"⚠️ Gagal memproses tindakan '{chosen}'. File tetap tersimpan di File Saya.",
+                    reply_markup=_workspace_menu_markup(),
+                )
+        except Exception as bg_exc:
+            print(
+                f"[telegram] fu bg error ({fid}:{idx}): {type(bg_exc).__name__}: {bg_exc}",
+                flush=True,
+            )
+
+    task = asyncio.create_task(_run_bg())
+    _FU_BG_TASKS.add(task)
+    task.add_done_callback(_FU_BG_TASKS.discard)
+    return {"ok": True, "followup_queued": idx}
+
 async def _handle_filesaya_callback(
     callback_query: dict,
     db: Session,
@@ -1075,7 +1643,7 @@ async def _handle_filesaya_callback(
     msg = callback_query.get("message") or {}
     chat = msg.get("chat") or {}
 
-    if not data.startswith(("fopen:", "fdel:", "fcdel:", "fcancel:")):
+    if not data.startswith(("fopen:", "fdel:", "fcdel:", "fcancel:", "fdelall:")):
         return None
 
     sender_id = sender.get("id")
@@ -1126,6 +1694,126 @@ async def _handle_filesaya_callback(
         db.flush()
         await _try_dispatch_webchat_command_for_telegram(cmd_val, db, user, link, chat_id, dummy_update)
         return {"ok": True, "wcmd": cmd_val}
+
+    if data.startswith("fdelall:"):
+        action = data.split(":", 1)[1].strip().lower()
+        if action == "ask":
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Konfirmasi hapus semua file"},
+            )
+            await _send_delete_all_confirmation(chat_id, user.id)
+            return {"ok": True, "delete_all_confirmation_sent": True}
+
+        if action == "cancel":
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Penghapusan semua file dibatalkan."},
+            )
+            if msg.get("message_id"):
+                try:
+                    await _send_raw_telegram_method(
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": msg.get("message_id"),
+                            "text": "❎ Penghapusan semua file dibatalkan. Tidak ada file yang dihapus.",
+                        },
+                    )
+                except Exception:
+                    try:
+                        await _send_raw_telegram_method(
+                            "deleteMessage",
+                            {"chat_id": chat_id, "message_id": msg.get("message_id")},
+                        )
+                    except Exception:
+                        pass
+            return {"ok": True, "delete_all_cancelled": True}
+
+        if action == "confirm":
+            from app.services.telegram_workspace_service import (
+                _format_size,
+                _storage_footer,
+                delete_all_user_files,
+            )
+
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Menghapus semua file..."},
+            )
+            if msg.get("message_id"):
+                try:
+                    await _send_raw_telegram_method(
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": msg.get("message_id"),
+                            "text": "⏳ Sedang menghapus semua file...",
+                        },
+                    )
+                except Exception:
+                    pass
+
+            try:
+                res = delete_all_user_files(user.id)
+            except (WorkspaceError, ValueError, OSError):
+                await _send_raw_telegram_method(
+                    "sendMessage",
+                    {
+                        "chat_id": chat_id,
+                        "text": "⚠️ Gagal menghapus semua file. Silakan coba kembali atau hubungi admin.",
+                        "reply_markup": _workspace_menu_markup(),
+                    },
+                )
+                return {"ok": True, "delete_all_failed": True}
+
+            if msg.get("message_id"):
+                try:
+                    await _send_raw_telegram_method(
+                        "deleteMessage",
+                        {"chat_id": chat_id, "message_id": msg.get("message_id")},
+                    )
+                except Exception:
+                    pass
+
+            if res["deleted_files"] == 0 and res["failed_files"] == 0:
+                summary = "Belum ada file yang tersimpan untuk dihapus."
+            else:
+                lines = [
+                    "✅ <b>Semua file berhasil diproses</b>",
+                    f"• File dihapus: <b>{res['deleted_files']}</b>",
+                    f"• Komponen dibersihkan: <b>{res['deleted_components']}</b>",
+                    f"• Ruang dibebaskan: <b>{_format_size(res['freed_bytes'])}</b>",
+                ]
+                if res["cleared_rag"] > 0:
+                    lines.append(f"• Pin Knowledge Base RAG dilepas: <b>{res['cleared_rag']}</b>")
+                if res["failed_files"] > 0:
+                    lines.append(f"• Gagal dihapus: <b>{res['failed_files']}</b> file")
+                summary = "\n".join(lines)
+
+            try:
+                footer = (_storage_footer(user.id) or "").strip()
+                if footer:
+                    summary = f"{summary}\n\n{footer}"
+            except Exception:
+                pass
+
+            await _send_raw_telegram_method(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": summary,
+                    "parse_mode": "HTML",
+                    "reply_markup": _workspace_menu_markup(),
+                },
+            )
+            return {"ok": True, "deleted_all": True, "result": res}
+
+        await _send_raw_telegram_method(
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "Aksi tidak dikenal."},
+        )
+        return {"ok": True, "ignored": True}
 
     if data.startswith("fopen:"):
         fid = data.split(":", 1)[1].strip()
@@ -3578,6 +4266,9 @@ async def central_telegram_webhook(
 
     callback_query = payload.get("callback_query")
     if isinstance(callback_query, dict):
+        fu_cb_res = await _handle_file_followup_callback(callback_query, db)
+        if fu_cb_res is not None:
+            return fu_cb_res
         conv_cb_res = await _handle_conversation_callback(callback_query, db)
         if conv_cb_res is not None:
             return conv_cb_res
@@ -4378,188 +5069,26 @@ async def central_telegram_webhook(
             update.completed_at = _utc_now()
             db.commit()
 
-            # Auto-review: file bernama proposal/skripsi/naskah langsung
-            # direview lengkap (Template Skripsi Informatika UMMU 2026)
-            # dan hasilnya dikirim sebagai PDF melalui generator dokumen.
-            file_name = str(document.get("file_name") or "")
-            review_note = ""
-            if _is_reviewable_naskah(file_name):
-                try:
-                    from app.services.thesis_template_policy import is_ti_ummu_thesis_context
-                    is_ti_ummu = is_ti_ummu_thesis_context(
-                        organization=user.organization or "",
-                        profession=user.profession or "",
-                        filename=file_name,
-                    )
-                    tpl_spec = (
-                        "Template Skripsi Informatika UMMU 2026"
-                        if is_ti_ummu
-                        else "pedoman/template yang diberikan pengguna (atau jika tidak ada, gunakan Template Skripsi Baku Nasional Terbaru & Populer dengan sitasi APA 7th Edition / IEEE — BUKAN aturan UMMU)"
-                    )
-                    review_message = (
-                        f"Lakukan review lengkap file '{file_name}' menggunakan "
-                        f"{tpl_spec}: (1) struktur & "
-                        "kesesuaian template, (2) ejaan judul halaman sampul kata "
-                        "per kata, (3) keselarasan rumusan-tujuan-kesimpulan, "
-                        "(4) kajian terdahulu dan relevansi referensi, (5) sitasi vs "
-                        "daftar pustaka, (6) novelty/gap, (7) validitas "
-                        "pengujian, (8) pra-integritas: duplikasi internal, "
-                        "indikasi gaya AI, kredensial, (9) checklist perbaikan "
-                        "bernomor, (10) poin yang sudah bagus. Akhiri dengan "
-                        "keputusan kelayakan. "
-                        "BATASAN PENTING: jangan mengulas gambar, foto, atau "
-                        "ilustrasi dalam naskah — gambar tidak terbaca dari "
-                        "ekstraksi teks dan jangan pernah mengarang isinya. "
-                        "Cukup ulas yang terbaca sebagai teks: tabel, bagan, "
-                        "grafik (beserta judul/keterangannya), dan standar "
-                        "penulisan sesuai pedoman/template. Untuk penilaian "
-                        "kualitas visual gambar, cukup catat satu baris: "
-                        "'kualitas gambar diperiksa manual oleh dosen'."
-                    )
-                    with _telegram_processing_indicator(
-                        chat_id,
-                        is_document=True,
-                        status_text="⚙️ Sedang memeriksa naskah & menyusun review...",
-                    ):
-                        review_result = _chat_impl(
-                            ChatRequest(
-                                message=review_message,
-                                model_id="default",
-                                conversation_id=link.conversation_id,
-                                file_id=_automatic_upload_context_file_id(
-                                    user.id, review_message
-                                ),
-                            ),
-                            current_user=user,
-                            db=db,
-                            reservation_reference=(
-                                f"telegram-central:auto-review:{update_id}"
-                            ),
-                            document_mode=True,
-                        )
-                    link.conversation_id = review_result.conversation_id
-                    db.commit()
-                    review_reply = review_result.answer
-                    if review_result.document_content:
-                        review_file_id = hashlib.sha256(
-                            f"{user.id}:auto-review:{update.update_id}".encode(
-                                "utf-8"
-                            )
-                        ).hexdigest()[:12]
-                        create_user_document(
-                            db=db,
-                            user=user,
-                            title=f"Review {file_name}",
-                            body_text=review_result.document_content,
-                            file_format="pdf",
-                            file_id=review_file_id,
-                        )
-                        update.generated_file_id = review_file_id
-                        review_pdf_sent = await send_generated_document(
-                            chat_id=chat_id,
-                            user_id=user.id,
-                            file_id=review_file_id,
-                            file_format="pdf",
-                            title=f"Review {file_name}",
-                        )
-                        review_note = (
-                            "📄 Review lengkap terlampir dalam PDF."
-                            if review_pdf_sent
-                            else "📄 Review lengkap tersimpan di File Saya."
-                        )
-                        # Lanjutan otomatis: 10 pertanyaan penguji (PDF) yang
-                        # disusun dari hasil review — murah karena tanpa
-                        # membaca ulang seluruh naskah.
-                        try:
-                            ringkas = review_result.document_content[:15000]
-                            tanya_message = (
-                                "Dari hasil review berikut, buat '10 Pertanyaan "
-                                "Penguji' untuk mahasiswa. Format tiap nomor: "
-                                "pertanyaan + arah jawaban singkat + amunisi "
-                                "(bagian/angka naskah yang dirujuk). Tutup dengan "
-                                "daftar angka penting yang wajib dihafal. "
-                                "Isi harus spesifik pada naskah (metode, metrik "
-                                "pengujian, alasan pemilihan teknologi, keamanan/"
-                                "etika, kondisi gagal).\n\n=== HASIL REVIEW ===\n"
-                                f"{ringkas}"
-                            )
-                            with _telegram_processing_indicator(
-                                chat_id,
-                                is_document=True,
-                                status_text="⚙️ Sedang menyusun 10 pertanyaan penguji...",
-                            ):
-                                tanya_result = _chat_impl(
-                                    ChatRequest(
-                                        message=tanya_message,
-                                        model_id="default",
-                                        conversation_id=link.conversation_id,
-                                    ),
-                                    current_user=user,
-                                    db=db,
-                                    reservation_reference=(
-                                        f"telegram-central:auto-tanya:{update_id}"
-                                    ),
-                                    document_mode=True,
-                                )
-                            link.conversation_id = tanya_result.conversation_id
-                            db.commit()
-                            if tanya_result.document_content:
-                                tanya_file_id = hashlib.sha256(
-                                    f"{user.id}:auto-tanya:{update.update_id}".encode(
-                                        "utf-8"
-                                    )
-                                ).hexdigest()[:12]
-                                create_user_document(
-                                    db=db,
-                                    user=user,
-                                    title=f"10 Pertanyaan Penguji {file_name}",
-                                    body_text=tanya_result.document_content,
-                                    file_format="pdf",
-                                    file_id=tanya_file_id,
-                                )
-                                tanya_sent = await send_generated_document(
-                                    chat_id=chat_id,
-                                    user_id=user.id,
-                                    file_id=tanya_file_id,
-                                    file_format="pdf",
-                                    title=f"10 Pertanyaan Penguji {file_name}",
-                                )
-                                review_note += (
-                                    " 🎤 10 Pertanyaan Penguji terlampir (PDF)."
-                                    if tanya_sent
-                                    else " 🎤 10 Pertanyaan Penguji tersimpan di File Saya."
-                                )
-                        except Exception as exc:
-                            print(
-                                f"[telegram] Auto-tanya penguji gagal: "
-                                f"{type(exc).__name__}: {exc}",
-                                flush=True,
-                            )
-                except Exception as exc:
-                    print(
-                        f"[telegram] Auto-review gagal: "
-                        f"{type(exc).__name__}: {exc}",
-                        flush=True,
-                    )
-                    if isinstance(exc, HTTPException) and (
-                        exc.status_code == 429
-                        or any(k in str(exc.detail or "").lower() for k in ("saldo", "token", "kuota", "tidak mencukupi", "tidak cukup"))
-                    ):
-                        review_note = (
-                            f"⚠️ Saldo token tidak cukup untuk menjalankan review otomatis ({exc.detail}). "
-                            "Silakan Top Up token di https://gamalama-mht.my.id. Naskah tetap tersimpan di File Saya."
-                        )
-                    else:
-                        review_note = (
-                            "⚠️ Review otomatis gagal dijalankan (periksa kuota "
-                            "token). Naskah tetap tersimpan di File Saya."
-                        )
-                db.commit()
-
-            full_reply = reply if not review_note else f"{reply}\n\n{review_note}"
-            await _send_message(
-                chat_id, full_reply, reply_markup=_workspace_menu_markup()
+            # Tanya dulu sebelum memproses: sajikan opsi berdasarkan nama file, ekstensi, dan profesi.
+            from app.services.multimodal_sync_service import (
+                extract_uploaded_file_id_from_reply,
             )
+            file_name = str(document.get("file_name") or "")
+            new_doc_fid = extract_uploaded_file_id_from_reply(reply)
+            if new_doc_fid:
+                await _send_file_upload_followup_menu(
+                    chat_id=chat_id,
+                    user=user,
+                    link=link,
+                    db=db,
+                    file_id=new_doc_fid,
+                    file_name=file_name,
+                    upload_reply=reply,
+                )
+            else:
+                await _send_message(
+                    chat_id, reply, reply_markup=_workspace_menu_markup()
+                )
             return {"ok": True, "file_uploaded": True}
         except WorkspaceError as exc:
             update.status = "completed"
@@ -4638,20 +5167,15 @@ async def central_telegram_webhook(
                 db.commit()
                 new_photo_fid = extract_uploaded_file_id_from_reply(reply)
                 if new_photo_fid:
-                    photo_html = (
-                        _html.escape(reply)
-                        + "\n\n"
-                        + build_image_action_links_html(OMAI_TELEGRAM_BOT_USERNAME, new_photo_fid)
-                    )
-                    await _send_raw_telegram_method(
-                        "sendMessage",
-                        {
-                            "chat_id": chat_id,
-                            "text": photo_html,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                            "reply_markup": _workspace_menu_markup(),
-                        },
+                    await _send_file_upload_followup_menu(
+                        chat_id=chat_id,
+                        user=user,
+                        link=link,
+                        db=db,
+                        file_id=new_photo_fid,
+                        file_name=str(photo_document.get("file_name") or "telegram_photo.jpg"),
+                        upload_reply=reply,
+                        extra_html=build_image_action_links_html(OMAI_TELEGRAM_BOT_USERNAME, new_photo_fid),
                     )
                 else:
                     await _send_message(chat_id, reply, reply_markup=_workspace_menu_markup())
@@ -4717,23 +5241,18 @@ async def central_telegram_webhook(
                     update.error_code = None
                     update.completed_at = _utc_now()
                     db.commit()
-                    preview_snip = f"\n\n📝 Cuplikan Transkrip:\n{_html.escape(transcript_txt[:350])}..." if transcript_txt else ""
+                    preview_snip = f"📝 Cuplikan Transkrip:\n{_html.escape(transcript_txt[:350])}..." if transcript_txt else ""
                     if new_aud_fid:
-                        aud_html = (
-                            _html.escape(reply)
-                            + preview_snip
-                            + "\n\n"
-                            + build_audio_action_links_html(OMAI_TELEGRAM_BOT_USERNAME, new_aud_fid)
-                        )
-                        await _send_raw_telegram_method(
-                            "sendMessage",
-                            {
-                                "chat_id": chat_id,
-                                "text": aud_html,
-                                "parse_mode": "HTML",
-                                "disable_web_page_preview": True,
-                                "reply_markup": _workspace_menu_markup(),
-                            },
+                        await _send_file_upload_followup_menu(
+                            chat_id=chat_id,
+                            user=user,
+                            link=link,
+                            db=db,
+                            file_id=new_aud_fid,
+                            file_name=str(audio_or_voice_doc.get("file_name") or "telegram_audio.mp3"),
+                            upload_reply=reply,
+                            preview_html=preview_snip,
+                            extra_html=build_audio_action_links_html(OMAI_TELEGRAM_BOT_USERNAME, new_aud_fid),
                         )
                     else:
                         await _send_message(chat_id, reply, reply_markup=_workspace_menu_markup())
@@ -4771,8 +5290,9 @@ async def central_telegram_webhook(
         await _send_message(
             chat_id,
             "Jenis lampiran ini belum didukung. File Saya menerima PDF, DOCX, DOC, "
-            "TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG (maks 5 MB), serta "
-            "Voice Note & Audio MP3, WAV, M4A, OGG, WEBM, FLAC (maks 20 MB).",
+            "TXT, MD, XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG (maks 5–20 MB sesuai paket), "
+            "Voice Note & Audio MP3, WAV, M4A, OGG, WEBM, FLAC (maks 20 MB), serta "
+            "Video MP4, MOV, MKV, AVI, 3GP sebagai dokumen (maks 20 MB).",
         )
         return {"ok": True, "unsupported_media": True}
 
@@ -4785,7 +5305,9 @@ async def central_telegram_webhook(
         await _send_message(
             chat_id,
             "Kirim teks atau Voice Note untuk Chat AI, atau lampirkan PDF, DOCX, DOC, TXT, MD, "
-            "XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG (maks 5 MB) / Audio MP3, WAV, M4A, OGG, WEBM, FLAC (maks 20 MB).",
+            "XLSX, XLS, PPTX, PPT, JPG, JPEG, PNG (maks 5–20 MB sesuai paket) / "
+            "Audio MP3, WAV, M4A, OGG, WEBM, FLAC (maks 20 MB) / "
+            "Video MP4, MOV, MKV, AVI, 3GP sebagai dokumen (maks 20 MB).",
         )
         return {"ok": True, "ignored": True}
 
@@ -5016,7 +5538,7 @@ async def central_telegram_webhook(
                 f"📊 Sisa Harian: {h_txt}",
                 f"📦 Kuota Paket: {mem_lim} memori · {rag_lim} dok RAG (maks. {up_mb} MB) · {auto_lim} automasi",
                 "",
-                "💡 Top Up & rincian paket tersedia di web app. Klik https://gamalama-mht.my.id",
+                "💡 Top Up & rincian paket tersedia di web app. Klik https://onemaster.ai.id",
             ]
         await _send_message(
             chat_id,
@@ -5098,7 +5620,7 @@ async def central_telegram_webhook(
             "",
             "🧭 WORKSPACE (PIN RAG, PERSONA & SYNC)",
             "Kelola konteks dokumen tersemat (Pin RAG), persona/memori, serta sinkronisasi Web & Telegram.",
-            "Di Web App (https://gamalama-mht.my.id), tersedia juga input suara ke teks (📝 Suara) dan pemantauan batas kuota automasi.",
+            "Di Web App (https://onemaster.ai.id), tersedia juga input suara ke teks (📝 Suara) dan pemantauan batas kuota automasi.",
             "",
             "📚 RIWAYAT CHAT & 💡 PROMPT",
             "Buka Riwayat Chat untuk melanjutkan percakapan terpadu Web & Telegram, atau gunakan 💡 Prompt untuk contoh prompt sesuai profesi & automasi.",
@@ -5115,7 +5637,7 @@ async def central_telegram_webhook(
             "🪙 TOKEN & TOP UP",
             "Cek token chat terakhir, saldo token aktif, dan sisa batas harian melalui Token & TopUp.",
             "Pengajuan Top Up dilakukan melalui:",
-            "https://gamalama-mht.my.id/topup",
+            "https://onemaster.ai.id/topup",
             "",
             "💬 KONTAK ADMIN",
             "Gunakan tombol 💬 Kontak Admin untuk menghubungi Admin atau menyampaikan kendala layanan OM.AI.",
@@ -5341,6 +5863,62 @@ async def central_telegram_webhook(
         )
     )
 
+    # Penjaga pasca gagal unggah: hindari review/ekspor diam-diam ke riwayat lama.
+    if not reply_to_msg:
+        u_cls_prev = type(update)
+        prev_update = (
+            db.query(u_cls_prev)
+            .filter(
+                u_cls_prev.user_id == user.id,
+                u_cls_prev.id != update.id,
+            )
+            .order_by(u_cls_prev.created_at.desc(), u_cls_prev.update_id.desc())
+            .first()
+        )
+        prev_err = str(getattr(prev_update, "error_code", "") or "") if prev_update else ""
+        prev_created = getattr(prev_update, "created_at", None) if prev_update else None
+        is_recent_reject = bool(
+            prev_err in {
+                "file_upload_rejected",
+                "file_upload_uncertain",
+                "blocked_after_rejected_upload",
+            }
+            and prev_created is not None
+            and (_utc_now() - prev_created).total_seconds() <= 7200
+        )
+        txt_lower = text.strip().lower()
+        explicit_old_ref = bool(
+            re.search(
+                r"\b(?:jawaban|pesan|chat|percakapan|hasil\s+ocr|ekstraksi)\s+(?:sebelumnya|lama|di\s*atas|diatas)\b",
+                txt_lower,
+            )
+        )
+        asks_doc_or_export = bool(
+            document_request is not None
+            or _is_pure_export_command(text.strip())
+            or _is_telegram_pure_export(text.strip())
+            or re.search(
+                r"\b(?:review|reviu|analisis|analisa|periksa|evaluasi|telaah|koreksi|ringkas|rangkum|audit|file\s+ini|dokumen\s+ini|naskah\s+ini|skripsi\s+ini|proposal\s+ini)\b",
+                txt_lower,
+            )
+        )
+        if is_recent_reject and asks_doc_or_export and not explicit_old_ref:
+            update.status = "completed"
+            update.error_code = "blocked_after_rejected_upload"
+            update.document_format = None
+            update.document_title = None
+            update.generated_file_id = None
+            update.document_delivery_status = "not_required"
+            update.completed_at = _utc_now()
+            db.commit()
+            await _send_message(
+                chat_id,
+                "⚠️ Unggahan file terakhir Anda sebelumnya gagal/ditolak sehingga tidak ada dokumen baru yang dapat direview atau diekspor.\n\n"
+                "Silakan kirim ulang file yang ingin diproses (pastikan ukuran sesuai batas paket Anda). "
+                "Jika memang ingin mengekspor hasil chat sebelumnya, balas (reply) langsung pesan tersebut atau tulis 'jadikan jawaban sebelumnya pdf'.",
+            )
+            return {"ok": True, "blocked_after_rejected_upload": True}
+
     # Jalur Direct Export: jika user hanya meminta ekspor jawaban terakhir (atau pesan yang di-reply)
     # ke file tanpa instruksi ubah isi, render langsung tanpa memanggil LLM (0 token, instan).
     if (
@@ -5348,6 +5926,8 @@ async def central_telegram_webhook(
         and (_is_pure_export_command(text.strip()) or _is_telegram_pure_export(text.strip()))
         and link.conversation_id
     ):
+        from app.services.doc_reference_markers import strip_doc_ref_markers
+
         u_cls = type(update)
         source_body, source_title = None, None
 
@@ -5356,11 +5936,13 @@ async def central_telegram_webhook(
 
         recent_docs = (
             db.query(u_cls)
+            .join(Message, u_cls.assistant_message_id == Message.id)
             .filter(
                 u_cls.user_id == user.id,
                 u_cls.id != update.id,
                 u_cls.document_content.isnot(None),
                 u_cls.document_delivery_status == "sent",
+                Message.conversation_id == link.conversation_id,
             )
             .order_by(u_cls.created_at.desc())
             .limit(40)
@@ -5492,7 +6074,11 @@ async def central_telegram_webhook(
                     if norm_rep[:80] in _norm_alnum(c_raw):
                         matched_msg = m
                         break
-            source_body = matched_msg.content.strip() if matched_msg is not None else replied_text_raw
+            source_body = (
+                strip_doc_ref_markers(matched_msg.content or "").strip()
+                if matched_msg is not None
+                else strip_doc_ref_markers(replied_text_raw).strip()
+            )
 
         # 3. Jika tanpa reply, pilih yang lebih baru antara jawaban AI terakhir dan dokumen terakhir.
         if source_body is None:
@@ -5514,15 +6100,27 @@ async def central_telegram_webhook(
                 if not same_turn and not is_cover_note and delta_s > 0:
                     use_newer_msg = True
             if use_newer_msg:
-                source_body = last_msg.content.strip()
+                source_body = strip_doc_ref_markers(last_msg.content or "").strip()
             elif has_doc:
                 source_body = last_doc.document_content.strip()
                 source_title = (last_doc.document_title or "").strip() or None
             elif last_msg:
-                source_body = last_msg.content.strip()
+                source_body = strip_doc_ref_markers(last_msg.content or "").strip()
         if source_body is None:
-            fb = db.query(Message).join(Conversation, Conversation.id == Message.conversation_id).filter(Conversation.user_id == user.id, Message.role == "assistant").order_by(Message.created_at.desc()).limit(12).all()
-            source_body = _pick_substantive_fallback(fb) or None
+            fb = (
+                db.query(Message)
+                .filter(
+                    Message.conversation_id == link.conversation_id,
+                    Message.role == "assistant",
+                )
+                .order_by(Message.created_at.desc())
+                .limit(12)
+                .all()
+            )
+            _fb_pick = _pick_substantive_fallback(
+                [type("_M", (), {"content": strip_doc_ref_markers(m.content or "")})() for m in fb]
+            )
+            source_body = strip_doc_ref_markers(_fb_pick or "").strip() or None
         if source_body is not None:
             prev_tpl = None
             m_prev_tpl = re.search(r"Template:\s*([A-Za-z0-9 _-]+?)(?:\s*[•|]|\s+\d{2}/|$)", source_body)
@@ -5541,9 +6139,11 @@ async def central_telegram_webhook(
             except Exception:
                 pass
             try:
-                update.document_content = source_body
-                base_title = source_title or update.document_title
                 from app.services.document_title_helper import extract_explicit_filename_or_title as _tg_explicit_fn
+                from app.services.print_layout_service import _strip_chat_chrome as _tg_strip_chrome
+                clean_export_body = _tg_strip_chrome(source_body)
+                update.document_content = clean_export_body
+                base_title = source_title or update.document_title
                 _tg_is_surat = bool(re.search(r"\b(surat|nota\s+dinas)\b", f"{base_title or ''}\n{(source_body or '')[:600]}", flags=re.IGNORECASE))
                 _tg_has_explicit = bool(_tg_explicit_fn(text or ""))
                 update.document_title = resolve_document_title(base_title, source_body, conversation_id=link.conversation_id, db=db, pure_export_checker=_is_pure_export_command, conv_model=globals().get("Conversation"), prefer_content=not (_tg_is_surat or _tg_has_explicit))
@@ -5551,7 +6151,7 @@ async def central_telegram_webhook(
                     db=db,
                     user=user,
                     title=update.document_title,
-                    body_text=source_body,
+                    body_text=clean_export_body,
                     file_format=update.document_format,
                     file_id=update.generated_file_id,
                 )
@@ -5585,14 +6185,28 @@ async def central_telegram_webhook(
     effective_message = text.strip()
     base_doc_to_merge: str | None = None
     if document_request is not None and not uploaded_media_file_id and not _is_telegram_pure_export(effective_message):
-        is_doc_revision = bool(re.search(
-            r"\b(?:hasil|dokumen|file|berkas|word|docx|pdf|makalah|laporan|proposal|skripsi|naskah|draft|draf|jawaban|chat)\b.{0,30}\b(?:di\s*atas|tadi|sebelumnya|tersebut)\b|\b(?:tadi|sebelumnya)\b",
+        from app.services.document_context_budget import fit_document_text_to_budget
+
+        _doc_noun = r"(?:dokumen|file|berkas|word|docx|pdf|makalah|laporan|proposal|skripsi|naskah|draft|draf|jawaban|chat|bab|subbab|bagian)"
+        _doc_ref_word = r"(?:di\s*atas|tadi|sebelumnya|tersebut|itu|yang\s+sama|terakhir|barusan)"
+        _new_doc_request = bool(re.search(
+            rf"\b{_doc_noun}\s+baru\b|\b(?:buat(?:kan)?|bikin(?:kan)?|susun(?:kan)?)\s+(?:ulang\s+)?(?:dari\s+awal|baru)\b",
             effective_message,
             flags=re.IGNORECASE,
         ))
+        is_doc_revision = (not _new_doc_request) and bool(
+            re.search(
+                rf"\b{_doc_noun}\b.{{0,40}}\b{_doc_ref_word}\b|\b{_doc_ref_word}\b.{{0,30}}\b{_doc_noun}\b|"
+                rf"\b(?:revisi|revisikan|perbaiki|diperbaiki|lengkapi|dilengkapi|perbarui|update|koreksi|ubah)\b.{{0,30}}\b{_doc_noun}\b|"
+                rf"\b(?:tambah(?:kan)?|tambahkan|sisip(?:kan)?|sertakan|masukkan)\b.{{0,40}}\b(?:dokumen|file|berkas|naskah|makalah|laporan|proposal|skripsi|surat)\b(?!\s+baru)",
+                effective_message,
+                flags=re.IGNORECASE,
+            )
+        )
         if is_doc_revision:
             update_cls = type(update)
             prev_doc = None
+            # Hanya dokumen dari percakapan aktif (tanpa fallback lintas percakapan).
             if link.conversation_id:
                 prev_doc = (
                     db.query(update_cls)
@@ -5606,35 +6220,25 @@ async def central_telegram_webhook(
                     .order_by(update_cls.created_at.desc())
                     .first()
                 )
-            if prev_doc is None:
-                prev_doc = (
-                    db.query(update_cls)
-                    .filter(
-                        update_cls.user_id == user.id,
-                        update_cls.id != update.id,
-                        update_cls.document_content.isnot(None),
-                    )
-                    .order_by(update_cls.created_at.desc())
-                    .first()
-                )
             if prev_doc and (prev_doc.document_content or "").strip():
                 if not locals().get("explicit_title") and (prev_doc.document_title or "").strip():
                     update.document_title = prev_doc.document_title.strip()
                     db.commit()
                 prev_body = prev_doc.document_content.strip()
                 is_additive = bool(re.search(
-                    r"\b(tambah(?:kan)?|sisip(?:kan)?|lengkapi|sertakan|masukkan)\b",
+                    r"\b(tambah(?:kan)?|tambahkan|sisip(?:kan)?|lengkapi|sertakan|masukkan)\b",
                     effective_message,
                     flags=re.IGNORECASE,
                 ))
                 if is_additive:
                     base_doc_to_merge = prev_body
-                    headings = [ln.strip() for ln in prev_body.splitlines() if ln.strip().startswith("#")][:20]
+                    headings = [ln.strip() for ln in prev_body.splitlines() if ln.strip().startswith("#")][:30]
                     headings_txt = "\n".join(headings) if headings else "(Struktur dokumen standar)"
+                    _add_ctx = fit_document_text_to_budget(prev_body, 12000)
                     effective_message = (
                         f"[KONTEKS DOKUMEN SEBELUMNYA]\nJudul: {update.document_title}\n"
                         f"Struktur Bab:\n{headings_txt}\n\n"
-                        f"Cuplikan Konteks:\n{prev_body[:1500]}\n\n"
+                        f"Cuplikan Konteks:\n{_add_ctx}\n\n"
                         f"[INSTRUKSI PENAMBAHAN BAGIAN BARU]\n{effective_message}\n\n"
                         f"ATURAN PENTING: JANGAN menulis ulang isi dokumen lama. "
                         f"Di dalam <<<DOCUMENT_CONTENT>>>, tulis HANYA subbab/bagian baru yang diminta "
@@ -5642,9 +6246,10 @@ async def central_telegram_webhook(
                         f"agar langsung disisipkan ke dokumen utama."
                     )
                 else:
+                    _rev_doc_text = fit_document_text_to_budget(prev_body, 60000)
                     effective_message = (
                         f"[DOKUMEN SEBELUMNYA YANG HARUS DIREVISI]\n"
-                        f"{prev_body[:8000]}\n\n"
+                        f"{_rev_doc_text}\n\n"
                         f"[INSTRUKSI REVISI PENGGUNA]\n{effective_message}"
                     )
 
@@ -6320,11 +6925,14 @@ async def _preview_refined_automation_proposal(
         '{"workflow_title":"...","refined_prompt":"...","pipeline_summary":"Webhook -> ... -> Output","source_note":"..."}'
     )
 
-    est_prompt_tok = max(400, (len(sys_prompt) + len(raw_clean)) // 4 + 80)
+    est_prompt_tok = (
+        estimate_tokens(sys_prompt) + estimate_tokens(raw_clean) + 80
+    )
     est_out_tok = 450
     est_total_tok = est_prompt_tok + est_out_tok
     draft_id = secrets.token_hex(4).upper()
     res_id: str | None = None
+    provider_succeeded = False
 
     _pdb = _PropSessionLocal()
     try:
@@ -6364,40 +6972,82 @@ async def _preview_refined_automation_proposal(
             resp.raise_for_status()
             body = resp.json()
 
-        content_raw = str(body["choices"][0]["message"]["content"] or "").strip()
+        provider_succeeded = True
+        usage = body.get("usage") if isinstance(body, dict) else {}
+        if not isinstance(usage, dict):
+            usage = {}
+        try:
+            content_raw = str(
+                body["choices"][0]["message"]["content"] or ""
+            ).strip()
+        except (KeyError, IndexError, TypeError):
+            content_raw = ""
+        act_prompt = int(usage.get("prompt_tokens") or 0)
+        act_comp = int(usage.get("completion_tokens") or 0)
+        act_total = int(usage.get("total_tokens") or 0)
+        if act_prompt <= 0:
+            act_prompt = max(
+                1, estimate_tokens(sys_prompt) + estimate_tokens(raw_clean)
+            )
+        if act_comp <= 0:
+            act_comp = max(1, estimate_tokens(content_raw)) if content_raw else 0
+        if act_total <= 0:
+            act_total = act_prompt + act_comp
+        if act_total < act_prompt + act_comp:
+            act_total = act_prompt + act_comp
+
+        if res_id:
+            try:
+                complete_reservation(
+                    db=_pdb,
+                    reservation_id=res_id,
+                    actual_tokens=act_total,
+                    prompt_tokens=act_prompt,
+                    completion_tokens=act_comp,
+                    skill="automation_prompt_refine",
+                    model=model_name,
+                    allow_needs_review=True,
+                    allow_cancelled=True,
+                )
+                _pdb.commit()
+            except Exception:
+                _pdb.rollback()
+                try:
+                    _mark_reservation_needs_review(
+                        _pdb, res_id, "automation_refine_settlement_failed"
+                    )
+                except Exception:
+                    _pdb.rollback()
+
         content_clean = _re.sub(r"^```(?:json)?\s*|\s*```$", "", content_raw)
-        parsed = _json.loads(content_clean)
+        try:
+            parsed = _json.loads(content_clean)
+            if not isinstance(parsed, dict):
+                raise ValueError("Respons optimasi bukan objek JSON.")
+        except Exception as parse_exc:
+            _auto_prop_set_pending(chat_id, False)
+            await _send_message(
+                chat_id,
+                f"⚠️ Respons optimasi tidak dapat dibaca: {html.escape(str(parse_exc)[:160])}\n"
+                f"Pemakaian model optimasi ({act_total:,} token) tetap ditagihkan sesuai pemakaian. "
+                "Silakan coba lagi melalui ➕ Buat Automasi.",
+                reply_markup=_workspace_menu_markup(),
+            )
+            return
 
         wf_title = str(parsed.get("workflow_title") or "Automasi Kustom OM.AI").strip()[:120]
         refined_prompt = str(parsed.get("refined_prompt") or raw_clean).strip()[:2500]
         pipeline_sum = str(parsed.get("pipeline_summary") or "Webhook -> HTTP/RSS -> AI -> Output").strip()[:250]
         source_note = str(parsed.get("source_note") or "Sintaks telah disesuaikan dengan standar node n8n.").strip()[:400]
 
-        usage = body.get("usage") or {}
-        act_prompt = int(usage.get("prompt_tokens") or 0)
-        act_comp = int(usage.get("completion_tokens") or 0)
-        act_total = int(usage.get("total_tokens") or 0)
-        if act_prompt <= 0:
-            act_prompt = max(1, (len(sys_prompt) + len(raw_clean)) // 4)
-        if act_comp <= 0:
-            act_comp = max(1, len(content_raw) // 4)
-        if act_total <= 0:
-            act_total = act_prompt + act_comp
-
-        if res_id:
-            complete_reservation(
-                db=_pdb,
-                reservation_id=res_id,
-                actual_tokens=act_total,
-                prompt_tokens=act_prompt,
-                completion_tokens=act_comp,
-                skill="automation_prompt_refine",
-                model=model_name,
-            )
-            _pdb.commit()
-
     except HTTPException as fee_exc:
         _pdb.rollback()
+        if res_id and not provider_succeeded:
+            try:
+                cancel_reservation(_pdb, res_id)
+                _pdb.commit()
+            except Exception:
+                _pdb.rollback()
         _auto_prop_set_pending(chat_id, False)
         await _send_message(
             chat_id,
@@ -6408,17 +7058,33 @@ async def _preview_refined_automation_proposal(
         return
     except Exception as exc:
         _pdb.rollback()
+        refunded = False
         if res_id:
-            try:
-                cancel_reservation(_pdb, res_id)
-                _pdb.commit()
-            except Exception:
-                _pdb.rollback()
+            if not provider_succeeded:
+                try:
+                    cancel_reservation(_pdb, res_id)
+                    _pdb.commit()
+                    refunded = True
+                except Exception:
+                    _pdb.rollback()
+            else:
+                try:
+                    _mark_reservation_needs_review(
+                        _pdb, res_id, "automation_refine_post_provider_error"
+                    )
+                except Exception:
+                    _pdb.rollback()
         _auto_prop_set_pending(chat_id, False)
+        if refunded:
+            note = "Reservasi token optimasi telah dikembalikan."
+        elif provider_succeeded:
+            note = "Pemakaian model optimasi tetap ditagihkan sesuai pemakaian."
+        else:
+            note = "Reservasi token optimasi akan diperiksa admin (tidak dikembalikan otomatis)."
         await _send_message(
             chat_id,
             f"⚠️ Gagal mengoptimalkan sintaks prompt n8n: {html.escape(str(exc)[:220])}\n"
-            "Reservasi token optimasi telah dikembalikan. Silakan coba lagi melalui ➕ Buat Automasi.",
+            f"{note} Silakan coba lagi melalui ➕ Buat Automasi.",
             reply_markup=_workspace_menu_markup(),
         )
         return
@@ -6572,7 +7238,7 @@ async def _submit_automation_proposal(chat_id: int, user: User, spec_text: str) 
     try:
         from app.models.database import SessionLocal as _PropSessionLocal
         from app.services.billing_automation_service import enforce_automation_creation_limit
-        from app.services.token_service import reserve_tokens
+        from app.services.token_service import reserve_tokens, utc_now
 
         _pdb = _PropSessionLocal()
         try:
@@ -6590,6 +7256,7 @@ async def _submit_automation_proposal(chat_id: int, user: User, spec_text: str) 
                 )
                 if _res is not None:
                     reservation_id = str(_res.id)
+                    _res.expires_at = utc_now() + timedelta(days=7)
                 _pdb.commit()
         finally:
             _pdb.close()
@@ -6725,6 +7392,8 @@ async def automation_admin_telegram_webhook(
             if action == "approve":
                 if auto_bot_token:
                     _qa_bot_api_json(auto_bot_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Membangun & menerbitkan workflow ke n8n..."})
+                workflow_live = False
+                fee_held = False
                 try:
                     from app.services.automation_builder import AutomationBuildRequest, create_workflow_service
 
@@ -6765,6 +7434,7 @@ async def automation_admin_telegram_webhook(
                                 pass
                         raise RuntimeError(f"Dry-Run gagal (workflow dibatalkan otomatis): {dry_err}")
 
+                    workflow_live = True
                     res_id = str(ticket.get("reservation_id") or "").strip()
                     fee_tok = int(ticket.get("token_fee") or 1000)
                     if res_id:
@@ -6778,13 +7448,27 @@ async def automation_admin_telegram_webhook(
                                 completion_tokens=max(0, fee_tok - 300),
                                 skill="automation",
                                 model="automation-builder",
+                                allow_needs_review=True,
+                                allow_cancelled=True,
                             )
                         except Exception:
                             db.rollback()
+                            fee_held = True
+                            try:
+                                _mark_reservation_needs_review(
+                                    db,
+                                    res_id,
+                                    "automation_approval_settlement_failed",
+                                )
+                            except Exception:
+                                db.rollback()
 
                     ticket["status"] = "APPROVED"
                     ticket["n8n_workflow_id"] = str(getattr(wf, "n8n_workflow_id", ""))
                     ticket["workflow_name"] = str(getattr(wf, "name", ""))
+                    ticket["fee_settlement"] = (
+                        "needs_review" if fee_held else "settled"
+                    )
                     _auto_prop_save_ticket(ticket_id, ticket)
 
                     if auto_bot_token and cb_msg_id:
@@ -6800,6 +7484,11 @@ async def automation_admin_telegram_webhook(
                                     f"n8n ID: {html.escape(ticket['n8n_workflow_id'])}\n"
                                     f"Status n8n: {'Live' if is_live else 'Draft'}\n"
                                     f"Pengusul: {html.escape(str(ticket['user_label']))}"
+                                    + (
+                                        "\n⚠️ Settlement biaya tiket ditahan untuk review admin."
+                                        if fee_held
+                                        else ""
+                                    )
                                 ),
                                 "parse_mode": "HTML",
                             },
@@ -6824,6 +7513,37 @@ async def automation_admin_telegram_webhook(
                                 "parse_mode": "HTML",
                             },
                         )
+                    if workflow_live:
+                        try:
+                            if ticket.get("status") != "APPROVED":
+                                ticket["status"] = "APPROVED"
+                                ticket["n8n_workflow_id"] = str(
+                                    getattr(wf, "n8n_workflow_id", "")
+                                )
+                                ticket["workflow_name"] = str(
+                                    getattr(wf, "name", "")
+                                )
+                                ticket["fee_settlement"] = (
+                                    "needs_review" if fee_held else "settled"
+                                )
+                                _auto_prop_save_ticket(ticket_id, ticket)
+                        except Exception:
+                            pass
+                        if auto_bot_token:
+                            _qa_bot_api_json(
+                                auto_bot_token,
+                                "sendMessage",
+                                {
+                                    "chat_id": admin_chat_id,
+                                    "text": (
+                                        f"⚠️ Workflow {ticket_id} sudah dibuat, tetapi terjadi galat lanjutan: "
+                                        f"{html.escape(str(err_msg)[:500])}. "
+                                        "Biaya tiket tidak dikembalikan otomatis karena workflow sudah dibangun."
+                                    ),
+                                    "parse_mode": "HTML",
+                                },
+                            )
+                        return {"ok": True}
                     res_id = str(ticket.get("reservation_id") or "").strip()
                     if res_id:
                         try:

@@ -14,6 +14,7 @@ from app.models.user import User
 from app.models.token_usage import TokenUsage
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
+from app.services.token_counter import estimate_tokens
 from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
@@ -155,7 +156,7 @@ async def chat_proxy(
         ensure_ascii=False,
         default=str,
     )
-    estimated_prompt = max(1, (len(messages_text) + 2) // 3)
+    estimated_prompt = max(1, estimate_tokens(messages_text))
 
     requested_output = body.get("max_tokens")
     if requested_output is None:
@@ -324,15 +325,39 @@ async def chat_proxy(
     except (TypeError, ValueError):
         actual_tokens = prompt_tokens = completion_tokens = 0
 
-    # Jika provider tidak memberikan total yang valid, gunakan estimasi
-    # reservasi. Jika komponen tidak cocok, normalisasi agar jumlahnya tepat.
-    if actual_tokens <= 0:
-        actual_tokens = estimated_tokens
-        prompt_tokens = min(estimated_prompt, actual_tokens)
+    if prompt_tokens + completion_tokens <= 0 and actual_tokens > 0:
+        prompt_tokens = min(actual_tokens, estimated_prompt)
         completion_tokens = max(0, actual_tokens - prompt_tokens)
+        actual_tokens = prompt_tokens + completion_tokens
+    elif prompt_tokens + completion_tokens > 0:
+        actual_tokens = prompt_tokens + completion_tokens
     else:
-        prompt_tokens = min(prompt_tokens, actual_tokens)
-        completion_tokens = actual_tokens - prompt_tokens
+        answer_parts: list[str] = []
+        choices = result.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                message = choice.get("message")
+                if not isinstance(message, dict):
+                    continue
+                content = message.get("content")
+                if isinstance(content, str):
+                    answer_parts.append(content)
+                elif isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and isinstance(
+                            block.get("text"), str
+                        ):
+                            answer_parts.append(block["text"])
+        answer_text = "".join(answer_parts)
+        prompt_tokens = estimated_prompt
+        completion_tokens = (
+            max(1, estimate_tokens(answer_text)) if answer_text else 0
+        )
+        actual_tokens = prompt_tokens + completion_tokens
+
+    usage_model = str(result.get("model") or "hermes")[:100]
 
     if reservation is not None:
         # Bukti hasil harus tersimpan sebelum settlement.
@@ -376,6 +401,7 @@ async def chat_proxy(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 skill="open_webui",
+                model=usage_model,
             )
         except Exception as exc:
             db.rollback()
@@ -424,6 +450,7 @@ async def chat_proxy(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=actual_tokens,
+                model=usage_model,
             )
         )
         db.commit()
