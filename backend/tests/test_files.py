@@ -392,6 +392,42 @@ def test_list_files_finds_files_in_nested_folder():
     assert found[0]["folder_path"] == "Arsip"
 
 
+def test_list_files_sorted_newest_first():
+    token = _token()
+
+    old_upload = client.post(
+        "/api/v1/files/upload",
+        files={"file": ("a_lama.txt", io.BytesIO(b"file lama"), "text/plain")},
+        headers=_auth(token),
+    )
+    new_upload = client.post(
+        "/api/v1/files/upload",
+        files={"file": ("z_baru.txt", io.BytesIO(b"file baru"), "text/plain")},
+        headers=_auth(token),
+    )
+    assert old_upload.status_code == 200, old_upload.text
+    assert new_upload.status_code == 200, new_upload.text
+
+    old_id = old_upload.json()["id"]
+    new_id = new_upload.json()["id"]
+
+    db = SessionLocal()
+    try:
+        owner = db.query(User).filter(User.email == EMAIL).first()
+        assert owner is not None
+        user_dir = _user_dir(owner.id)
+    finally:
+        db.close()
+
+    os.utime(user_dir / f"{old_id}.txt", (1_700_000_000, 1_700_000_000))
+    os.utime(user_dir / f"{new_id}.txt", (4_000_000_000, 4_000_000_000))
+
+    listed_ids = [item["id"] for item in list_files(owner.id, limit=200)]
+
+    assert listed_ids.index(new_id) < listed_ids.index(old_id)
+    assert listed_ids.index(new_id) == 0
+
+
 def test_symlink_extract_cannot_be_read_or_delete_external_target(tmp_path):
     token = _token()
 

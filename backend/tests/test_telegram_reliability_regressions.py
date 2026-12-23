@@ -4,6 +4,7 @@ sanitasi error menu, batas media, dan pembersihan state QA.
 Tidak memakai database produksi, Telegram API, atau AI provider.
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -242,6 +243,198 @@ class TelegramReliabilityRegressionTests(unittest.IsolatedAsyncioTestCase):
         ):
             summary = menu_sync.sync_telegram_bot_menus()
         self.assertNotIn(secret, json.dumps(summary))
+
+    async def test_menu_sync_aligns_all_admin_bots_and_scopes(self):
+        tokens = {
+            "OMAI_TELEGRAM_BOT_TOKEN": "user-token",
+            "TOPUP_TELEGRAM_BOT_TOKEN": "pay-token",
+            "NOTIF_TELEGRAM_BOT_TOKEN": "notif-token",
+            "OMAI_ADMIN_TELEGRAM_BOT_TOKEN": "panel-token",
+            "QA_TELEGRAM_BOT_TOKEN": "qa-token",
+            "AUTOMATION_TELEGRAM_BOT_TOKEN": "auto-token",
+            "ADMIN_APPROVAL_BOT_TOKEN": "",
+            "TOPUP_TELEGRAM_ADMIN_CHAT_ID": "101,102",
+            "NOTIF_TELEGRAM_ADMIN_CHAT_ID": "201",
+            "OMAI_ADMIN_TELEGRAM_CHAT_IDS": "301",
+            "QA_TELEGRAM_ADMIN_CHAT_ID": "401",
+            "AUTOMATION_TELEGRAM_ADMIN_CHAT_ID": "501",
+            "ADMIN_APPROVAL_CHAT_ID": "",
+        }
+        calls = []
+
+        def fake_post(token, method, payload):
+            calls.append((token, method, payload))
+            return {"ok": True}
+
+        class _EmptyQuery:
+            def join(self, *args, **kwargs):
+                return self
+
+            def filter(self, *args, **kwargs):
+                return self
+
+            def all(self):
+                return []
+
+        class _EmptySession:
+            def query(self, *args, **kwargs):
+                return _EmptyQuery()
+
+            def close(self):
+                pass
+
+        with (
+            patch.dict(os.environ, tokens, clear=False),
+            patch.object(menu_sync, "_tg_post", side_effect=fake_post),
+            patch.object(menu_sync, "SessionLocal", _EmptySession),
+        ):
+            summary = menu_sync.sync_telegram_bot_menus()
+
+        for key in (
+            "user_bot",
+            "admin_bot",
+            "notif_bot",
+            "admin_panel_bot",
+            "qa_bot",
+            "automation_bot",
+        ):
+            self.assertEqual(summary[key], "updated", key)
+        self.assertEqual(summary["admin_chats"], 0)
+
+        by_token = {}
+        for token, method, payload in calls:
+            self.assertEqual(method, "setMyCommands")
+            by_token.setdefault(token, []).append(payload)
+
+        def names(payload):
+            return [item["command"] for item in payload["commands"]]
+
+        def scope_type(payload):
+            return (payload.get("scope") or {}).get("type", "default")
+
+        user_payloads = by_token["user-token"]
+        self.assertEqual(
+            {scope_type(p) for p in user_payloads},
+            {"default", "all_private_chats"},
+        )
+        for payload in user_payloads:
+            self.assertEqual(
+                names(payload),
+                [c["command"] for c in menu_sync.USER_BOT_COMMANDS],
+            )
+
+        expected_bots = {
+            "pay-token": (
+                ["start", "autoverify", "verify", "pending", "rekap"],
+                {101, 102},
+            ),
+            "notif-token": (
+                [
+                    "start",
+                    "help",
+                    "topup_pending",
+                    "lowbalance",
+                    "syshealth",
+                    "digest",
+                    "notif_status",
+                    "notif_toggle",
+                    "notify",
+                    "legacy_pending",
+                ],
+                {201},
+            ),
+            "panel-token": (
+                [
+                    "start",
+                    "help",
+                    "stats",
+                    "health",
+                    "users_tg",
+                    "cek_user",
+                    "topup",
+                    "set_paket",
+                    "expiring",
+                    "broadcast",
+                    "dm",
+                ],
+                {301},
+            ),
+            "qa-token": (["start"], {401}),
+            "auto-token": (["start"], {501}),
+        }
+        stale_commands = {"models", "topqueries", "setquota", "model", "template"}
+        for token, (expected_names, expected_chat_ids) in expected_bots.items():
+            payloads = by_token[token]
+            self.assertTrue(payloads, token)
+            self.assertEqual(
+                {scope_type(p) for p in payloads},
+                {"default", "all_private_chats", "chat"},
+                token,
+            )
+            for payload in payloads:
+                self.assertEqual(names(payload), expected_names, token)
+                self.assertFalse(stale_commands.intersection(names(payload)))
+            chat_ids = {
+                payload["scope"]["chat_id"]
+                for payload in payloads
+                if scope_type(payload) == "chat"
+            }
+            self.assertEqual(chat_ids, expected_chat_ids, token)
+
+    async def test_lifespan_runs_scheduler_and_menu_sync(self):
+        calls = []
+
+        def fake_scheduler():
+            calls.append("scheduler")
+
+        def fake_sync():
+            calls.append("menu")
+            return {"user_bot": "updated"}
+
+        with (
+            patch(
+                "app.services.automation_scheduler.ensure_automation_scheduler_started",
+                side_effect=fake_scheduler,
+            ),
+            patch(
+                "app.services.telegram_menu_sync.sync_telegram_bot_menus",
+                side_effect=fake_sync,
+            ),
+        ):
+            async with app.main.lifespan(app.main.app):
+                pass
+        self.assertEqual(calls, ["scheduler", "menu"])
+
+    async def test_scheduler_loop_purges_expired_reservations(self):
+        from app.services import automation_scheduler as scheduler
+
+        scheduler._LAST_TOKEN_PURGE_AT = None
+
+        class _DummyDb:
+            def close(self):
+                pass
+
+        purge_calls = []
+
+        async def stop_after_tick(_seconds):
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(scheduler, "_load_schedules", return_value={}),
+            patch.object(scheduler, "SessionLocal", return_value=_DummyDb()),
+            patch.object(
+                scheduler,
+                "purge_expired_token_reservations",
+                side_effect=lambda db: purge_calls.append(db) or 0,
+            ),
+            patch.object(scheduler.asyncio, "sleep", side_effect=stop_after_tick),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await scheduler._scheduler_loop()
+
+        self.assertEqual(len(purge_calls), 1)
+        self.assertIsNotNone(scheduler._LAST_TOKEN_PURGE_AT)
+        scheduler._LAST_TOKEN_PURGE_AT = None
 
     async def test_workspace_rejects_oversize_and_closes_fd(self):
         handle, path = tempfile.mkstemp(dir=str(_TEST_DIR))

@@ -84,18 +84,15 @@ ADMIN_ONLY_COMMANDS = {
 
 
 def _set_admin_commands(token: str) -> None:
-    """Daftarkan perintah di menu otomatis Telegram (best-effort)."""
+    """Daftarkan menu panel admin sesuai handler (best-effort)."""
     if not token:
         return
-    commands = [
-        {"command": "start", "description": "Hubungkan akun & tampilkan bantuan"},
-        {"command": "help", "description": "Daftar perintah bot"},
-    ]
-    # Admin-only commands are not registered as bot commands (appear in help text only)
+    from app.services.telegram_menu_sync import ADMIN_PANEL_BOT_COMMANDS
+
     try:
         httpx.post(
             f"https://api.telegram.org/bot{token}/setMyCommands",
-            json={"commands": commands},
+            json={"commands": ADMIN_PANEL_BOT_COMMANDS},
             timeout=10.0,
         )
     except Exception as exc:  # noqa: BLE001

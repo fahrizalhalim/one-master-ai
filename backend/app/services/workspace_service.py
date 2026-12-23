@@ -421,14 +421,12 @@ def _find_file_with_root(user_id: str, file_id: str) -> tuple[str, Path, Path]:
 
 
 def _list_files_unlocked(user_id: str, limit: int = 100) -> list[dict]:
-    """Daftar unggahan dan hasil AI milik pengguna."""
+    """Daftar unggahan dan hasil AI milik pengguna, terbaru lebih dulu."""
     limit = max(1, min(int(limit), MAX_LIST_RESULTS))
-    results = []
+    entries: list[tuple[int, dict]] = []
 
     for label, user_dir in _workspace_user_dirs(user_id):
         for path in _original_files(user_dir):
-            if len(results) >= limit:
-                return results
             try:
                 metadata = path.stat()
                 file_id = path.stem
@@ -439,20 +437,30 @@ def _list_files_unlocked(user_id: str, limit: int = 100) -> list[dict]:
                         part for part in (label, folder_path) if part
                     )
 
-                results.append({
-                    "id": file_id,
-                    "filename": _display_name(
-                        user_dir, path.parent, file_id, path.name
-                    ),
-                    "extension": path.suffix.lower(),
-                    "size_bytes": metadata.st_size,
-                    "modified_at": metadata.st_mtime,
-                    "folder_path": folder_path,
-                })
+                entries.append((
+                    metadata.st_mtime_ns,
+                    {
+                        "id": file_id,
+                        "filename": _display_name(
+                            user_dir, path.parent, file_id, path.name
+                        ),
+                        "extension": path.suffix.lower(),
+                        "size_bytes": metadata.st_size,
+                        "modified_at": metadata.st_mtime,
+                        "folder_path": folder_path,
+                    },
+                ))
             except OSError:
                 continue
 
-    return results
+    entries.sort(
+        key=lambda entry: (
+            -entry[0],
+            str(entry[1].get("filename") or "").casefold(),
+            str(entry[1].get("id") or ""),
+        )
+    )
+    return [item for _, item in entries[:limit]]
 
 
 def _search_files_unlocked(

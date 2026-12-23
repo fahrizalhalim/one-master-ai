@@ -117,6 +117,15 @@ async def _auto_reconciliation_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.services.automation_scheduler import ensure_automation_scheduler_started
+    from app.services.telegram_menu_sync import sync_telegram_bot_menus
+
+    ensure_automation_scheduler_started()
+    try:
+        await asyncio.to_thread(sync_telegram_bot_menus)
+    except Exception:
+        logger.exception("Gagal sinkronisasi menu bot Telegram saat startup.")
+
     purge_task = asyncio.create_task(_auto_purge_loop())
     monitor_task = asyncio.create_task(_auto_telegram_monitor_loop())
     reconcile_task = asyncio.create_task(_auto_reconciliation_loop())
@@ -195,15 +204,5 @@ def health():
     return {"status": "healthy"}
 
 
-@app.on_event('startup')
-async def _start_omai_automation_scheduler():
-    from app.services.automation_scheduler import ensure_automation_scheduler_started
-    ensure_automation_scheduler_started()
-
 from app.api import routes_hermes_meter
 app.include_router(routes_hermes_meter.router)
-
-@app.on_event('startup')
-async def _sync_telegram_menus_on_startup():
-    from app.services.telegram_menu_sync import sync_telegram_bot_menus
-    await asyncio.to_thread(sync_telegram_bot_menus)

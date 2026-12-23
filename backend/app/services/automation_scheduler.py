@@ -213,6 +213,7 @@ async def _run_scheduled_entry(entry: dict[str, Any]) -> None:
 
 
 async def _scheduler_loop() -> None:
+    global _LAST_TOKEN_PURGE_AT
     while True:
         try:
             now_wit = datetime.now(WIT_TZ)
