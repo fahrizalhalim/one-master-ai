@@ -13,6 +13,8 @@ import re
 import zipfile
 from pathlib import Path
 
+from app.services.media_cache import TTLCache
+
 EMBEDDED_IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tiff", ".tif",
 }
@@ -28,6 +30,7 @@ _MIN_WIDTH = 200
 _MIN_HEIGHT = 100
 _MIN_PIXELS = 40_000
 _MAX_SIDE = 1280
+_FIGURE_CACHE = TTLCache(maxsize=16, ttl_seconds=1800, name="figures")
 
 _OOXML_MEDIA_PREFIX = {
     ".docx": "word/media/",
@@ -181,20 +184,23 @@ def _from_legacy_bytes(data: bytes, ext: str, *, with_data_url: bool, max_figure
             tmp_in = Path(tmpdir) / f"input{ext}"
             tmp_in.write_bytes(data)
             profile_dir = Path(tmpdir) / f"lo-profile-{uuid.uuid4().hex}"
-            subprocess.run(
-                [
-                    "soffice",
-                    f"-env:UserInstallation={profile_dir.as_uri()}",
-                    "--headless",
-                    "--convert-to", target,
-                    "--outdir", tmpdir,
-                    str(tmp_in),
-                ],
-                capture_output=True,
-                timeout=45,
-                check=True,
-                env={"HOME": tmpdir},
-            )
+            from app.services.conversion_limits import libreoffice_slot
+
+            with libreoffice_slot():
+                subprocess.run(
+                    [
+                        "soffice",
+                        f"-env:UserInstallation={profile_dir.as_uri()}",
+                        "--headless",
+                        "--convert-to", target,
+                        "--outdir", tmpdir,
+                        str(tmp_in),
+                    ],
+                    capture_output=True,
+                    timeout=45,
+                    check=True,
+                    env={"HOME": tmpdir},
+                )
             converted = Path(tmpdir) / f"input{target_ext}"
             if converted.is_file():
                 return _from_zip_bytes(
@@ -285,25 +291,6 @@ def extract_embedded_figures(
     return _from_zip_bytes(data, ext, with_data_url=with_data_url, max_figures=max_figures)
 
 
-def _read_workspace_bytes(user_id: str, file_id: str) -> tuple[str, str, bytes] | None:
-    import os
-
-    from app.services.storage_service import user_storage_lock
-    from app.services.workspace_service import open_file_for_download
-
-    with user_storage_lock(user_id):
-        fd, filename, ext, _size = open_file_for_download(user_id, file_id)
-        try:
-            with os.fdopen(fd, "rb") as handle:
-                return str(ext or "").lower(), filename, handle.read()
-        except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            return None
-
-
 def get_workspace_figures(
     user_id: str,
     file_id: str,
@@ -312,16 +299,37 @@ def get_workspace_figures(
     max_figures: int = MAX_FIGURES,
 ) -> list[dict]:
     """Ekstrak gambar tertanam dari file Workspace milik pengguna."""
+    from app.services.storage_service import user_storage_lock
+    from app.services.workspace_service import _find_file_with_root
+
+    max_figures = max(1, min(int(max_figures), MAX_FIGURES))
     try:
-        loaded = _read_workspace_bytes(user_id, file_id)
+        with user_storage_lock(user_id):
+            _root, _user_dir, original = _find_file_with_root(user_id, file_id)
+            ext = original.suffix.lower()
+            stat = original.stat()
+            cache_key = (
+                str(user_id),
+                str(file_id),
+                ext,
+                stat.st_mtime_ns,
+                stat.st_size,
+                bool(with_data_url),
+                max_figures,
+            )
+            cached = _FIGURE_CACHE.get(cache_key)
+            if cached is not None:
+                return [dict(figure) for figure in cached]
+            data = original.read_bytes()
     except Exception:
         return []
-    if not loaded:
-        return []
-    ext, _filename, data = loaded
-    return extract_embedded_figures(
+
+    figures = extract_embedded_figures(
         data, ext, with_data_url=with_data_url, max_figures=max_figures,
     )
+    if figures:
+        _FIGURE_CACHE.set(cache_key, tuple(dict(figure) for figure in figures))
+    return figures
 
 
 def build_figure_offer(figures: list[dict], filename: str) -> str:

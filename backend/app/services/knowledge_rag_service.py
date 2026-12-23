@@ -185,6 +185,52 @@ def clear_rag_files(user_id: str) -> None:
     _save_user_kb_state(user_id, state)
 
 
+def _delete_pgvector_rows(user_id: str, file_id: str | None = None) -> int:
+    dsn = _rag_pg_dsn()
+    if not dsn:
+        return 0
+    try:
+        import psycopg
+    except ImportError:
+        return 0
+    try:
+        with psycopg.connect(dsn, connect_timeout=3) as conn:
+            with conn.cursor() as cur:
+                if file_id is None:
+                    cur.execute(
+                        "DELETE FROM rag_document_chunks WHERE user_id = %s",
+                        (str(user_id),),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM rag_document_chunks WHERE user_id = %s AND file_id = %s",
+                        (str(user_id), str(file_id)),
+                    )
+                deleted = int(cur.rowcount or 0)
+            conn.commit()
+        return deleted
+    except Exception:
+        return 0
+
+
+def delete_rag_file_data(user_id: str, file_id: str) -> None:
+    """Lepas pin & hapus seluruh chunk dokumen saat file dihapus."""
+    state = _load_user_kb_state(user_id)
+    pinned = [str(x) for x in (state.get("pinned_file_ids") or []) if x]
+    if str(file_id) in pinned:
+        unpin_rag_file(user_id, file_id)
+    _delete_pgvector_rows(user_id, file_id)
+
+
+def purge_user_rag_data(user_id: str) -> int:
+    """Hapus state KB (pin/persona/memori) dan seluruh chunk milik pengguna."""
+    try:
+        _user_state_file(user_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return _delete_pgvector_rows(user_id)
+
+
 def list_pinned_rag_files(user_id: str) -> list[dict[str, Any]]:
     from app.services.workspace_service import list_files
 

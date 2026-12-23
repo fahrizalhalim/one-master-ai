@@ -20,6 +20,8 @@ RUN python3 -c "from fastembed import TextEmbedding; TextEmbedding(model_name='s
     && chmod -R a+rX /app/models
 
 COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini ./alembic.ini
 
 RUN mkdir -p storage \
     && useradd --create-home --uid 1001 appuser \

@@ -5,18 +5,20 @@ Router ini berdampingan dengan sistem Telegram per-user yang lama.
 Tidak mengubah webhook, token, atau data bot lain.
 """
 
+import fcntl
 import hashlib
 import html
 import os
 import json
 import secrets
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -39,9 +41,12 @@ from app.core.config import (
     OMAI_TELEGRAM_WEBHOOK_SECRET,
 )
 from app.models.conversation import Conversation, Message
-from app.models.database import engine, get_db
+from app.models.database import SessionLocal, engine, get_db
+from app.models.telegram_action_nonce import TelegramActionNonce
 from app.models.telegram_central_link import TelegramCentralLink
 from app.models.telegram_central_update import TelegramCentralUpdate
+from app.models.telegram_followup_job import TelegramFollowupJob
+from app.models.telegram_qa_state import TelegramQaState
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
 from app.models.user import User
@@ -54,6 +59,7 @@ from app.models.topup import TopUpRequest
 from app.services.quota_service import WIT, daily_token_usage
 from app.services.token_counter import estimate_tokens
 from app.services.token_service import wit_now
+from app.services.telegram_bot_updates import claim_telegram_bot_update
 from app.services.telegram_workspace_service import (
     WorkspaceError,
     workspace_menu_text,
@@ -215,6 +221,52 @@ def _is_pure_export_command(message_text: str) -> bool:
 
 def _utc_now() -> datetime:
     return datetime.utcnow()
+
+
+_ACTION_NONCE_TTL_SECONDS = 180
+
+
+def _issue_action_nonce(db: Session, action: str, user_id: str) -> str:
+    nonce = secrets.token_urlsafe(16)
+    now = _utc_now()
+    db.add(
+        TelegramActionNonce(
+            nonce=nonce,
+            action=str(action),
+            user_id=str(user_id),
+            expires_at=now + timedelta(seconds=_ACTION_NONCE_TTL_SECONDS),
+            created_at=now,
+        )
+    )
+    db.commit()
+    return nonce
+
+
+def _consume_action_nonce(
+    db: Session,
+    nonce: str,
+    action: str,
+    user_id: str,
+) -> bool:
+    nonce_clean = (nonce or "").strip()
+    if not nonce_clean or len(nonce_clean) > 64:
+        return False
+    now = _utc_now()
+    row = (
+        db.query(TelegramActionNonce)
+        .filter(TelegramActionNonce.nonce == nonce_clean)
+        .with_for_update()
+        .first()
+    )
+    if row is None:
+        return False
+    if row.action != str(action) or str(row.user_id) != str(user_id):
+        return False
+    if row.used_at is not None or row.expires_at <= now:
+        return False
+    row.used_at = now
+    db.commit()
+    return True
 
 
 def _hash_code(code: str) -> str:
@@ -777,7 +829,11 @@ async def _send_delete_confirmation(chat_id: int, user_id: str, fid: str) -> Non
     )
 
 
-async def _send_delete_all_confirmation(chat_id: int, user_id: str) -> None:
+async def _send_delete_all_confirmation(
+    chat_id: int,
+    user_id: str,
+    db: Session,
+) -> None:
     from app.services.knowledge_rag_service import get_pinned_rag_file_ids
     from app.services.telegram_workspace_service import (
         _combined_storage_usage,
@@ -817,6 +873,7 @@ async def _send_delete_all_confirmation(chat_id: int, user_id: str) -> None:
         if pinned_count > 0
         else ""
     )
+    nonce = _issue_action_nonce(db, "fdelall", user_id)
     text = (
         "⚠️ <b>Konfirmasi Hapus Semua File</b>\n\n"
         f"Tindakan ini akan menghapus permanen <b>{total_files}{suffix} file</b> "
@@ -831,7 +888,7 @@ async def _send_delete_all_confirmation(chat_id: int, user_id: str) -> None:
             "parse_mode": "HTML",
             "reply_markup": {
                 "inline_keyboard": [[
-                    {"text": "✅ Ya, Hapus Semua", "callback_data": "fdelall:confirm"},
+                    {"text": "✅ Ya, Hapus Semua", "callback_data": f"fdelall:confirm:{nonce}"},
                     {"text": "❌ Batal", "callback_data": "fdelall:cancel"},
                 ]]
             },
@@ -944,7 +1001,7 @@ async def _handle_conversation_callback(
     chat = msg.get("chat") or {}
 
     if not (
-        data.startswith(("csw:", "cpage:"))
+        data.startswith(("csw:", "cpage:", "cdedup:"))
         or data in {"cnew", "csync:toggle", "cdedup", "cnoop"}
     ):
         return None
@@ -1027,7 +1084,93 @@ async def _handle_conversation_callback(
             )
         return {"ok": True, "history_page": target_page}
 
-    if data == "cdedup":
+    if data == "cdedup" or data.startswith("cdedup:confirm:") or data == "cdedup:cancel":
+        from app.services.multimodal_sync_service import _find_duplicate_conversation_ids
+
+        if data == "cdedup":
+            duplicate_ids = _find_duplicate_conversation_ids(
+                db=db,
+                user_id=str(user.id),
+                active_conv_id=link.conversation_id,
+            )
+            if not duplicate_ids:
+                await _send_raw_telegram_method(
+                    "answerCallbackQuery",
+                    {"callback_query_id": cb_id, "text": "Tidak ada sesi duplikat."},
+                )
+                return {"ok": True, "dedup_removed": 0}
+            nonce = _issue_action_nonce(db, "cdedup", str(user.id))
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": cb_id,
+                    "text": f"Konfirmasi pembersihan {len(duplicate_ids)} sesi duplikat.",
+                },
+            )
+            if msg.get("message_id"):
+                confirm_html = (
+                    "⚠️ <b>Konfirmasi Pembersihan Sesi Duplikat</b>\n\n"
+                    f"Ditemukan <b>{len(duplicate_ids)} sesi duplikat</b> dari judul yang sama. "
+                    "Pembersihan akan menghapus permanen pesan pada sesi duplikat selain sesi aktif.\n\n"
+                    "Lanjutkan?"
+                )
+                await _send_raw_telegram_method(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": msg.get("message_id"),
+                        "text": confirm_html,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                        "reply_markup": {
+                            "inline_keyboard": [[
+                                {"text": "✅ Ya, Bersihkan", "callback_data": f"cdedup:confirm:{nonce}"},
+                                {"text": "❌ Batal", "callback_data": "cdedup:cancel"},
+                            ]]
+                        },
+                    },
+                )
+            return {"ok": True, "dedup_confirm_sent": len(duplicate_ids)}
+
+        if data == "cdedup:cancel":
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Pembersihan duplikat dibatalkan."},
+            )
+            if msg.get("message_id"):
+                hist_html, kb_markup = build_unified_conversations_payload(
+                    db=db,
+                    user_id=str(user.id),
+                    active_conv_id=link.conversation_id,
+                    bot_username=OMAI_TELEGRAM_BOT_USERNAME,
+                    limit=5,
+                    page=1,
+                )
+                await _send_raw_telegram_method(
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": msg.get("message_id"),
+                        "text": hist_html,
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                        "reply_markup": kb_markup,
+                    },
+                )
+            return {"ok": True, "dedup_cancelled": True}
+
+        nonce = data.split(":", 2)[2] if data.startswith("cdedup:confirm:") else ""
+        if not _consume_action_nonce(db, nonce, "cdedup", str(user.id)):
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": cb_id,
+                    "text": "Konfirmasi kedaluwarsa atau sudah dipakai.",
+                    "show_alert": True,
+                },
+            )
+            return {"ok": True, "invalid_nonce": True}
+
         removed = cleanup_duplicate_conversations(
             db=db,
             user_id=str(user.id),
@@ -1169,38 +1312,17 @@ async def _send_file_upload_followup_menu(
         build_file_followup_block,
         followup_items,
     )
+    from app.services.pending_file_service import set_pending_file
     from app.services.workspace_service import read_file
 
     clean_name = str(file_name or "file").strip() or "file"
     ext = _Path(clean_name).suffix.lower()
-    raw_content = ""
-    truncated = False
     try:
-        file_res = read_file(str(user.id), file_id, max_chars=1000000)
+        file_res = read_file(str(user.id), file_id, max_chars=1)
         ext = str(file_res.get("extension") or ext).lower()
         clean_name = str(file_res.get("filename") or clean_name)
-        raw_content = str(file_res.get("content") or "")
-        truncated = bool(file_res.get("truncated"))
     except Exception:
-        raw_content = ""
-
-    compact_content = raw_content
-    if raw_content:
-        try:
-            from app.api.routes_chat import _compact_document_with_audit
-            compact_content = _compact_document_with_audit(raw_content)
-        except Exception:
-            compact_content = raw_content[:120000]
-        try:
-            from app.services.document_context_budget import fit_document_text_to_budget
-            compact_content = fit_document_text_to_budget(compact_content)
-        except Exception:
-            compact_content = compact_content[:120000]
-        if truncated:
-            compact_content += (
-                "\n\n[... DOKUMEN SUMBER TERPOTONG: ukuran melebihi batas baca "
-                "1.000.000 karakter; bagian setelah batas tidak disertakan ...]"
-            )
+        pass
 
     conv = None
     if link.conversation_id:
@@ -1213,10 +1335,12 @@ async def _send_file_upload_followup_menu(
         db.flush()
         link.conversation_id = conv.id
 
-    conv.pending_file_id = file_id
-    conv.pending_file_name = clean_name
-    conv.pending_file_ext = ext
-    conv.pending_file_content = compact_content or None
+    set_pending_file(
+        conv,
+        file_id=file_id,
+        filename=clean_name,
+        extension=ext,
+    )
     conv.updated_at = _utc_now()
 
     profession = getattr(user, "profession", None) or "umum"
@@ -1276,32 +1400,21 @@ async def _send_file_upload_followup_menu(
 
 
 _FU_BG_TASKS: set = set()
-_FU_CALLBACK_LOCK = None
-_FU_CALLBACK_SEEN: dict[str, float] = {}
+_FU_PENDING_STALE_SECONDS = 120
+_FU_PROCESSING_STALE_SECONDS = 600
+_FU_MAX_ATTEMPTS = 3
+_FU_RETRY_BACKOFF_CAP_SECONDS = 1800
 
 
-def _get_fu_lock():
-    import threading
-    global _FU_CALLBACK_LOCK
-    if _FU_CALLBACK_LOCK is None:
-        _FU_CALLBACK_LOCK = threading.Lock()
-    return _FU_CALLBACK_LOCK
-
-
-def _fu_claim_callback(cb_id: str, ttl_seconds: float = 600.0) -> bool:
-    """True bila cb_id belum pernah diklaim di proses ini dalam jendela TTL."""
-    import time
-    if not cb_id:
-        return True
-    now = time.monotonic()
-    with _get_fu_lock():
-        expired = [k for k, ts in _FU_CALLBACK_SEEN.items() if now - ts > ttl_seconds]
-        for k in expired:
-            _FU_CALLBACK_SEEN.pop(k, None)
-        if cb_id in _FU_CALLBACK_SEEN:
-            return False
-        _FU_CALLBACK_SEEN[cb_id] = now
-        return True
+def _fu_stale_delay_seconds(status: str, attempts: int) -> int:
+    attempts = max(0, int(attempts or 0))
+    if status == "processing":
+        base = _FU_PROCESSING_STALE_SECONDS
+        factor = 2 ** max(0, min(attempts - 1, 3))
+    else:
+        base = _FU_PENDING_STALE_SECONDS
+        factor = 2 ** min(attempts, 3)
+    return min(base * factor, _FU_RETRY_BACKOFF_CAP_SECONDS)
 
 
 def _fu_is_balance_error(status_code: int, detail: str) -> bool:
@@ -1313,15 +1426,379 @@ def _fu_is_balance_error(status_code: int, detail: str) -> bool:
     return any(k in low for k in ("saldo", "tidak mencukupi", "tidak cukup", "kuota harian", "habis"))
 
 
+def _schedule_followup_job(job_id: str, *, allow_stale: bool = False):
+    task = asyncio.create_task(
+        _run_followup_job(job_id, allow_stale=allow_stale)
+    )
+    _FU_BG_TASKS.add(task)
+    task.add_done_callback(_FU_BG_TASKS.discard)
+    return task
+
+
+def _run_sync_followup_job(
+    job_id: str,
+    user_id: str,
+    telegram_user_id: int,
+    chat_id: int,
+    payload: dict,
+) -> dict:
+    """Jalankan pekerjaan AI tindak lanjut dalam thread sinkron terpisah."""
+    from app.models.database import SessionLocal
+
+    file_id = str(payload.get("file_id") or "")
+    idx = int(payload.get("option_index") or 0)
+    chosen = str(payload.get("chosen") or "")
+    prompt_text = str(payload.get("prompt_text") or "")
+    wants_pdf = bool(payload.get("wants_pdf"))
+    is_naskah_review = bool(payload.get("is_naskah_review"))
+    file_name = str(payload.get("file_name") or "file")
+    conv_id = payload.get("conv_id")
+    res_ref = str(payload.get("res_ref") or f"telegram-central:fu:{job_id}")
+
+    wdb = SessionLocal()
+    try:
+        w_user = wdb.get(User, user_id)
+        w_link = (
+            wdb.query(TelegramCentralLink)
+            .filter(
+                TelegramCentralLink.telegram_user_id == telegram_user_id,
+                TelegramCentralLink.is_active.is_(True),
+            )
+            .first()
+        )
+        if not w_user or not w_user.is_active or w_user.status != "active" or not w_link:
+            return {"mode": "error", "is_balance": False, "detail": "Sesi akun Telegram tidak aktif."}
+
+        existing_reservation = (
+            wdb.query(TokenReservation)
+            .filter(TokenReservation.reference == res_ref)
+            .first()
+        )
+        if existing_reservation is not None and not (
+            existing_reservation.status == "cancelled"
+            and (existing_reservation.actual_tokens or 0) == 0
+        ):
+            return {
+                "mode": "needs_review",
+                "is_balance": False,
+                "detail": (
+                    "Permintaan ini sudah tercatat sebelumnya sehingga tidak "
+                    "ditagihkan ulang. Periksa File Saya atau hubungi Admin."
+                ),
+            }
+
+        with _telegram_processing_indicator(
+            chat_id,
+            is_document=wants_pdf,
+            status_text=f"⚙️ Sedang memproses: {chosen[:48]}...",
+        ):
+            res = _chat_impl(
+                ChatRequest(
+                    message=prompt_text,
+                    conversation_id=w_link.conversation_id or conv_id,
+                    file_id=file_id,
+                    skip_file_menu=True,
+                ),
+                current_user=w_user,
+                db=wdb,
+                reservation_reference=res_ref,
+                document_mode=wants_pdf,
+            )
+        w_link.conversation_id = res.conversation_id
+        wdb.commit()
+
+        if wants_pdf and res.document_content:
+            out_fid = hashlib.sha256(
+                f"{user_id}:fu:{payload.get('callback_key')}:{file_id}:{idx}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()[:12]
+            doc_title = (
+                f"Review {file_name}"
+                if is_naskah_review
+                else f"10 Pertanyaan Penguji {file_name}"
+            )
+            create_user_document(
+                db=wdb,
+                user=w_user,
+                title=doc_title,
+                body_text=res.document_content,
+                file_format="pdf",
+                file_id=out_fid,
+            )
+            return {"mode": "pdf", "out_fid": out_fid, "doc_title": doc_title}
+        return {"mode": "text", "answer": (res.answer or "Pemrosesan selesai.").strip()}
+    except HTTPException as exc:
+        try:
+            wdb.rollback()
+        except Exception:
+            pass
+        detail_str = str(exc.detail or "").strip()
+        print(
+            f"[telegram] fu HTTPException ({file_id}:{idx}, status={exc.status_code}): {detail_str}",
+            flush=True,
+        )
+        return {
+            "mode": "error",
+            "is_balance": _fu_is_balance_error(exc.status_code, detail_str),
+            "detail": detail_str,
+        }
+    except Exception as exc:
+        try:
+            wdb.rollback()
+        except Exception:
+            pass
+        print(
+            f"[telegram] fu gagal ({file_id}:{idx}): {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return {"mode": "error", "is_balance": False, "detail": ""}
+    finally:
+        wdb.close()
+
+
+async def _run_followup_job(job_id: str, *, allow_stale: bool = False) -> None:
+    """Klaim atomik satu job tindak lanjut lalu jalankan di luar event loop."""
+    from app.models.database import SessionLocal
+
+    now = _utc_now()
+    db = SessionLocal()
+    try:
+        job = (
+            db.query(TelegramFollowupJob)
+            .filter(TelegramFollowupJob.id == job_id)
+            .with_for_update()
+            .first()
+        )
+        if job is None or job.status not in {"pending", "processing"}:
+            return
+        if job.status == "processing":
+            cutoff = now - timedelta(seconds=_FU_PROCESSING_STALE_SECONDS)
+            if not allow_stale or job.updated_at is None or job.updated_at > cutoff:
+                return
+        attempts = int(job.attempts or 0)
+        if attempts >= _FU_MAX_ATTEMPTS:
+            if job.status == "pending" or allow_stale:
+                job.status = "failed"
+                job.error_code = "followup_max_attempts"
+                job.updated_at = now
+                job.completed_at = now
+                db.commit()
+            return
+        job.status = "processing"
+        job.attempts = attempts + 1
+        job.error_code = None
+        job.updated_at = now
+        db.commit()
+        try:
+            payload = json.loads(job.payload_json or "{}")
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        user_id = str(job.user_id)
+        chat_id = int(job.chat_id)
+        telegram_user_id = int(payload.get("telegram_user_id") or chat_id)
+    finally:
+        db.close()
+
+    outcome: dict = {"mode": "error", "is_balance": False, "detail": ""}
+    error_code: str | None = None
+    final_status = "completed"
+    try:
+        outcome = await asyncio.to_thread(
+            _run_sync_followup_job,
+            job_id,
+            user_id,
+            telegram_user_id,
+            chat_id,
+            payload,
+        )
+        if outcome.get("mode") == "pdf":
+            sent = await send_generated_document(
+                chat_id=chat_id,
+                user_id=user_id,
+                file_id=outcome["out_fid"],
+                file_format="pdf",
+                title=outcome["doc_title"],
+            )
+            note = (
+                f"📄 {outcome['doc_title']} terlampir dalam PDF."
+                if sent
+                else f"📄 {outcome['doc_title']} tersimpan di File Saya."
+            )
+            delivered = await _send_message(
+                chat_id,
+                note,
+                reply_markup=_workspace_menu_markup(),
+            )
+            if sent is None:
+                final_status = "needs_review"
+                error_code = "followup_document_delivery_uncertain"
+            elif delivered is None:
+                final_status = "needs_review"
+                error_code = "followup_notice_delivery_uncertain"
+            elif delivered is False:
+                final_status = "failed"
+                error_code = "followup_notice_delivery_failed"
+        elif outcome.get("mode") == "text":
+            delivered = await _send_message(
+                chat_id,
+                outcome["answer"],
+                reply_markup=_workspace_menu_markup(),
+            )
+            if delivered is None:
+                final_status = "needs_review"
+                error_code = "followup_reply_delivery_uncertain"
+            elif delivered is False:
+                final_status = "failed"
+                error_code = "followup_reply_delivery_failed"
+        elif outcome.get("mode") == "needs_review":
+            final_status = "needs_review"
+            error_code = "followup_existing_reservation"
+            await _send_message(
+                chat_id,
+                f"ℹ️ {outcome.get('detail') or 'Permintaan sudah tercatat sebelumnya.'}",
+                reply_markup=_workspace_menu_markup(),
+            )
+        elif outcome.get("is_balance"):
+            await _send_message(
+                chat_id,
+                f"⚠️ Saldo token tidak cukup untuk memproses permintaan ini ({outcome['detail']}). "
+                "Silakan Top Up token di https://onemaster.ai.id. File tetap tersimpan di File Saya.",
+                reply_markup=_workspace_menu_markup(),
+            )
+        elif outcome.get("detail"):
+            await _send_message(
+                chat_id,
+                f"⚠️ Gagal memproses '{payload.get('chosen', '')}': {outcome['detail']} "
+                "Silakan coba beberapa saat lagi atau pilih opsi lain. File tetap tersimpan di File Saya.",
+                reply_markup=_workspace_menu_markup(),
+            )
+        else:
+            error_code = "followup_processing_failed"
+            await _send_message(
+                chat_id,
+                f"⚠️ Gagal memproses tindakan '{payload.get('chosen', '')}'. File tetap tersimpan di File Saya.",
+                reply_markup=_workspace_menu_markup(),
+            )
+    except Exception as exc:
+        print(
+            f"[telegram] fu job error ({job_id}): {type(exc).__name__}",
+            flush=True,
+        )
+        final_status = "failed"
+        error_code = "followup_job_exception"
+
+    db = SessionLocal()
+    try:
+        job = (
+            db.query(TelegramFollowupJob)
+            .filter(TelegramFollowupJob.id == job_id)
+            .with_for_update()
+            .first()
+        )
+        if job is not None and job.status == "processing":
+            completed_at = _utc_now()
+            job.status = final_status
+            job.error_code = error_code
+            job.updated_at = completed_at
+            job.completed_at = (
+                completed_at if final_status in {"completed", "failed"} else None
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        db.close()
+
+
+async def _recover_stale_followup_jobs(now=None) -> int:
+    """Jadwalkan ulang job macet dengan batas percobaan dan backoff."""
+    from app.models.database import SessionLocal
+
+    now = now or _utc_now()
+    pending_cutoff = now - timedelta(seconds=_FU_PENDING_STALE_SECONDS)
+    processing_cutoff = now - timedelta(seconds=_FU_PROCESSING_STALE_SECONDS)
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(
+                TelegramFollowupJob.id,
+                TelegramFollowupJob.status,
+                TelegramFollowupJob.attempts,
+                TelegramFollowupJob.updated_at,
+            )
+            .filter(
+                or_(
+                    and_(
+                        TelegramFollowupJob.status == "pending",
+                        TelegramFollowupJob.updated_at <= pending_cutoff,
+                    ),
+                    and_(
+                        TelegramFollowupJob.status == "processing",
+                        TelegramFollowupJob.updated_at <= processing_cutoff,
+                    ),
+                )
+            )
+            .order_by(TelegramFollowupJob.updated_at.asc())
+            .limit(50)
+            .all()
+        )
+    finally:
+        db.close()
+
+    job_ids: list[str] = []
+    exhausted: list[tuple[str, str]] = []
+    for job_id, status, attempts, updated_at in rows:
+        attempts_count = int(attempts or 0)
+        if attempts_count >= _FU_MAX_ATTEMPTS:
+            exhausted.append((job_id, status))
+            continue
+        delay = _fu_stale_delay_seconds(status, attempts_count)
+        if updated_at is not None and updated_at > now - timedelta(seconds=delay):
+            continue
+        job_ids.append(job_id)
+
+    if exhausted:
+        db = SessionLocal()
+        try:
+            closed_at = _utc_now()
+            for job_id, expected_status in exhausted:
+                job = (
+                    db.query(TelegramFollowupJob)
+                    .filter(TelegramFollowupJob.id == job_id)
+                    .with_for_update()
+                    .first()
+                )
+                if (
+                    job is None
+                    or job.status != expected_status
+                    or int(job.attempts or 0) < _FU_MAX_ATTEMPTS
+                ):
+                    continue
+                job.status = "failed"
+                job.error_code = "followup_max_attempts"
+                job.updated_at = closed_at
+                job.completed_at = closed_at
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    for job_id in job_ids:
+        _schedule_followup_job(job_id, allow_stale=True)
+    return len(job_ids)
+
+
 async def _handle_file_followup_callback(
     callback_query: dict,
     db: Session,
 ) -> dict | None:
     """Tangani klik tombol inline opsi tindakan pasca-upload (fu:<file_id>:<idx>)."""
-    import asyncio
     from pathlib import Path as _Path
-    from sqlalchemy import text as _sa_text
-    from app.models.database import SessionLocal
     from app.services.file_followups import followup_items, map_option_to_instruction
     from app.services.workspace_service import read_file
 
@@ -1365,29 +1842,29 @@ async def _handle_file_followup_callback(
         )
         return {"ok": True, "ignored": True}
 
-    if not _fu_claim_callback(cb_id):
+    callback_key = cb_id or (
+        f"nocb:{sender_id}:{msg.get('message_id')}:{fid}:{idx}"
+    )
+    existing_job = (
+        db.query(TelegramFollowupJob)
+        .filter(TelegramFollowupJob.callback_id == callback_key)
+        .first()
+    )
+    if existing_job is not None:
+        in_progress = existing_job.status in {"pending", "processing"}
+        if in_progress:
+            _schedule_followup_job(existing_job.id)
         await _safe_answer(
-            {"callback_query_id": cb_id, "text": "Permintaan ini sudah diproses."}
+            {
+                "callback_query_id": cb_id,
+                "text": (
+                    "Permintaan ini sedang diproses."
+                    if in_progress
+                    else "Permintaan ini sudah diproses."
+                ),
+            }
         )
         return {"ok": True, "duplicate_callback": True}
-
-    if cb_id:
-        try:
-            ref_prefix = f"telegram-central:fu:{cb_id}:"
-            dup_row = db.execute(
-                _sa_text(
-                    "SELECT 1 FROM token_reservations "
-                    "WHERE left(reference, length(:prefix)) = :prefix LIMIT 1"
-                ),
-                {"prefix": ref_prefix},
-            ).first()
-            if dup_row is not None:
-                await _safe_answer(
-                    {"callback_query_id": cb_id, "text": "Permintaan ini sudah diproses."}
-                )
-                return {"ok": True, "duplicate_callback": True}
-        except Exception:
-            pass
 
     link = (
         db.query(TelegramCentralLink)
@@ -1494,147 +1971,60 @@ async def _handle_file_followup_callback(
         prompt_text = f"{chosen}\n\n{map_option_to_instruction(chosen)}"
 
     user_id = user.id
-    res_ref = f"telegram-central:fu:{cb_id}:{fid}:{idx}"
+    fu_ref_hash = hashlib.sha256(
+        f"{callback_key}:{fid}:{idx}".encode("utf-8")
+    ).hexdigest()[:32]
+    res_ref = f"telegram-central:fu:{fu_ref_hash}"
+    payload = {
+        "callback_key": callback_key,
+        "file_id": fid,
+        "option_index": idx,
+        "chosen": chosen,
+        "file_name": file_name,
+        "prompt_text": prompt_text,
+        "wants_pdf": wants_pdf,
+        "is_naskah_review": is_naskah_review,
+        "conv_id": conv_id,
+        "telegram_user_id": sender_id,
+        "res_ref": res_ref,
+    }
+    job_id = str(uuid.uuid4())
+    db.add(
+        TelegramFollowupJob(
+            id=job_id,
+            callback_id=callback_key,
+            user_id=str(user_id),
+            chat_id=str(chat_id),
+            file_id=fid,
+            option_index=idx,
+            status="pending",
+            attempts=0,
+            payload_json=json.dumps(payload, ensure_ascii=False),
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_job = (
+            db.query(TelegramFollowupJob)
+            .filter(TelegramFollowupJob.callback_id == callback_key)
+            .first()
+        )
+        if existing_job is not None:
+            _schedule_followup_job(existing_job.id)
+        await _safe_answer(
+            {"callback_query_id": cb_id, "text": "Permintaan ini sudah diproses."}
+        )
+        return {"ok": True, "duplicate_callback": True}
 
-    def _run_sync_followup() -> dict:
-        wdb = SessionLocal()
-        try:
-            w_user = wdb.get(User, user_id)
-            w_link = (
-                wdb.query(TelegramCentralLink)
-                .filter(
-                    TelegramCentralLink.telegram_user_id == sender_id,
-                    TelegramCentralLink.is_active.is_(True),
-                )
-                .first()
-            )
-            if not w_user or not w_user.is_active or w_user.status != "active" or not w_link:
-                return {"mode": "error", "is_balance": False, "detail": "Sesi akun Telegram tidak aktif."}
-
-            with _telegram_processing_indicator(
-                chat_id,
-                is_document=wants_pdf,
-                status_text=f"⚙️ Sedang memproses: {chosen[:48]}...",
-            ):
-                res = _chat_impl(
-                    ChatRequest(
-                        message=prompt_text,
-                        conversation_id=w_link.conversation_id or conv_id,
-                        file_id=fid,
-                        skip_file_menu=True,
-                    ),
-                    current_user=w_user,
-                    db=wdb,
-                    reservation_reference=res_ref,
-                    document_mode=wants_pdf,
-                )
-            w_link.conversation_id = res.conversation_id
-            wdb.commit()
-
-            if wants_pdf and res.document_content:
-                out_fid = hashlib.sha256(
-                    f"{user_id}:fu:{cb_id}:{fid}:{idx}".encode("utf-8")
-                ).hexdigest()[:12]
-                doc_title = (
-                    f"Review {file_name}"
-                    if is_naskah_review
-                    else f"10 Pertanyaan Penguji {file_name}"
-                )
-                create_user_document(
-                    db=wdb,
-                    user=w_user,
-                    title=doc_title,
-                    body_text=res.document_content,
-                    file_format="pdf",
-                    file_id=out_fid,
-                )
-                return {"mode": "pdf", "out_fid": out_fid, "doc_title": doc_title}
-            return {"mode": "text", "answer": (res.answer or "Pemrosesan selesai.").strip()}
-        except HTTPException as exc:
-            try:
-                wdb.rollback()
-            except Exception:
-                pass
-            detail_str = str(exc.detail or "").strip()
-            print(
-                f"[telegram] fu HTTPException ({fid}:{idx}, status={exc.status_code}): {detail_str}",
-                flush=True,
-            )
-            return {
-                "mode": "error",
-                "is_balance": _fu_is_balance_error(exc.status_code, detail_str),
-                "detail": detail_str,
-            }
-        except Exception as exc:
-            try:
-                wdb.rollback()
-            except Exception:
-                pass
-            print(
-                f"[telegram] fu gagal ({fid}:{idx}): {type(exc).__name__}: {exc}",
-                flush=True,
-            )
-            return {"mode": "error", "is_balance": False, "detail": ""}
-        finally:
-            wdb.close()
-
-    async def _run_bg() -> None:
-        try:
-            outcome = await asyncio.to_thread(_run_sync_followup)
-            if outcome["mode"] == "pdf":
-                sent = await send_generated_document(
-                    chat_id=chat_id,
-                    user_id=user_id,
-                    file_id=outcome["out_fid"],
-                    file_format="pdf",
-                    title=outcome["doc_title"],
-                )
-                note = (
-                    f"📄 {outcome['doc_title']} terlampir dalam PDF."
-                    if sent
-                    else f"📄 {outcome['doc_title']} tersimpan di File Saya."
-                )
-                await _send_message(chat_id, note, reply_markup=_workspace_menu_markup())
-            elif outcome["mode"] == "text":
-                await _send_message(
-                    chat_id,
-                    outcome["answer"],
-                    reply_markup=_workspace_menu_markup(),
-                )
-            elif outcome.get("is_balance"):
-                await _send_message(
-                    chat_id,
-                    f"⚠️ Saldo token tidak cukup untuk memproses permintaan ini ({outcome['detail']}). "
-                    "Silakan Top Up token di https://onemaster.ai.id. File tetap tersimpan di File Saya.",
-                    reply_markup=_workspace_menu_markup(),
-                )
-            elif outcome.get("detail"):
-                await _send_message(
-                    chat_id,
-                    f"⚠️ Gagal memproses '{chosen}': {outcome['detail']} "
-                    "Silakan coba beberapa saat lagi atau pilih opsi lain. File tetap tersimpan di File Saya.",
-                    reply_markup=_workspace_menu_markup(),
-                )
-            else:
-                await _send_message(
-                    chat_id,
-                    f"⚠️ Gagal memproses tindakan '{chosen}'. File tetap tersimpan di File Saya.",
-                    reply_markup=_workspace_menu_markup(),
-                )
-        except Exception as bg_exc:
-            print(
-                f"[telegram] fu bg error ({fid}:{idx}): {type(bg_exc).__name__}: {bg_exc}",
-                flush=True,
-            )
-
-    task = asyncio.create_task(_run_bg())
-    _FU_BG_TASKS.add(task)
-    task.add_done_callback(_FU_BG_TASKS.discard)
-    return {"ok": True, "followup_queued": idx}
+    _schedule_followup_job(job_id)
+    return {"ok": True, "followup_queued": idx, "job_id": job_id}
 
 async def _handle_filesaya_callback(
     callback_query: dict,
     db: Session,
+    update: TelegramCentralUpdate | None = None,
 ) -> dict | None:
     """Tangani klik tombol inline Hapus pada menu File Saya."""
     cb_id = str(callback_query.get("id") or "")
@@ -1643,7 +2033,7 @@ async def _handle_filesaya_callback(
     msg = callback_query.get("message") or {}
     chat = msg.get("chat") or {}
 
-    if not data.startswith(("fopen:", "fdel:", "fcdel:", "fcancel:", "fdelall:")):
+    if not data.startswith(("fopen:", "fdel:", "fcdel:", "fcancel:", "fdelall:", "wcmd:")):
         return None
 
     sender_id = sender.get("id")
@@ -1680,29 +2070,38 @@ async def _handle_filesaya_callback(
 
     if data.startswith("wcmd:"):
         cmd_val = data.split(":", 1)[1].strip()
+        if not cmd_val.startswith("/") or len(cmd_val) > 200:
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Perintah tidak valid.", "show_alert": True},
+            )
+            return {"ok": True, "ignored": True}
         await _send_raw_telegram_method(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": f"Menjalankan {cmd_val}..."},
         )
-        dummy_update = TelegramCentralUpdate(
-            update_id=int(str(callback_query.get("id") or "0").isdigit() and callback_query["id"] or 0),
-            telegram_user_id=sender_id,
-            telegram_message_id=msg.get("message_id"),
-            status="processing",
-        )
-        db.add(dummy_update)
-        db.flush()
-        await _try_dispatch_webchat_command_for_telegram(cmd_val, db, user, link, chat_id, dummy_update)
+        target_update = update
+        if target_update is None:
+            target_update = TelegramCentralUpdate(
+                update_id=0,
+                telegram_user_id=sender_id,
+                telegram_message_id=msg.get("message_id"),
+                status="processing",
+            )
+            db.add(target_update)
+            db.flush()
+        await _try_dispatch_webchat_command_for_telegram(cmd_val, db, user, link, chat_id, target_update)
         return {"ok": True, "wcmd": cmd_val}
 
     if data.startswith("fdelall:"):
-        action = data.split(":", 1)[1].strip().lower()
+        parts_fdel = data.split(":", 2)
+        action = parts_fdel[1].strip().lower() if len(parts_fdel) > 1 else ""
         if action == "ask":
             await _send_raw_telegram_method(
                 "answerCallbackQuery",
                 {"callback_query_id": cb_id, "text": "Konfirmasi hapus semua file"},
             )
-            await _send_delete_all_confirmation(chat_id, user.id)
+            await _send_delete_all_confirmation(chat_id, user.id, db)
             return {"ok": True, "delete_all_confirmation_sent": True}
 
         if action == "cancel":
@@ -1731,6 +2130,18 @@ async def _handle_filesaya_callback(
             return {"ok": True, "delete_all_cancelled": True}
 
         if action == "confirm":
+            nonce_val = parts_fdel[2].strip() if len(parts_fdel) == 3 else ""
+            if not _consume_action_nonce(db, nonce_val, "fdelall", str(user.id)):
+                await _send_raw_telegram_method(
+                    "answerCallbackQuery",
+                    {
+                        "callback_query_id": cb_id,
+                        "text": "Konfirmasi kedaluwarsa atau sudah dipakai. Silakan ulangi dari menu File Saya.",
+                        "show_alert": True,
+                    },
+                )
+                return {"ok": True, "invalid_nonce": True}
+
             from app.services.telegram_workspace_service import (
                 _format_size,
                 _storage_footer,
@@ -1821,15 +2232,17 @@ async def _handle_filesaya_callback(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": "Membuka file..."},
         )
-        dummy_update = TelegramCentralUpdate(
-            update_id=int(str(callback_query.get("id") or "0").isdigit() and callback_query["id"] or 0),
-            telegram_user_id=sender_id,
-            telegram_message_id=msg.get("message_id"),
-            status="processing",
-        )
-        handled = await _handle_filesaya_command(f"/unduh {fid}", db, user, chat_id, dummy_update)
+        target_update = update
+        if target_update is None:
+            target_update = TelegramCentralUpdate(
+                update_id=int(str(callback_query.get("id") or "0").isdigit() and callback_query["id"] or 0),
+                telegram_user_id=sender_id,
+                telegram_message_id=msg.get("message_id"),
+                status="processing",
+            )
+        handled = await _handle_filesaya_command(f"/unduh {fid}", db, user, chat_id, target_update)
         if not handled:
-            await _handle_filesaya_command(f"/baca {fid}", db, user, chat_id, dummy_update)
+            await _handle_filesaya_command(f"/baca {fid}", db, user, chat_id, target_update)
         return {"ok": True, "opened": True}
 
     if data.startswith("fcancel:"):
@@ -1858,13 +2271,15 @@ async def _handle_filesaya_callback(
         return {"ok": True, "confirmation_sent": True}
 
     fid = data.split(":", 1)[1].strip()
-    dummy_update = TelegramCentralUpdate(
-        update_id=int(str(callback_query.get("id") or "0").isdigit() and callback_query["id"] or 0),
-        telegram_user_id=sender_id,
-        telegram_message_id=msg.get("message_id"),
-        status="processing",
-    )
-    await _handle_filesaya_command(f"/konfirmasi_hapus {fid}", db, user, chat_id, dummy_update)
+    target_update = update
+    if target_update is None:
+        target_update = TelegramCentralUpdate(
+            update_id=int(str(callback_query.get("id") or "0").isdigit() and callback_query["id"] or 0),
+            telegram_user_id=sender_id,
+            telegram_message_id=msg.get("message_id"),
+            status="processing",
+        )
+    await _handle_filesaya_command(f"/konfirmasi_hapus {fid}", db, user, chat_id, target_update)
     await _send_raw_telegram_method(
         "answerCallbackQuery",
         {"callback_query_id": cb_id, "text": "File telah dihapus."},
@@ -1994,15 +2409,19 @@ def _user_auto_enabled_ids(user_id: str) -> set[str]:
 
 
 def _set_user_auto_enabled(user_id: str, wf_id: str, enabled: bool) -> None:
-    state = _qa_load_state()
-    mapping = state.setdefault("user_enabled_automations", {})
-    current = {str(x) for x in (mapping.get(str(user_id)) or []) if x}
-    if enabled:
-        current.add(str(wf_id))
-    else:
-        current.discard(str(wf_id))
-    mapping[str(user_id)] = sorted(current)
-    _qa_save_state(state)
+    uid = str(user_id)
+    wf = str(wf_id)
+
+    def _mutate(state: dict) -> None:
+        mapping = state.setdefault("user_enabled_automations", {})
+        current = {str(x) for x in (mapping.get(uid) or []) if x}
+        if enabled:
+            current.add(wf)
+        else:
+            current.discard(wf)
+        mapping[uid] = sorted(current)
+
+    _qa_mutate_state(_mutate)
 
 
 def _automation_bot_username() -> str:
@@ -2469,9 +2888,84 @@ def _build_prompt_menu_payload(
     return "\n".join(lines).strip()[:4000], {"inline_keyboard": rows}
 
 
+async def _run_automation_run_task(
+    user_id: str,
+    chat_id: int,
+    run_cmd: str,
+    central_update_id: str | None,
+) -> None:
+    """Jalankan arun: di latar belakang dengan sesi DB sendiri."""
+    from app.models.database import SessionLocal
+
+    wdb = SessionLocal()
+    try:
+        wuser = wdb.get(User, user_id)
+        if not wuser or not wuser.is_active or wuser.status != "active":
+            await _send_message(
+                chat_id,
+                "Akun ONE MASTER AI belum aktif. Silakan hubungi admin.",
+                reply_markup=_workspace_menu_markup(),
+            )
+            return
+        wupdate = (
+            wdb.get(TelegramCentralUpdate, central_update_id)
+            if central_update_id
+            else TelegramCentralUpdate(
+                update_id=0,
+                telegram_user_id=chat_id,
+                status="processing",
+            )
+        )
+        if central_update_id and wupdate is not None:
+            wupdate.status = "processing"
+            wupdate.error_code = None
+            wupdate.completed_at = None
+            wupdate.user_id = wuser.id
+            wdb.commit()
+        await _handle_automation_command(
+            text=run_cmd,
+            command="/automation_run",
+            db=wdb,
+            user=wuser,
+            chat_id=chat_id,
+            update=wupdate,
+        )
+    except Exception as exc:
+        print(
+            f"[telegram] automation background error: {type(exc).__name__}",
+            flush=True,
+        )
+        try:
+            wdb.rollback()
+            if central_update_id:
+                wupdate = wdb.get(TelegramCentralUpdate, central_update_id)
+                if wupdate is not None and wupdate.status not in ("completed", "failed"):
+                    wupdate.status = "needs_review"
+                    wupdate.error_code = "automation_background_error"
+                    wupdate.completed_at = None
+                    wdb.commit()
+        except Exception:
+            try:
+                wdb.rollback()
+            except Exception:
+                pass
+        try:
+            await _send_message(
+                chat_id,
+                "Automasi mengalami kendala internal. Periksa /automation_history "
+                "sebelum mencoba kembali.",
+                reply_markup=_workspace_menu_markup(),
+            )
+        except Exception:
+            pass
+    finally:
+        wdb.close()
+
+
 async def _handle_automation_callback(
     callback_query: dict,
     db: Session,
+    update: TelegramCentralUpdate | None = None,
 ) -> dict | None:
     cb_id = str(callback_query.get("id") or "")
     data = str(callback_query.get("data") or "")
@@ -2482,8 +2976,19 @@ async def _handle_automation_callback(
     if data in {"pmenu:prof", "pmenu:auto"}:
         sender_id = sender.get("id")
         chat_id = chat.get("id")
-        if not isinstance(sender_id, int) or not isinstance(chat_id, int):
-            return {"ok": True}
+        if (
+            chat.get("type") != "private"
+            or not isinstance(sender_id, int)
+            or isinstance(sender_id, bool)
+            or not isinstance(chat_id, int)
+            or isinstance(chat_id, bool)
+            or sender_id != chat_id
+        ):
+            await _send_raw_telegram_method(
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Hanya di chat pribadi.", "show_alert": True},
+            )
+            return {"ok": True, "ignored": True}
         link = (
             db.query(TelegramCentralLink)
             .filter(
@@ -2493,7 +2998,7 @@ async def _handle_automation_callback(
             .first()
         )
         cb_user = db.get(User, link.user_id) if link and link.user_id else None
-        if cb_user is None:
+        if not link or cb_user is None or not cb_user.is_active or cb_user.status != "active":
             await _send_raw_telegram_method(
                 "answerCallbackQuery",
                 {"callback_query_id": cb_id, "text": "Akun Telegram belum terhubung.", "show_alert": True},
@@ -2552,12 +3057,14 @@ async def _handle_automation_callback(
         )
         return {"ok": True, "unlinked": True}
 
-    dummy_update = TelegramCentralUpdate(
-        update_id=0,
-        telegram_user_id=sender_id,
-        telegram_message_id=msg.get("message_id"),
-        status="processing",
-    )
+    target_update = update
+    if target_update is None:
+        target_update = TelegramCentralUpdate(
+            update_id=0,
+            telegram_user_id=sender_id,
+            telegram_message_id=msg.get("message_id"),
+            status="processing",
+        )
 
     if data == "ahist":
         await _send_raw_telegram_method(
@@ -2570,7 +3077,7 @@ async def _handle_automation_callback(
             db=db,
             user=user,
             chat_id=chat_id,
-            update=dummy_update,
+            update=target_update,
         )
         return {"ok": True, "automation_history": True}
 
@@ -2642,15 +3149,22 @@ async def _handle_automation_callback(
         "answerCallbackQuery",
         {"callback_query_id": cb_id, "text": "Menjalankan workflow..."},
     )
-    await _handle_automation_command(
-        text=run_cmd,
-        command="/automation_run",
-        db=db,
-        user=user,
-        chat_id=chat_id,
-        update=dummy_update,
+    central_update_id = getattr(target_update, "id", None)
+    task = asyncio.create_task(
+        _run_automation_run_task(
+            str(user.id),
+            chat_id,
+            run_cmd,
+            str(central_update_id) if central_update_id else None,
+        )
     )
-    return {"ok": True, "automation_executed": True}
+    _AUTOMATION_BG_TASKS.add(task)
+    task.add_done_callback(_AUTOMATION_BG_TASKS.discard)
+    return {
+        "ok": True,
+        "automation_queued": True,
+        "background_queued": True,
+    }
 
 
 def _build_autofill_automation_payload(target_wf: dict, chat_id: int) -> dict:
@@ -4266,24 +4780,61 @@ async def central_telegram_webhook(
 
     callback_query = payload.get("callback_query")
     if isinstance(callback_query, dict):
-        fu_cb_res = await _handle_file_followup_callback(callback_query, db)
-        if fu_cb_res is not None:
-            return fu_cb_res
-        conv_cb_res = await _handle_conversation_callback(callback_query, db)
-        if conv_cb_res is not None:
-            return conv_cb_res
-        cb_res = await _handle_filesaya_callback(callback_query, db)
-        if cb_res is not None:
-            return cb_res
-        prop_cb_res = await _handle_automation_proposal_callback(callback_query, db)
-        if prop_cb_res is not None:
-            return prop_cb_res
-        auto_cb_res = await _handle_automation_callback(callback_query, db)
-        if auto_cb_res is not None:
-            return auto_cb_res
-        qa_cb_res = await _handle_qa_support_callback(callback_query)
-        if qa_cb_res is not None:
-            return qa_cb_res
+        cb_sender = callback_query.get("from") if isinstance(callback_query.get("from"), dict) else {}
+        cb_message = callback_query.get("message") if isinstance(callback_query.get("message"), dict) else {}
+        cb_sender_id = cb_sender.get("id")
+        cb_message_id = cb_message.get("message_id")
+        cb_update, cb_duplicate = _record_update(
+            db=db,
+            update_id=update_id,
+            telegram_user_id=(
+                cb_sender_id
+                if isinstance(cb_sender_id, int) and not isinstance(cb_sender_id, bool)
+                else None
+            ),
+            telegram_message_id=(
+                cb_message_id
+                if isinstance(cb_message_id, int) and not isinstance(cb_message_id, bool)
+                else None
+            ),
+        )
+        if cb_update is None:
+            return {"ok": True, "duplicate": True}
+        if cb_duplicate:
+            return {"ok": True, "duplicate": True, "status": cb_update.status}
+
+        handlers = (
+            lambda: _handle_file_followup_callback(callback_query, db),
+            lambda: _handle_conversation_callback(callback_query, db),
+            lambda: _handle_filesaya_callback(callback_query, db, update=cb_update),
+            lambda: _handle_automation_proposal_callback(callback_query, db, update=cb_update),
+            lambda: _handle_automation_callback(callback_query, db, update=cb_update),
+            lambda: _handle_qa_support_callback(callback_query, db),
+        )
+        handled = False
+        result: dict = {"ok": True}
+        for handler in handlers:
+            cb_res = await handler()
+            if cb_res is not None:
+                handled = True
+                result = cb_res
+                break
+        try:
+            if (
+                cb_update.status == "processing"
+                and not (
+                    isinstance(result, dict)
+                    and result.get("background_queued")
+                )
+            ):
+                cb_update.status = "completed"
+                cb_update.completed_at = _utc_now()
+                db.commit()
+        except Exception:
+            db.rollback()
+        if not handled:
+            return {"ok": True, "ignored": True}
+        return result
 
     my_chat_member = payload.get("my_chat_member")
     if isinstance(my_chat_member, dict):
@@ -4801,7 +5352,8 @@ async def central_telegram_webhook(
                             is_document=bool(doc_fmt),
                             status_text=f"⚙️ Memproses {spec['label']}...",
                         ):
-                            mm_res = _chat_impl(
+                            mm_res = await asyncio.to_thread(
+                                _chat_impl,
                                 ChatRequest(
                                     message=spec["prompt"],
                                     model_id="default",
@@ -6165,6 +6717,25 @@ async def central_telegram_webhook(
                     file_format=update.document_format,
                     title=update.document_title,
                 )
+                if document_sent is None:
+                    update.document_delivery_status = "sending"
+                    update.status = "needs_review"
+                    update.error_code = "direct_export_delivery_uncertain"
+                    update.completed_at = None
+                    db.commit()
+                    await _send_message(
+                        chat_id,
+                        "⚠️ Dokumen sudah dibuat, tetapi konfirmasi pengiriman dari "
+                        "Telegram belum pasti. Jangan kirim ulang permintaan yang sama; "
+                        "periksa File Saya atau tunggu pemulihan otomatis.",
+                    )
+                    return {
+                        "ok": True,
+                        "processed": True,
+                        "mode": "direct_export_uncertain",
+                        "status": "needs_review",
+                    }
+
                 if document_sent:
                     update.document_delivery_status = "sent"
                     update.response_sent_at = _utc_now()
@@ -6351,7 +6922,8 @@ async def central_telegram_webhook(
                 else "⏳ Sedang memproses perintah Anda..."
             ),
         ):
-            result = _chat_impl(
+            result = await asyncio.to_thread(
+                _chat_impl,
                 ChatRequest(
                     message=effective_message,
                     model_id="default",
@@ -6456,6 +7028,18 @@ from pathlib import Path
 
 _QA_STATE_PATH = Path("/app/storage/qa_support_state.json")
 _QA_PENDING_TTL_SECONDS = 1800
+_QA_USER_META_TTL_SECONDS = 30 * 24 * 3600
+_QA_TICKET_TERMINAL_TTL_SECONDS = 7 * 24 * 3600
+_QA_TICKET_NONTERMINAL_TTL_SECONDS = 30 * 24 * 3600
+_QA_DRAFT_TTL_SECONDS = 3600
+_QA_RATE_WINDOW_SECONDS = 60
+_QA_RATE_MAX_FORWARDS = 10
+_QA_MAX_USERS = 2000
+_QA_MAX_PENDING = 5000
+_QA_MAX_ADMIN_TARGETS = 1000
+_QA_MAX_TICKETS = 1000
+_QA_MAX_DRAFTS = 500
+_QA_TICKET_TERMINAL_STATUSES = {"APPROVED", "REJECTED", "FAILED"}
 _QA_EXIT_MENU_ITEMS = {
     "📚 riwayat chat",
     "📁 file saya",
@@ -6467,63 +7051,390 @@ _QA_EXIT_MENU_ITEMS = {
 }
 
 
-def _qa_load_state() -> dict:
+_QA_STATE_THREAD_LOCK = threading.RLock()
+_QA_STATE_LOCK_DEPTH = threading.local()
+
+
+@contextmanager
+def _qa_state_lock():
+    """Kunci reentrant lintas-thread dan lintas-proses untuk state JSON QA."""
+    with _QA_STATE_THREAD_LOCK:
+        depth = getattr(_QA_STATE_LOCK_DEPTH, "depth", 0)
+        if depth:
+            _QA_STATE_LOCK_DEPTH.depth = depth + 1
+            try:
+                yield
+            finally:
+                _QA_STATE_LOCK_DEPTH.depth = depth
+            return
+        lock_file = None
+        try:
+            _QA_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = _QA_STATE_PATH.with_name(_QA_STATE_PATH.name + ".lock")
+            lock_file = open(lock_path, "a+")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+            lock_file = None
+        _QA_STATE_LOCK_DEPTH.depth = 1
+        try:
+            yield
+        finally:
+            _QA_STATE_LOCK_DEPTH.depth = 0
+            if lock_file is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_file.close()
+
+
+_QA_STATE_ROW_ID = "default"
+
+
+def _qa_parse_state(raw) -> dict:
+    if isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        try:
+            data = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("pending_users", {})
+    data.setdefault("msg_map", {})
+    return data
+
+
+def _qa_legacy_state_from_file() -> dict | None:
     try:
         if _QA_STATE_PATH.exists():
             data = json.loads(_QA_STATE_PATH.read_text("utf-8"))
             if isinstance(data, dict):
-                data.setdefault("pending_users", {})
-                data.setdefault("msg_map", {})
-                return data
+                return _qa_parse_state(data)
     except Exception:
         pass
-    return {"pending_users": {}, "msg_map": {}}
+    return None
+
+
+def _qa_prune_state_unlocked(state: dict, now_ts: int | None = None) -> None:
+    """Bersihkan entri kedaluwarsa dan batasi ukuran seluruh kunci state QA."""
+    import time
+
+    now = int(now_ts if now_ts is not None else time.time())
+
+    def _cap_dict(mapping: dict, limit: int, key_fn=None) -> dict:
+        if not isinstance(mapping, dict) or len(mapping) <= limit:
+            return mapping if isinstance(mapping, dict) else {}
+        items = list(mapping.items())
+        if key_fn is not None:
+            items.sort(key=lambda kv: key_fn(kv[0], kv[1]))
+        else:
+            items = items[-limit:]
+        return dict(items[-limit:])
+
+    def _entry_ts(entry) -> int | None:
+        if isinstance(entry, dict):
+            raw = entry.get("_ts", entry.get("ts"))
+            try:
+                return int(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    pending = state.get("pending_users")
+    if isinstance(pending, dict):
+        fresh = {}
+        for key, ts in pending.items():
+            try:
+                ts_int = int(ts)
+            except (TypeError, ValueError):
+                continue
+            if now - ts_int <= _QA_PENDING_TTL_SECONDS:
+                fresh[key] = ts_int
+        state["pending_users"] = _cap_dict(fresh, _QA_MAX_PENDING)
+
+    auto_pending = state.get("auto_proposal_pending")
+    if isinstance(auto_pending, dict):
+        fresh = {}
+        for key, ts in auto_pending.items():
+            try:
+                ts_int = int(ts)
+            except (TypeError, ValueError):
+                continue
+            if now - ts_int <= _QA_PENDING_TTL_SECONDS:
+                fresh[key] = ts_int
+        state["auto_proposal_pending"] = _cap_dict(fresh, _QA_MAX_PENDING)
+
+    admin_targets = state.get("admin_reply_targets")
+    if isinstance(admin_targets, dict):
+        fresh = {}
+        for key, entry in admin_targets.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                ts_int = int(entry.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if now - ts_int <= _QA_PENDING_TTL_SECONDS:
+                fresh[key] = entry
+        state["admin_reply_targets"] = _cap_dict(
+            fresh,
+            _QA_MAX_ADMIN_TARGETS,
+            lambda _k, v: int(v.get("ts") or 0),
+        )
+
+    user_names = state.get("user_names")
+    if isinstance(user_names, dict):
+        fresh = {}
+        for key, entry in user_names.items():
+            if isinstance(entry, dict):
+                ts_val = _entry_ts(entry)
+                if ts_val is not None and now - ts_val > _QA_USER_META_TTL_SECONDS:
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                fresh[key] = {"name": name, "ts": ts_val if ts_val is not None else now}
+            elif isinstance(entry, str) and entry.strip():
+                # Migrasi format lama tanpa timestamp agar tetap dapat dibersihkan nanti.
+                fresh[key] = {"name": entry.strip(), "ts": now}
+        state["user_names"] = _cap_dict(
+            fresh,
+            _QA_MAX_USERS,
+            lambda _k, v: int(v.get("ts") or 0),
+        )
+
+    drafts = state.get("auto_proposal_drafts")
+    if isinstance(drafts, dict):
+        fresh = {}
+        for key, entry in drafts.items():
+            if not isinstance(entry, dict):
+                continue
+            ts_val = _entry_ts(entry)
+            if ts_val is not None and now - ts_val > _QA_DRAFT_TTL_SECONDS:
+                continue
+            fresh[key] = entry
+        state["auto_proposal_drafts"] = _cap_dict(
+            fresh,
+            _QA_MAX_DRAFTS,
+            lambda _k, v: int(_entry_ts(v) or 0),
+        )
+
+    tickets = state.get("auto_proposals")
+    if isinstance(tickets, dict):
+        fresh = {}
+        for key, entry in tickets.items():
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "")
+            ttl = (
+                _QA_TICKET_TERMINAL_TTL_SECONDS
+                if status in _QA_TICKET_TERMINAL_STATUSES
+                else _QA_TICKET_NONTERMINAL_TTL_SECONDS
+            )
+            ts_val = _entry_ts(entry)
+            if ts_val is not None and now - ts_val > ttl:
+                continue
+            fresh[key] = entry
+        state["auto_proposals"] = _cap_dict(
+            fresh,
+            _QA_MAX_TICKETS,
+            lambda _k, v: int(_entry_ts(v) or 0),
+        )
+
+    rate_map = state.get("qa_forward_rate")
+    if isinstance(rate_map, dict):
+        fresh_rate = {}
+        for key, stamps in rate_map.items():
+            if not isinstance(stamps, list):
+                continue
+            recent = []
+            for ts in stamps:
+                try:
+                    ts_int = int(ts)
+                except (TypeError, ValueError):
+                    continue
+                if now - ts_int <= _QA_RATE_WINDOW_SECONDS:
+                    recent.append(ts_int)
+            if recent:
+                fresh_rate[str(key)] = recent[-50:]
+        state["qa_forward_rate"] = _cap_dict(
+            fresh_rate,
+            _QA_MAX_USERS,
+            lambda _k, v: max(v) if v else 0,
+        )
+
+
+def _qa_prepare_state_for_save(state: dict) -> str:
+    _qa_prune_state_unlocked(state)
+    msg_map = state.get("msg_map") or {}
+    if len(msg_map) > 1000:
+        keys = list(msg_map.keys())[-1000:]
+        state["msg_map"] = {k: msg_map[k] for k in keys}
+    return json.dumps(state, ensure_ascii=False)
+
+
+def _qa_load_state_unlocked() -> dict:
+    db = SessionLocal()
+    try:
+        row = db.get(TelegramQaState, _QA_STATE_ROW_ID)
+        if row is not None:
+            return _qa_parse_state(row.state_json)
+    except Exception:
+        pass
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+    legacy = _qa_legacy_state_from_file()
+    return legacy if legacy is not None else _qa_parse_state(None)
+
+
+def _qa_save_state_unlocked(state: dict) -> None:
+    db = SessionLocal()
+    try:
+        row = (
+            db.query(TelegramQaState)
+            .filter(TelegramQaState.id == _QA_STATE_ROW_ID)
+            .with_for_update()
+            .first()
+        )
+        if row is None:
+            row = TelegramQaState(id=_QA_STATE_ROW_ID, state_json="{}")
+            db.add(row)
+        row.state_json = _qa_prepare_state_for_save(state)
+        row.updated_at = datetime.utcnow()
+        db.commit()
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        print(f"[qa-bridge] Gagal menyimpan state: {type(exc).__name__}", flush=True)
+    finally:
+        db.close()
+
+
+def _qa_load_state() -> dict:
+    with _qa_state_lock():
+        return _qa_load_state_unlocked()
 
 
 def _qa_save_state(state: dict) -> None:
-    try:
-        _QA_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        msg_map = state.get("msg_map") or {}
-        if len(msg_map) > 1000:
-            keys = list(msg_map.keys())[-1000:]
-            state["msg_map"] = {k: msg_map[k] for k in keys}
-        _QA_STATE_PATH.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
-    except Exception as exc:
-        print(f"[qa-bridge] Gagal menyimpan state: {exc}", flush=True)
+    with _qa_state_lock():
+        _qa_save_state_unlocked(state)
+
+
+def _qa_mutate_state(mutator):
+    with _qa_state_lock():
+        for attempt in range(2):
+            db = SessionLocal()
+            try:
+                row = (
+                    db.query(TelegramQaState)
+                    .filter(TelegramQaState.id == _QA_STATE_ROW_ID)
+                    .with_for_update()
+                    .first()
+                )
+                legacy_imported = False
+                if row is None:
+                    legacy = _qa_legacy_state_from_file()
+                    legacy_imported = legacy is not None
+                    state = legacy if legacy is not None else _qa_parse_state(None)
+                    row = TelegramQaState(
+                        id=_QA_STATE_ROW_ID,
+                        state_json=_qa_prepare_state_for_save(state),
+                    )
+                    db.add(row)
+                else:
+                    state = _qa_parse_state(row.state_json)
+                result = mutator(state)
+                row.state_json = _qa_prepare_state_for_save(state)
+                row.updated_at = datetime.utcnow()
+                db.commit()
+                if legacy_imported:
+                    try:
+                        os.replace(
+                            _QA_STATE_PATH,
+                            _QA_STATE_PATH.with_name(
+                                _QA_STATE_PATH.name + ".migrated"
+                            ),
+                        )
+                    except OSError:
+                        pass
+                return result
+            except IntegrityError:
+                db.rollback()
+                if attempt == 1:
+                    raise
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                print(
+                    f"[qa-bridge] Gagal memutasi state: {type(exc).__name__}",
+                    flush=True,
+                )
+                return None
+            finally:
+                db.close()
+        return None
 
 
 def _qa_set_pending(user_chat_id: int, active: bool) -> None:
     import time
-    state = _qa_load_state()
-    pending = state.setdefault("pending_users", {})
+    now = int(time.time())
     key = str(user_chat_id)
-    if active:
-        pending[key] = int(time.time())
-    else:
-        pending.pop(key, None)
-    _qa_save_state(state)
+
+    def _mutate(state: dict) -> None:
+        pending = state.setdefault("pending_users", {})
+        if active:
+            pending[key] = now
+        else:
+            pending.pop(key, None)
+
+    _qa_mutate_state(_mutate)
 
 
 def _qa_is_pending(user_chat_id: int) -> bool:
     import time
+    now = int(time.time())
+    key = str(user_chat_id)
     state = _qa_load_state()
-    pending = state.get("pending_users") or {}
-    ts = pending.get(str(user_chat_id))
+    ts = (state.get("pending_users") or {}).get(key)
     if not ts:
         return False
-    if int(time.time()) - int(ts) > _QA_PENDING_TTL_SECONDS:
-        pending.pop(str(user_chat_id), None)
-        _qa_save_state(state)
+    if now - int(ts) <= _QA_PENDING_TTL_SECONDS:
+        return True
+
+    def _mutate(state_mut: dict) -> bool:
+        pending = state_mut.setdefault("pending_users", {})
+        ts_mut = pending.get(key)
+        if ts_mut and now - int(ts_mut) > _QA_PENDING_TTL_SECONDS:
+            pending.pop(key, None)
         return False
-    return True
+
+    return bool(_qa_mutate_state(_mutate))
 
 
 def _qa_record_msg_map(admin_chat_id: str | int, qa_msg_id: int | None, user_chat_id: int) -> None:
     if not qa_msg_id:
         return
-    state = _qa_load_state()
-    state.setdefault("msg_map", {})[f"{admin_chat_id}:{qa_msg_id}"] = int(user_chat_id)
-    _qa_save_state(state)
+
+    def _mutate(state: dict) -> None:
+        msg_map = state.setdefault("msg_map", {})
+        key = f"{admin_chat_id}:{qa_msg_id}"
+        msg_map.pop(key, None)
+        msg_map[key] = int(user_chat_id)
+
+    _qa_mutate_state(_mutate)
 
 
 def _qa_lookup_user_chat_id(admin_chat_id: str | int, replied_msg: dict) -> int | None:
@@ -6540,6 +7451,26 @@ def _qa_lookup_user_chat_id(admin_chat_id: str | int, replied_msg: dict) -> int 
     return None
 
 
+def _qa_admin_config() -> tuple[str, str]:
+    qa_token = (os.getenv("QA_TELEGRAM_BOT_TOKEN") or os.getenv("ADMIN_APPROVAL_BOT_TOKEN") or "").strip()
+    admin_chat_id = (
+        os.getenv("QA_TELEGRAM_ADMIN_CHAT_ID") or os.getenv("ADMIN_APPROVAL_CHAT_ID") or ""
+    ).strip()
+    return qa_token, admin_chat_id
+
+
+def _automation_admin_config() -> tuple[str, str]:
+    auto_token = (os.getenv("AUTOMATION_TELEGRAM_BOT_TOKEN") or "").strip()
+    admin_chat_id = (os.getenv("AUTOMATION_TELEGRAM_ADMIN_CHAT_ID") or "").strip()
+    return auto_token, admin_chat_id
+
+
+def _telegram_error_summary(exc: Exception, method: str) -> str:
+    code = getattr(exc, "code", None)
+    code_part = f" HTTP {code}" if isinstance(code, int) else ""
+    return f"Telegram {method} gagal ({type(exc).__name__}{code_part})"
+
+
 def _qa_bot_api_json(bot_token: str, method: str, payload: dict) -> dict:
     import urllib.request
     req = urllib.request.Request(
@@ -6548,8 +7479,11 @@ def _qa_bot_api_json(bot_token: str, method: str, payload: dict) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(_telegram_error_summary(exc, method)) from None
 
 
 def _qa_download_tg_file(bot_token: str, file_id: str) -> tuple[bytes, str]:
@@ -6559,8 +7493,11 @@ def _qa_download_tg_file(bot_token: str, file_id: str) -> tuple[bytes, str]:
     if not file_path:
         raise RuntimeError("file_path kosong")
     file_url = f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
-    with urllib.request.urlopen(file_url, timeout=25) as resp:
-        data = resp.read()
+    try:
+        with urllib.request.urlopen(file_url, timeout=25) as resp:
+            data = resp.read()
+    except Exception as exc:
+        raise RuntimeError(_telegram_error_summary(exc, "downloadFile")) from None
     filename = file_path.rsplit("/", 1)[-1] or "lampiran.bin"
     return data, filename
 
@@ -6604,8 +7541,11 @@ def _qa_send_multipart(
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(_telegram_error_summary(exc, method)) from None
 
 
 async def _activate_qa_support_prompt(chat_id: int) -> None:
@@ -6629,13 +7569,44 @@ async def _activate_qa_support_prompt(chat_id: int) -> None:
     )
 
 
-async def _handle_qa_support_callback(callback_query: dict) -> dict | None:
+async def _handle_qa_support_callback(callback_query: dict, db: Session) -> dict | None:
     data = str(callback_query.get("data") or "")
     if not data.startswith("qa_support:"):
         return None
     cb_id = str(callback_query.get("id") or "")
+    sender = callback_query.get("from") or {}
     msg = callback_query.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
+    chat = msg.get("chat") or {}
+    sender_id = sender.get("id")
+    chat_id = chat.get("id")
+    if (
+        chat.get("type") != "private"
+        or not isinstance(sender_id, int)
+        or isinstance(sender_id, bool)
+        or not isinstance(chat_id, int)
+        or isinstance(chat_id, bool)
+        or sender_id != chat_id
+    ):
+        await _send_raw_telegram_method(
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "Hanya tersedia di chat pribadi.", "show_alert": True},
+        )
+        return {"ok": True, "ignored": True}
+    link = (
+        db.query(TelegramCentralLink)
+        .filter(
+            TelegramCentralLink.telegram_user_id == sender_id,
+            TelegramCentralLink.is_active.is_(True),
+        )
+        .first()
+    )
+    user = db.get(User, link.user_id) if link and link.user_id else None
+    if not link or user is None or not user.is_active or user.status != "active":
+        await _send_raw_telegram_method(
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "Akun Telegram belum terhubung.", "show_alert": True},
+        )
+        return {"ok": True, "unlinked": True}
     action = data.split(":", 1)[1]
 
     if action == "cancel":
@@ -6685,8 +7656,7 @@ async def _handle_qa_support_incoming(
         _qa_set_pending(chat_id, False)
         return False
 
-    qa_token = os.getenv("QA_TELEGRAM_BOT_TOKEN") or os.getenv("ADMIN_APPROVAL_BOT_TOKEN") or ""
-    admin_chat_id = os.getenv("QA_TELEGRAM_ADMIN_CHAT_ID") or os.getenv("ADMIN_APPROVAL_CHAT_ID") or "9206637444"
+    qa_token, admin_chat_id = _qa_admin_config()
     if not qa_token or not admin_chat_id:
         _qa_set_pending(chat_id, False)
         await _send_message(
@@ -6696,9 +7666,25 @@ async def _handle_qa_support_incoming(
         )
         return True
 
+    if _qa_forward_rate_limited(chat_id):
+        _qa_set_pending(chat_id, False)
+        update.user_id = user.id
+        update.status = "completed"
+        update.error_code = "qa_rate_limited"
+        update.completed_at = _utc_now()
+        db.commit()
+        await _send_message(
+            chat_id,
+            "⚠️ Terlalu banyak pesan dalam waktu singkat. "
+            "Silakan tunggu sekitar 1 menit lalu kirim kembali pesan Anda.",
+            reply_markup=_workspace_menu_markup(),
+        )
+        return True
+
     _qa_set_pending(chat_id, False)
     update.user_id = user.id
     update.status = "completed"
+    update.error_code = None
     update.completed_at = _utc_now()
     db.commit()
 
@@ -6731,7 +7717,8 @@ async def _handle_qa_support_incoming(
 
     try:
         body_text = html.escape(raw_text) if raw_text else "(Lampiran media/dokumen)"
-        res = _qa_bot_api_json(
+        res = await asyncio.to_thread(
+            _qa_bot_api_json,
             qa_token,
             "sendMessage",
             {
@@ -6748,9 +7735,12 @@ async def _handle_qa_support_incoming(
         doc = message.get("document")
         photos = message.get("photo")
         if isinstance(doc, dict) and doc.get("file_id") and OMAI_TELEGRAM_BOT_TOKEN:
-            fbytes, fname = _qa_download_tg_file(OMAI_TELEGRAM_BOT_TOKEN, str(doc["file_id"]))
+            fbytes, fname = await asyncio.to_thread(
+                _qa_download_tg_file, OMAI_TELEGRAM_BOT_TOKEN, str(doc["file_id"])
+            )
             orig_name = str(doc.get("file_name") or fname)
-            mres = _qa_send_multipart(
+            mres = await asyncio.to_thread(
+                _qa_send_multipart,
                 qa_token,
                 "sendDocument",
                 admin_chat_id,
@@ -6763,8 +7753,11 @@ async def _handle_qa_support_incoming(
         elif isinstance(photos, list) and photos and OMAI_TELEGRAM_BOT_TOKEN:
             best = max(photos, key=lambda x: int(x.get("file_size") or 0))
             if best.get("file_id"):
-                fbytes, fname = _qa_download_tg_file(OMAI_TELEGRAM_BOT_TOKEN, str(best["file_id"]))
-                mres = _qa_send_multipart(
+                fbytes, fname = await asyncio.to_thread(
+                    _qa_download_tg_file, OMAI_TELEGRAM_BOT_TOKEN, str(best["file_id"])
+                )
+                mres = await asyncio.to_thread(
+                    _qa_send_multipart,
                     qa_token,
                     "sendPhoto",
                     admin_chat_id,
@@ -6792,7 +7785,7 @@ async def _handle_qa_support_incoming(
             },
         )
     except Exception as exc:
-        print(f"[qa-bridge] Gagal meneruskan pesan user {chat_id} ke Admin: {exc}", flush=True)
+        print(f"[qa-bridge] Gagal meneruskan pesan user {chat_id} ke Admin: {type(exc).__name__}", flush=True)
         await _send_message(
             chat_id,
             "⚠️ Maaf, pesan gagal diteruskan ke Admin saat ini. Silakan coba tekan tombol 💬 Kontak Admin kembali.",
@@ -6801,78 +7794,234 @@ async def _handle_qa_support_incoming(
     return True
 
 
+def _qa_forward_rate_limited(chat_id: int) -> bool:
+    """Batasi laju pesan QA per chat agar admin tidak dibanjiri."""
+    import time
+
+    now = int(time.time())
+    key = str(chat_id)
+
+    def _mutate(state: dict) -> bool:
+        rate_map = state.setdefault("qa_forward_rate", {})
+        stamps = rate_map.get(key) if isinstance(rate_map.get(key), list) else []
+        recent: list[int] = []
+        for ts in stamps:
+            try:
+                ts_int = int(ts)
+            except (TypeError, ValueError):
+                continue
+            if now - ts_int <= _QA_RATE_WINDOW_SECONDS:
+                recent.append(ts_int)
+        if len(recent) >= _QA_RATE_MAX_FORWARDS:
+            rate_map[key] = recent[-50:]
+            return True
+        recent.append(now)
+        rate_map[key] = recent[-50:]
+        return False
+
+    return bool(_qa_mutate_state(_mutate))
+
+
 def _qa_set_user_meta(user_chat_id: int, user_name: str) -> None:
-    state = _qa_load_state()
-    state.setdefault("user_names", {})[str(user_chat_id)] = user_name
-    state["last_user_chat_id"] = int(user_chat_id)
-    _qa_save_state(state)
+    import time
+
+    key = str(user_chat_id)
+    uid = int(user_chat_id)
+    now = int(time.time())
+
+    def _mutate(state: dict) -> None:
+        state.setdefault("user_names", {})[key] = {
+            "name": user_name,
+            "ts": now,
+        }
+        state["last_user_chat_id"] = uid
+
+    _qa_mutate_state(_mutate)
 
 
 def _qa_get_user_name(user_chat_id: int) -> str:
     state = _qa_load_state()
-    return str((state.get("user_names") or {}).get(str(user_chat_id)) or f"User #{user_chat_id}")
+    entry = (state.get("user_names") or {}).get(str(user_chat_id))
+    if isinstance(entry, dict):
+        name = entry.get("name")
+        if name:
+            return str(name)
+    elif isinstance(entry, str) and entry:
+        return entry
+    return f"User #{user_chat_id}"
 
 
 def _qa_set_admin_reply_target(admin_chat_id: str, user_chat_id: int | None) -> None:
     import time
-    state = _qa_load_state()
-    targets = state.setdefault("admin_reply_targets", {})
-    if user_chat_id is None:
-        targets.pop(str(admin_chat_id), None)
-    else:
-        targets[str(admin_chat_id)] = {"user_chat_id": int(user_chat_id), "ts": int(time.time())}
-    _qa_save_state(state)
+    now = int(time.time())
+    key = str(admin_chat_id)
+
+    def _mutate(state: dict) -> None:
+        targets = state.setdefault("admin_reply_targets", {})
+        if user_chat_id is None:
+            targets.pop(key, None)
+        else:
+            targets[key] = {"user_chat_id": int(user_chat_id), "ts": now}
+
+    _qa_mutate_state(_mutate)
 
 
 def _qa_pop_admin_reply_target(admin_chat_id: str) -> int | None:
     import time
-    state = _qa_load_state()
-    targets = state.setdefault("admin_reply_targets", {})
-    entry = targets.pop(str(admin_chat_id), None)
-    _qa_save_state(state)
-    if not isinstance(entry, dict):
-        return None
-    if int(time.time()) - int(entry.get("ts") or 0) > 1800:
-        return None
-    uid = entry.get("user_chat_id")
-    return int(uid) if uid else None
+    now = int(time.time())
+    key = str(admin_chat_id)
+
+    def _mutate(state: dict) -> int | None:
+        targets = state.setdefault("admin_reply_targets", {})
+        entry = targets.pop(key, None)
+        if not isinstance(entry, dict):
+            return None
+        if now - int(entry.get("ts") or 0) > 1800:
+            return None
+        uid = entry.get("user_chat_id")
+        return int(uid) if uid else None
+
+    return _qa_mutate_state(_mutate)
 
 
 def _auto_prop_set_pending(chat_id: int, active: bool) -> None:
     import time
-    state = _qa_load_state()
-    pending = state.setdefault("auto_proposal_pending", {})
-    if active:
-        pending[str(chat_id)] = int(time.time())
-    else:
-        pending.pop(str(chat_id), None)
-    _qa_save_state(state)
+    now = int(time.time())
+    key = str(chat_id)
+
+    def _mutate(state: dict) -> None:
+        pending = state.setdefault("auto_proposal_pending", {})
+        if active:
+            pending[key] = now
+        else:
+            pending.pop(key, None)
+
+    _qa_mutate_state(_mutate)
 
 
 def _auto_prop_is_pending(chat_id: int) -> bool:
     import time
+    now = int(time.time())
+    key = str(chat_id)
     state = _qa_load_state()
-    pending = state.get("auto_proposal_pending") or {}
-    ts = pending.get(str(chat_id))
+    ts = (state.get("auto_proposal_pending") or {}).get(key)
     if not ts:
         return False
-    if int(time.time()) - int(ts) > 1800:
-        pending.pop(str(chat_id), None)
-        _qa_save_state(state)
+    if now - int(ts) <= 1800:
+        return True
+
+    def _mutate(state_mut: dict) -> bool:
+        pending = state_mut.setdefault("auto_proposal_pending", {})
+        ts_mut = pending.get(key)
+        if ts_mut and now - int(ts_mut) > 1800:
+            pending.pop(key, None)
         return False
-    return True
+
+    return bool(_qa_mutate_state(_mutate))
 
 
 def _auto_prop_save_ticket(ticket_id: str, data: dict) -> None:
-    state = _qa_load_state()
-    state.setdefault("auto_proposals", {})[ticket_id] = data
-    _qa_save_state(state)
+    import time
+
+    now = int(time.time())
+
+    def _mutate(state: dict) -> None:
+        item = dict(data)
+        item["_ts"] = now
+        state.setdefault("auto_proposals", {})[str(ticket_id)] = item
+
+    _qa_mutate_state(_mutate)
+
+
+def _auto_prop_update_ticket(ticket_id: str, updates: dict) -> bool:
+    import time
+
+    def _mutate(state: dict) -> bool:
+        tickets = state.setdefault("auto_proposals", {})
+        ticket = tickets.get(str(ticket_id))
+        if not isinstance(ticket, dict):
+            return False
+        ticket.update(updates)
+        ticket["_ts"] = int(time.time())
+        return True
+
+    return bool(_qa_mutate_state(_mutate))
+
+
+def _auto_prop_transition_ticket(
+    ticket_id: str,
+    expected_status: str,
+    new_status: str,
+    updates: dict | None = None,
+) -> bool:
+    import time
+
+    def _mutate(state: dict) -> bool:
+        tickets = state.setdefault("auto_proposals", {})
+        ticket = tickets.get(str(ticket_id))
+        if not isinstance(ticket, dict) or ticket.get("status") != expected_status:
+            return False
+        ticket["status"] = new_status
+        if updates:
+            ticket.update(updates)
+        ticket["_ts"] = int(time.time())
+        return True
+
+    return bool(_qa_mutate_state(_mutate))
 
 
 def _auto_prop_get_ticket(ticket_id: str) -> dict | None:
     state = _qa_load_state()
-    item = (state.get("auto_proposals") or {}).get(ticket_id)
+    item = (state.get("auto_proposals") or {}).get(str(ticket_id))
     return item if isinstance(item, dict) else None
+
+
+def _auto_prop_save_draft(draft_id: str, data: dict) -> None:
+    import time
+
+    now = int(time.time())
+
+    def _mutate(state: dict) -> None:
+        item = dict(data)
+        item["_ts"] = now
+        state.setdefault("auto_proposal_drafts", {})[str(draft_id)] = item
+
+    _qa_mutate_state(_mutate)
+
+
+def _auto_prop_pop_draft(draft_id: str, user_chat_id: int) -> dict | None:
+    import time
+
+    now = int(time.time())
+
+    def _mutate(state: dict) -> dict | None:
+        drafts = state.setdefault("auto_proposal_drafts", {})
+        draft = drafts.get(str(draft_id))
+        if not isinstance(draft, dict):
+            drafts.pop(str(draft_id), None)
+            return None
+        raw_ts = draft.get("_ts", draft.get("ts"))
+        if raw_ts is not None:
+            try:
+                if now - int(raw_ts) > _QA_DRAFT_TTL_SECONDS:
+                    drafts.pop(str(draft_id), None)
+                    return None
+            except (TypeError, ValueError):
+                drafts.pop(str(draft_id), None)
+                return None
+        try:
+            owner_chat = int(draft.get("user_chat_id") or 0)
+        except (TypeError, ValueError):
+            owner_chat = 0
+        if owner_chat != int(user_chat_id):
+            return None
+        return drafts.pop(str(draft_id), None)
+
+    popped = _qa_mutate_state(_mutate)
+    if isinstance(popped, dict):
+        popped.pop("_ts", None)
+        return popped
+    return None
 
 
 async def _preview_refined_automation_proposal(
@@ -6899,6 +8048,16 @@ async def _preview_refined_automation_proposal(
         await _send_message(
             chat_id,
             "⚠️ Deskripsi automasi terlalu singkat. Tuliskan tujuan, sumber data, dan hasil yang diinginkan.",
+            reply_markup=_workspace_menu_markup(),
+        )
+        return
+
+    auto_bot_token, admin_chat_id = _automation_admin_config()
+    if not auto_bot_token or not admin_chat_id:
+        _auto_prop_set_pending(chat_id, False)
+        await _send_message(
+            chat_id,
+            "Layanan pengajuan automasi sedang dalam pemeliharaan. Silakan coba beberapa saat lagi.",
             reply_markup=_workspace_menu_markup(),
         )
         return
@@ -7083,7 +8242,7 @@ async def _preview_refined_automation_proposal(
             note = "Reservasi token optimasi akan diperiksa admin (tidak dikembalikan otomatis)."
         await _send_message(
             chat_id,
-            f"⚠️ Gagal mengoptimalkan sintaks prompt n8n: {html.escape(str(exc)[:220])}\n"
+            f"⚠️ Gagal mengoptimalkan sintaks prompt n8n: {html.escape(_sanitize_error_text(exc, 220))}\n"
             f"{note} Silakan coba lagi melalui ➕ Buat Automasi.",
             reply_markup=_workspace_menu_markup(),
         )
@@ -7091,19 +8250,19 @@ async def _preview_refined_automation_proposal(
     finally:
         _pdb.close()
 
-    state = _qa_load_state()
-    drafts = state.setdefault("auto_proposal_drafts", {})
-    drafts[draft_id] = {
-        "draft_id": draft_id,
-        "user_id": str(user.id),
-        "user_chat_id": int(chat_id),
-        "raw_spec": raw_clean,
-        "workflow_title": wf_title,
-        "refined_prompt": refined_prompt,
-        "pipeline_summary": pipeline_sum,
-        "created_at": int(_time.time()),
-    }
-    _qa_save_state(state)
+    _auto_prop_save_draft(
+        draft_id,
+        {
+            "draft_id": draft_id,
+            "user_id": str(user.id),
+            "user_chat_id": int(chat_id),
+            "raw_spec": raw_clean,
+            "workflow_title": wf_title,
+            "refined_prompt": refined_prompt,
+            "pipeline_summary": pipeline_sum,
+            "created_at": int(_time.time()),
+        },
+    )
     _auto_prop_set_pending(chat_id, False)
 
     preview_html = (
@@ -7137,6 +8296,7 @@ async def _preview_refined_automation_proposal(
 async def _handle_automation_proposal_callback(
     callback_query: dict,
     db: Session,
+    update: TelegramCentralUpdate | None = None,
 ) -> dict | None:
     """Tangani konfirmasi pengiriman draf automasi yang sudah dioptimasi AI."""
     cb_id = str(callback_query.get("id") or "")
@@ -7151,24 +8311,47 @@ async def _handle_automation_proposal_callback(
     chat_id = chat.get("id")
     msg_id = msg.get("message_id")
 
-    if chat.get("type") != "private" or not isinstance(sender_id, int) or sender_id != chat_id:
+    if (
+        chat.get("type") != "private"
+        or not isinstance(sender_id, int)
+        or isinstance(sender_id, bool)
+        or not isinstance(chat_id, int)
+        or isinstance(chat_id, bool)
+        or sender_id != chat_id
+    ):
         await _send_raw_telegram_method(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": "Hanya berlaku di chat pribadi.", "show_alert": True},
         )
-        return {"ok": True}
+        return {"ok": True, "ignored": True}
+
+    link = (
+        db.query(TelegramCentralLink)
+        .filter(TelegramCentralLink.telegram_user_id == sender_id, TelegramCentralLink.is_active.is_(True))
+        .first()
+    )
+    user = db.get(User, link.user_id) if link and link.user_id else None
+    if not link or user is None or not user.is_active or user.status != "active":
+        await _send_raw_telegram_method(
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "Akun pengguna tidak aktif.", "show_alert": True},
+        )
+        return {"ok": True, "unlinked": True}
 
     parts = data.split(":", 2)
     if len(parts) != 3:
         return {"ok": True}
     _, action, draft_id = parts
+    if action not in {"cancel", "send"}:
+        await _send_raw_telegram_method(
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "Aksi tidak dikenal.", "show_alert": True},
+        )
+        return {"ok": True, "ignored": True}
 
-    state = _qa_load_state()
-    drafts = state.get("auto_proposal_drafts") or {}
-    draft = drafts.pop(draft_id, None)
-    _qa_save_state(state)
+    draft = _auto_prop_pop_draft(draft_id, chat_id)
 
-    if not isinstance(draft, dict) or int(draft.get("user_chat_id") or 0) != chat_id:
+    if not isinstance(draft, dict):
         await _send_raw_telegram_method(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": "Draf sudah diproses atau kedaluwarsa.", "show_alert": True},
@@ -7193,19 +8376,6 @@ async def _handle_automation_proposal_callback(
         return {"ok": True}
 
     if action == "send":
-        link = (
-            db.query(TelegramCentralLink)
-            .filter(TelegramCentralLink.telegram_user_id == sender_id, TelegramCentralLink.is_active.is_(True))
-            .first()
-        )
-        user = db.get(User, link.user_id) if link else None
-        if user is None:
-            await _send_raw_telegram_method(
-                "answerCallbackQuery",
-                {"callback_query_id": cb_id, "text": "Akun pengguna tidak aktif.", "show_alert": True},
-            )
-            return {"ok": True}
-
         await _send_raw_telegram_method(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": "Meneruskan usulan ke Admin Automasi..."},
@@ -7235,6 +8405,17 @@ async def _submit_automation_proposal(chat_id: int, user: User, spec_text: str) 
     CUSTOM_PROPOSAL_TOKEN_FEE = 1000
     ticket_id = f"AUTO-{secrets.token_hex(3).upper()}"
     reservation_id: str | None = None
+
+    auto_bot_token, admin_chat_id = _automation_admin_config()
+    if not auto_bot_token or not admin_chat_id:
+        _auto_prop_set_pending(chat_id, False)
+        await _send_message(
+            chat_id,
+            "Layanan pengajuan automasi sedang dalam pemeliharaan. Silakan coba beberapa saat lagi.",
+            reply_markup=_workspace_menu_markup(),
+        )
+        return
+
     try:
         from app.models.database import SessionLocal as _PropSessionLocal
         from app.services.billing_automation_service import enforce_automation_creation_limit
@@ -7293,22 +8474,14 @@ async def _submit_automation_proposal(chat_id: int, user: User, spec_text: str) 
     _auto_prop_save_ticket(ticket_id, ticket_data)
     _auto_prop_set_pending(chat_id, False)
 
-    auto_bot_token = os.getenv("AUTOMATION_TELEGRAM_BOT_TOKEN") or ""
-    admin_chat_id = str(
-        os.getenv("AUTOMATION_TELEGRAM_ADMIN_CHAT_ID")
-        or os.getenv("QA_TELEGRAM_ADMIN_CHAT_ID")
-        or os.getenv("ADMIN_APPROVAL_CHAT_ID")
-        or "9206637444"
+    admin_text = (
+        f"⚙️ Usulan Automasi Baru — {ticket_id}\n\n"
+        f"Pengusul: {html.escape(str(user_label))} ({chat_id})\n"
+        f"Waktu: {wit_now}\n"
+        f"Deskripsi Workflow:\n{html.escape(spec_text.strip()[:3000])}"
     )
-
-    if auto_bot_token and admin_chat_id:
-        admin_text = (
-            f"⚙️ Usulan Automasi Baru — {ticket_id}\n\n"
-            f"Pengusul: {html.escape(str(user_label))} ({chat_id})\n"
-            f"Waktu: {wit_now}\n"
-            f"Deskripsi Workflow:\n{html.escape(spec_text.strip()[:3000])}"
-        )
-        _qa_bot_api_json(
+    try:
+        res = _qa_bot_api_json(
             auto_bot_token,
             "sendMessage",
             {
@@ -7323,6 +8496,37 @@ async def _submit_automation_proposal(chat_id: int, user: User, spec_text: str) 
                 },
             },
         )
+        if not (isinstance(res, dict) and res.get("ok")):
+            raise RuntimeError("Telegram sendMessage tidak mengembalikan ok")
+    except Exception as exc:
+        print(
+            f"[automation] Gagal mengirim tiket {ticket_id} ke admin: {type(exc).__name__}",
+            flush=True,
+        )
+        ticket_data["status"] = "FAILED"
+        _auto_prop_save_ticket(ticket_id, ticket_data)
+        if reservation_id:
+            try:
+                from app.services.token_service import cancel_reservation
+
+                _cdb = SessionLocal()
+                try:
+                    cancel_reservation(_cdb, str(reservation_id))
+                    _cdb.commit()
+                finally:
+                    _cdb.close()
+            except Exception as cancel_exc:
+                print(
+                    f"[automation] Gagal membatalkan reservasi tiket {ticket_id}: {type(cancel_exc).__name__}",
+                    flush=True,
+                )
+        await _send_message(
+            chat_id,
+            "⚠️ Usulan automasi gagal diteruskan ke Admin Automasi. "
+            "Reservasi biaya pembuatan workflow telah dikembalikan. Silakan coba beberapa saat lagi.",
+            reply_markup=_workspace_menu_markup(),
+        )
+        return
 
     await _send_message(
         chat_id,
@@ -7334,6 +8538,281 @@ async def _submit_automation_proposal(chat_id: int, user: User, spec_text: str) 
     )
 
 
+def _sanitize_error_text(exc: Exception, limit: int = 400) -> str:
+    raw = str(getattr(exc, "detail", None) or exc or "")
+    clean = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<redacted>", raw)
+    clean = re.sub(
+        r"(?i)(token|secret|authorization|api[_-]?key)\s*[=:]\s*\S+",
+        r"\1=<redacted>",
+        clean,
+    )
+    return clean[:limit]
+
+
+_AUTOMATION_BG_TASKS: set[asyncio.Task] = set()
+
+
+async def _answer_auto_callback(
+    token: str,
+    cb_id: str,
+    text: str,
+    show_alert: bool = False,
+) -> None:
+    if not token or not cb_id:
+        return
+    try:
+        await asyncio.to_thread(
+            _qa_bot_api_json,
+            token,
+            "answerCallbackQuery",
+            {
+                "callback_query_id": cb_id,
+                "text": text,
+                "show_alert": bool(show_alert),
+            },
+        )
+    except Exception as exc:
+        print(f"[automation-admin] answerCallbackQuery gagal: {type(exc).__name__}", flush=True)
+
+
+async def _notify_auto_admin_text(
+    token: str,
+    admin_chat_id: str,
+    text: str,
+    cb_msg_id: int | None = None,
+) -> None:
+    if not token or not admin_chat_id:
+        return
+    try:
+        if cb_msg_id:
+            await asyncio.to_thread(
+                _qa_bot_api_json,
+                token,
+                "editMessageText",
+                {
+                    "chat_id": admin_chat_id,
+                    "message_id": cb_msg_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                },
+            )
+        else:
+            await asyncio.to_thread(
+                _qa_bot_api_json,
+                token,
+                "sendMessage",
+                {
+                    "chat_id": admin_chat_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                },
+            )
+    except Exception as exc:
+        print(f"[automation-admin] gagal mengirim pesan admin: {type(exc).__name__}", flush=True)
+
+
+async def _notify_automation_user_text(user_chat_id: int, text_html: str) -> None:
+    if user_chat_id <= 0:
+        return
+    try:
+        res_u = await _send_raw_telegram_method(
+            "sendMessage",
+            {
+                "chat_id": user_chat_id,
+                "text": text_html,
+                "parse_mode": "HTML",
+                "reply_markup": _workspace_menu_markup(),
+            },
+        )
+        if not (isinstance(res_u, dict) and res_u.get("ok")):
+            await _send_message(user_chat_id, text_html, reply_markup=_workspace_menu_markup())
+    except Exception as exc:
+        print(f"[automation-admin] gagal mengirim pesan user: {type(exc).__name__}", flush=True)
+        try:
+            await _send_message(user_chat_id, text_html, reply_markup=_workspace_menu_markup())
+        except Exception:
+            pass
+
+
+async def _run_automation_ticket_approval(
+    ticket_id: str,
+    admin_chat_id: str,
+    cb_msg_id: int | None,
+    auto_bot_token: str,
+) -> None:
+    from app.services.automation_builder import (
+        AutomationBuildRequest,
+        create_workflow_service,
+        run_workflow_dry_run,
+    )
+    from app.services.n8n_service import n8n_api_request
+
+    ticket = _auto_prop_get_ticket(ticket_id)
+    if not ticket:
+        await _notify_auto_admin_text(
+            auto_bot_token,
+            admin_chat_id,
+            f"⚠️ Tiket {html.escape(ticket_id)} tidak ditemukan.",
+        )
+        return
+
+    db = SessionLocal()
+    workflow_live = False
+    fee_held = False
+    wf = None
+    try:
+        try:
+            admin_user = db.query(User).filter(User.role == "admin").first() or db.query(User).first()
+            admin_uid = str(admin_user.id) if admin_user else str(ticket["user_id"])
+            owner_uid = str(ticket.get("user_id") or "").strip() or admin_uid
+
+            build_req = AutomationBuildRequest(
+                mode="ai",
+                ai_prompt=str(ticket["spec_text"]),
+                access_mode="selected",
+                allowed_user_ids=[owner_uid],
+                auto_publish=True,
+            )
+            wf, is_live = await create_workflow_service(build_req, owner_uid, db)
+
+            dry_ok, dry_err = await run_workflow_dry_run(
+                wf, str(admin_chat_id), timeout_seconds=45
+            )
+            if not dry_ok:
+                n8n_bad_id = str(getattr(wf, "n8n_workflow_id", "") or "").strip()
+                try:
+                    db.delete(wf)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                if n8n_bad_id:
+                    try:
+                        await n8n_api_request("POST", f"workflows/{n8n_bad_id}/deactivate")
+                    except Exception:
+                        pass
+                    try:
+                        await n8n_api_request("DELETE", f"workflows/{n8n_bad_id}")
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"Dry-Run gagal (workflow dibatalkan otomatis): {dry_err}"
+                )
+
+            workflow_live = True
+            res_id = str(ticket.get("reservation_id") or "").strip()
+            fee_tok = int(ticket.get("token_fee") or 1000)
+            if res_id:
+                try:
+                    from app.services.token_service import complete_reservation
+
+                    complete_reservation(
+                        db=db,
+                        reservation_id=res_id,
+                        actual_tokens=fee_tok,
+                        prompt_tokens=300,
+                        completion_tokens=max(0, fee_tok - 300),
+                        skill="automation",
+                        model="automation-builder",
+                        allow_needs_review=True,
+                        allow_cancelled=True,
+                    )
+                except Exception:
+                    db.rollback()
+                    fee_held = True
+                    try:
+                        _mark_reservation_needs_review(
+                            db,
+                            res_id,
+                            "automation_approval_settlement_failed",
+                        )
+                    except Exception:
+                        db.rollback()
+
+            updates = {
+                "status": "APPROVED",
+                "n8n_workflow_id": str(getattr(wf, "n8n_workflow_id", "")),
+                "workflow_name": str(getattr(wf, "name", "")),
+                "fee_settlement": "needs_review" if fee_held else "settled",
+            }
+            _auto_prop_update_ticket(ticket_id, updates)
+
+            await _notify_auto_admin_text(
+                auto_bot_token,
+                admin_chat_id,
+                (
+                    f"✅ DISETUJUI & LOLOS DRY-RUN — {html.escape(ticket_id)}\n\n"
+                    f"Workflow: {html.escape(updates['workflow_name'])}\n"
+                    f"n8n ID: {html.escape(updates['n8n_workflow_id'])}\n"
+                    f"Status n8n: {'Live' if is_live else 'Draft'}\n"
+                    f"Pengusul: {html.escape(str(ticket.get('user_label') or ''))}"
+                    + (
+                        "\n⚠️ Settlement biaya tiket ditahan untuk review admin."
+                        if fee_held
+                        else ""
+                    )
+                ),
+                cb_msg_id=cb_msg_id,
+            )
+            await _notify_automation_user_text(
+                int(ticket.get("user_chat_id") or 0),
+                (
+                    f"🎉 Usulan Automasi Disetujui ({html.escape(ticket_id)})!\n\n"
+                    f"Workflow {html.escape(updates['workflow_name'])} telah diterbitkan ke katalog OM.AI.\n"
+                    "Buka menu ⚙️ Automasi Saya, lalu klik tombol 🔌 Aktifkan untuk mulai menjalankannya."
+                ),
+            )
+        except Exception as exc:
+            db.rollback()
+            err_admin = _sanitize_error_text(exc, 500)
+            if workflow_live and wf is not None:
+                updates = {
+                    "status": "APPROVED",
+                    "n8n_workflow_id": str(getattr(wf, "n8n_workflow_id", "")),
+                    "workflow_name": str(getattr(wf, "name", "")),
+                    "fee_settlement": "needs_review" if fee_held else "settled",
+                }
+                _auto_prop_update_ticket(ticket_id, updates)
+                await _notify_auto_admin_text(
+                    auto_bot_token,
+                    admin_chat_id,
+                    (
+                        f"⚠️ Workflow {html.escape(ticket_id)} sudah dibuat, tetapi terjadi galat lanjutan: "
+                        f"{html.escape(err_admin)}. "
+                        "Biaya tiket tidak dikembalikan otomatis karena workflow sudah dibangun."
+                    ),
+                )
+                return
+
+            res_id = str(ticket.get("reservation_id") or "").strip()
+            if res_id:
+                try:
+                    from app.services.token_service import cancel_reservation
+
+                    cancel_reservation(db, res_id)
+                except Exception:
+                    db.rollback()
+            _auto_prop_update_ticket(ticket_id, {"status": "FAILED"})
+            await _notify_auto_admin_text(
+                auto_bot_token,
+                admin_chat_id,
+                (
+                    f"⚠️ Gagal menerapkan tiket {html.escape(ticket_id)} ke n8n:\n"
+                    f"{html.escape(err_admin)}"
+                ),
+                cb_msg_id=cb_msg_id,
+            )
+            await _notify_automation_user_text(
+                int(ticket.get("user_chat_id") or 0),
+                (
+                    f"⚠️ <b>Usulan Automasi Gagal Diterapkan ({html.escape(ticket_id)})</b>\n\n"
+                    "Admin telah menyetujui usulan Anda, namun sistem gagal membangun/memverifikasi workflow di n8n.\n"
+                    "Token Anda telah dikembalikan. Silakan perbaiki deskripsi alur dan ajukan ulang melalui ➕ Buat Automasi."
+                ),
+            )
+    finally:
+        db.close()
+
+
 @router.post("/automation-admin-webhook")
 async def automation_admin_telegram_webhook(
     request: Request,
@@ -7343,11 +8822,7 @@ async def automation_admin_telegram_webhook(
     ),
     db: Session = Depends(get_db),
 ):
-    expected_secret = (
-        os.getenv("AUTOMATION_TELEGRAM_WEBHOOK_SECRET")
-        or os.getenv("QA_TELEGRAM_WEBHOOK_SECRET")
-        or ""
-    ).strip()
+    expected_secret = (os.getenv("AUTOMATION_TELEGRAM_WEBHOOK_SECRET") or "").strip()
     if not expected_secret:
         raise HTTPException(status_code=403, detail="Webhook secret belum dikonfigurasi di server.")
     if not secrets.compare_digest((x_telegram_bot_api_secret_token or "").strip(), expected_secret):
@@ -7357,288 +8832,180 @@ async def automation_admin_telegram_webhook(
         payload = await request.json()
     except ValueError:
         raise HTTPException(status_code=400, detail="Payload tidak valid.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload harus berupa objek.")
 
-    auto_bot_token = os.getenv("AUTOMATION_TELEGRAM_BOT_TOKEN") or ""
-    admin_chat_id = str(
-        os.getenv("AUTOMATION_TELEGRAM_ADMIN_CHAT_ID")
-        or os.getenv("QA_TELEGRAM_ADMIN_CHAT_ID")
-        or os.getenv("ADMIN_APPROVAL_CHAT_ID")
-        or "9206637444"
-    )
+    if payload.get("edited_message") is not None:
+        return {"ok": True, "ignored": True, "edited": True}
+
+    update_id = payload.get("update_id")
+    if isinstance(update_id, bool) or not isinstance(update_id, int):
+        raise HTTPException(status_code=400, detail="Update ID tidak valid.")
+
+    if not claim_telegram_bot_update(db, "automation_admin", update_id):
+        return {"ok": True, "duplicate": True}
+
+    auto_bot_token, admin_chat_id = _automation_admin_config()
+    if not auto_bot_token or not admin_chat_id:
+        return {"ok": True, "ignored": True}
 
     cb = payload.get("callback_query")
     if isinstance(cb, dict):
         cb_id = str(cb.get("id") or "")
         cb_data = str(cb.get("data") or "")
-        cb_chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id") or "")
-        cb_msg_id = (cb.get("message") or {}).get("message_id")
+        cb_msg = cb.get("message") if isinstance(cb.get("message"), dict) else {}
+        cb_chat = cb_msg.get("chat") if isinstance(cb_msg.get("chat"), dict) else {}
+        cb_sender = cb.get("from") if isinstance(cb.get("from"), dict) else {}
+        cb_chat_id = cb_chat.get("id")
+        cb_sender_id = cb_sender.get("id")
+        cb_msg_id = cb_msg.get("message_id")
 
-        if cb_chat_id == admin_chat_id and cb_data.startswith("auto_adm:"):
-            parts = cb_data.split(":")
-            action = parts[1] if len(parts) > 1 else ""
-            ticket_id = parts[2] if len(parts) > 2 else ""
-            ticket = _auto_prop_get_ticket(ticket_id)
+        cb_auth_ok = (
+            cb_chat.get("type") == "private"
+            and isinstance(cb_chat_id, int)
+            and not isinstance(cb_chat_id, bool)
+            and isinstance(cb_sender_id, int)
+            and not isinstance(cb_sender_id, bool)
+            and str(cb_chat_id) == admin_chat_id
+            and cb_sender_id == cb_chat_id
+        )
+        if not cb_auth_ok:
+            await _answer_auto_callback(
+                auto_bot_token, cb_id, "Anda tidak diizinkan menjalankan aksi ini.", True
+            )
+            return {"ok": True, "ignored": True}
 
-            if not ticket:
-                if auto_bot_token:
-                    _qa_bot_api_json(auto_bot_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Tiket tidak ditemukan.", "show_alert": True})
-                return {"ok": True}
+        if not cb_data.startswith("auto_adm:"):
+            return {"ok": True, "ignored": True}
 
-            if ticket.get("status") != "PENDING_REVIEW":
-                if auto_bot_token:
-                    _qa_bot_api_json(auto_bot_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Tiket sudah berstatus {ticket.get('status')}.", "show_alert": True})
-                return {"ok": True}
+        parts = cb_data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        ticket_id = parts[2] if len(parts) > 2 else ""
+        if action not in {"approve", "reject"} or not re.fullmatch(r"AUTO-[A-F0-9]{6}", ticket_id):
+            await _answer_auto_callback(auto_bot_token, cb_id, "Aksi tidak dikenal.", True)
+            return {"ok": True, "ignored": True}
 
-            if action == "approve":
-                if auto_bot_token:
-                    _qa_bot_api_json(auto_bot_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Membangun & menerbitkan workflow ke n8n..."})
-                workflow_live = False
-                fee_held = False
-                try:
-                    from app.services.automation_builder import AutomationBuildRequest, create_workflow_service
+        ticket = _auto_prop_get_ticket(ticket_id)
+        if not ticket:
+            await _answer_auto_callback(
+                auto_bot_token, cb_id, "Tiket tidak ditemukan.", True
+            )
+            return {"ok": True, "not_found": True}
 
-                    admin_user = db.query(User).filter(User.role == "admin").first() or db.query(User).first()
-                    admin_uid = str(admin_user.id) if admin_user else str(ticket["user_id"])
-                    owner_uid = str(ticket.get("user_id") or "").strip() or admin_uid
+        if action == "approve":
+            if not _auto_prop_transition_ticket(
+                ticket_id, "PENDING_REVIEW", "PROCESSING_APPROVAL"
+            ):
+                latest = _auto_prop_get_ticket(ticket_id) or ticket
+                await _answer_auto_callback(
+                    auto_bot_token,
+                    cb_id,
+                    f"Tiket sudah berstatus {latest.get('status')}.",
+                    True,
+                )
+                return {"ok": True, "already_processed": True}
+            await _answer_auto_callback(
+                auto_bot_token, cb_id, "Membangun & menerbitkan workflow ke n8n..."
+            )
+            task = asyncio.create_task(
+                _run_automation_ticket_approval(
+                    ticket_id, admin_chat_id, cb_msg_id, auto_bot_token
+                )
+            )
+            _AUTOMATION_BG_TASKS.add(task)
+            task.add_done_callback(_AUTOMATION_BG_TASKS.discard)
+            await _notify_auto_admin_text(
+                auto_bot_token,
+                admin_chat_id,
+                (
+                    f"⏳ Tiket {html.escape(ticket_id)} sedang diproses "
+                    "(membangun workflow & dry-run di latar belakang)..."
+                ),
+                cb_msg_id=cb_msg_id,
+            )
+            return {"ok": True, "approval_queued": True}
 
-                    build_req = AutomationBuildRequest(
-                        mode="ai",
-                        ai_prompt=str(ticket["spec_text"]),
-                        access_mode="selected",
-                        allowed_user_ids=[owner_uid],
-                        auto_publish=True,
-                    )
-                    wf, is_live = await create_workflow_service(build_req, owner_uid, db)
+        if not _auto_prop_transition_ticket(ticket_id, "PENDING_REVIEW", "REJECTED"):
+            latest = _auto_prop_get_ticket(ticket_id) or ticket
+            await _answer_auto_callback(
+                auto_bot_token,
+                cb_id,
+                f"Tiket sudah berstatus {latest.get('status')}.",
+                True,
+            )
+            return {"ok": True, "already_processed": True}
 
-                    # Validasi Dry-Run otomatis terstandar sebelum dinyatakan lolos
-                    from app.services.automation_builder import run_workflow_dry_run
-                    from app.services.n8n_service import n8n_api_request
+        res_id = str(ticket.get("reservation_id") or "").strip()
+        if res_id:
+            try:
+                from app.services.token_service import cancel_reservation
 
-                    dry_ok, dry_err = await run_workflow_dry_run(wf, str(admin_chat_id), timeout_seconds=45)
-
-                    if not dry_ok:
-                        n8n_bad_id = str(getattr(wf, "n8n_workflow_id", "") or "").strip()
-                        try:
-                            db.delete(wf)
-                            db.commit()
-                        except Exception:
-                            db.rollback()
-                        if n8n_bad_id:
-                            try:
-                                await n8n_api_request("POST", f"workflows/{n8n_bad_id}/deactivate")
-                            except Exception:
-                                pass
-                            try:
-                                await n8n_api_request("DELETE", f"workflows/{n8n_bad_id}")
-                            except Exception:
-                                pass
-                        raise RuntimeError(f"Dry-Run gagal (workflow dibatalkan otomatis): {dry_err}")
-
-                    workflow_live = True
-                    res_id = str(ticket.get("reservation_id") or "").strip()
-                    fee_tok = int(ticket.get("token_fee") or 1000)
-                    if res_id:
-                        try:
-                            from app.services.token_service import complete_reservation
-                            complete_reservation(
-                                db=db,
-                                reservation_id=res_id,
-                                actual_tokens=fee_tok,
-                                prompt_tokens=300,
-                                completion_tokens=max(0, fee_tok - 300),
-                                skill="automation",
-                                model="automation-builder",
-                                allow_needs_review=True,
-                                allow_cancelled=True,
-                            )
-                        except Exception:
-                            db.rollback()
-                            fee_held = True
-                            try:
-                                _mark_reservation_needs_review(
-                                    db,
-                                    res_id,
-                                    "automation_approval_settlement_failed",
-                                )
-                            except Exception:
-                                db.rollback()
-
-                    ticket["status"] = "APPROVED"
-                    ticket["n8n_workflow_id"] = str(getattr(wf, "n8n_workflow_id", ""))
-                    ticket["workflow_name"] = str(getattr(wf, "name", ""))
-                    ticket["fee_settlement"] = (
-                        "needs_review" if fee_held else "settled"
-                    )
-                    _auto_prop_save_ticket(ticket_id, ticket)
-
-                    if auto_bot_token and cb_msg_id:
-                        _qa_bot_api_json(
-                            auto_bot_token,
-                            "editMessageText",
-                            {
-                                "chat_id": admin_chat_id,
-                                "message_id": cb_msg_id,
-                                "text": (
-                                    f"✅ DISETUJUI & LOLOS DRY-RUN — {ticket_id}\n\n"
-                                    f"Workflow: {html.escape(ticket['workflow_name'])}\n"
-                                    f"n8n ID: {html.escape(ticket['n8n_workflow_id'])}\n"
-                                    f"Status n8n: {'Live' if is_live else 'Draft'}\n"
-                                    f"Pengusul: {html.escape(str(ticket['user_label']))}"
-                                    + (
-                                        "\n⚠️ Settlement biaya tiket ditahan untuk review admin."
-                                        if fee_held
-                                        else ""
-                                    )
-                                ),
-                                "parse_mode": "HTML",
-                            },
-                        )
-
-                    await _send_message(
-                        int(ticket["user_chat_id"]),
-                        f"🎉 Usulan Automasi Disetujui ({ticket_id})!\n\n"
-                        f"Workflow {html.escape(ticket['workflow_name'])} telah diterbitkan ke katalog OM.AI.\n"
-                        "Buka menu ⚙️ Automasi Saya, lalu klik tombol 🔌 Aktifkan untuk mulai menjalankannya.",
-                        reply_markup=_workspace_menu_markup(),
-                    )
-                except Exception as exc:
-                    err_msg = getattr(exc, "detail", None) or str(exc)
-                    if auto_bot_token:
-                        _qa_bot_api_json(
-                            auto_bot_token,
-                            "sendMessage",
-                            {
-                                "chat_id": admin_chat_id,
-                                "text": f"⚠️ Gagal menerapkan tiket {ticket_id} ke n8n:\n{html.escape(str(err_msg)[:800])}",
-                                "parse_mode": "HTML",
-                            },
-                        )
-                    if workflow_live:
-                        try:
-                            if ticket.get("status") != "APPROVED":
-                                ticket["status"] = "APPROVED"
-                                ticket["n8n_workflow_id"] = str(
-                                    getattr(wf, "n8n_workflow_id", "")
-                                )
-                                ticket["workflow_name"] = str(
-                                    getattr(wf, "name", "")
-                                )
-                                ticket["fee_settlement"] = (
-                                    "needs_review" if fee_held else "settled"
-                                )
-                                _auto_prop_save_ticket(ticket_id, ticket)
-                        except Exception:
-                            pass
-                        if auto_bot_token:
-                            _qa_bot_api_json(
-                                auto_bot_token,
-                                "sendMessage",
-                                {
-                                    "chat_id": admin_chat_id,
-                                    "text": (
-                                        f"⚠️ Workflow {ticket_id} sudah dibuat, tetapi terjadi galat lanjutan: "
-                                        f"{html.escape(str(err_msg)[:500])}. "
-                                        "Biaya tiket tidak dikembalikan otomatis karena workflow sudah dibangun."
-                                    ),
-                                    "parse_mode": "HTML",
-                                },
-                            )
-                        return {"ok": True}
-                    res_id = str(ticket.get("reservation_id") or "").strip()
-                    if res_id:
-                        try:
-                            from app.services.token_service import cancel_reservation
-                            cancel_reservation(db, res_id)
-                        except Exception:
-                            db.rollback()
-                    ticket["status"] = "FAILED"
-                    _auto_prop_save_ticket(ticket_id, ticket)
-                    user_cid = int(ticket.get("user_chat_id") or 0)
-                    if user_cid > 0:
-                        fail_txt = (
-                            f"⚠️ <b>Usulan Automasi Gagal Diterapkan ({html.escape(str(ticket_id))})</b>\n\n"
-                            "Admin telah menyetujui usulan Anda, namun sistem gagal membangun/memverifikasi workflow di n8n.\n"
-                            f"<i>Keterangan: {html.escape(str(err_msg)[:300])}</i>\n\n"
-                            "Token Anda telah dikembalikan. Silakan perbaiki deskripsi alur dan ajukan ulang melalui ➕ Buat Automasi."
-                        )
-                        res_u = await _send_raw_telegram_method(
-                            "sendMessage",
-                            {
-                                "chat_id": user_cid,
-                                "text": fail_txt,
-                                "parse_mode": "HTML",
-                                "reply_markup": _workspace_menu_markup(),
-                            },
-                        )
-                        if not (isinstance(res_u, dict) and res_u.get("ok")):
-                            await _send_message(user_cid, fail_txt, reply_markup=_workspace_menu_markup())
-
-            elif action == "reject":
-                res_id = str(ticket.get("reservation_id") or "").strip()
-                if res_id:
-                    try:
-                        from app.services.token_service import cancel_reservation
-                        cancel_reservation(db, res_id)
-                    except Exception:
-                        db.rollback()
-                ticket["status"] = "REJECTED"
-                _auto_prop_save_ticket(ticket_id, ticket)
-                if auto_bot_token:
-                    _qa_bot_api_json(auto_bot_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Usulan ditolak."})
-                    if cb_msg_id:
-                        _qa_bot_api_json(
-                            auto_bot_token,
-                            "editMessageText",
-                            {
-                                "chat_id": admin_chat_id,
-                                "message_id": cb_msg_id,
-                                "text": (
-                                    f"❌ DITOLAK — {ticket_id}\n\n"
-                                    f"Pengusul: {html.escape(str(ticket['user_label']))}\n"
-                                    f"Deskripsi: {html.escape(str(ticket['spec_text'])[:1500])}"
-                                ),
-                                "parse_mode": "HTML",
-                            },
-                        )
-                user_cid = int(ticket.get("user_chat_id") or 0)
-                if user_cid > 0:
-                    rej_txt = (
-                        f"❌ <b>Usulan Automasi Ditolak ({html.escape(str(ticket_id))})</b>\n\n"
-                        "Mohon maaf, usulan automasi Anda belum dapat disetujui oleh Admin.\n"
-                        "Silakan ajukan ulang dengan deskripsi alur yang lebih jelas melalui ➕ Buat Automasi."
-                    )
-                    res_u = await _send_raw_telegram_method(
-                        "sendMessage",
-                        {
-                            "chat_id": user_cid,
-                            "text": rej_txt,
-                            "parse_mode": "HTML",
-                            "reply_markup": _workspace_menu_markup(),
-                        },
-                    )
-                    if not (isinstance(res_u, dict) and res_u.get("ok")):
-                        await _send_message(user_cid, rej_txt, reply_markup=_workspace_menu_markup())
-        return {"ok": True}
+                cancel_reservation(db, res_id)
+            except Exception as exc:
+                db.rollback()
+                print(
+                    f"[automation-admin] gagal membatalkan reservasi {ticket_id}: {type(exc).__name__}",
+                    flush=True,
+                )
+        await _answer_auto_callback(auto_bot_token, cb_id, "Usulan ditolak.")
+        await _notify_auto_admin_text(
+            auto_bot_token,
+            admin_chat_id,
+            (
+                f"❌ DITOLAK — {html.escape(ticket_id)}\n\n"
+                f"Pengusul: {html.escape(str(ticket.get('user_label') or ''))}\n"
+                f"Deskripsi: {html.escape(str(ticket.get('spec_text') or '')[:1500])}"
+            ),
+            cb_msg_id=cb_msg_id,
+        )
+        await _notify_automation_user_text(
+            int(ticket.get("user_chat_id") or 0),
+            (
+                f"❌ <b>Usulan Automasi Ditolak ({html.escape(ticket_id)})</b>\n\n"
+                "Mohon maaf, usulan automasi Anda belum dapat disetujui oleh Admin.\n"
+                "Silakan ajukan ulang dengan deskripsi alur yang lebih jelas melalui ➕ Buat Automasi."
+            ),
+        )
+        return {"ok": True, "rejected": True}
 
     message = payload.get("message")
     if isinstance(message, dict):
-        incoming_chat_id = str((message.get("chat") or {}).get("id") or "")
+        msg_chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        msg_sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+        incoming_chat_id = msg_chat.get("id")
+        msg_sender_id = msg_sender.get("id")
+        msg_auth_ok = (
+            msg_chat.get("type") == "private"
+            and isinstance(incoming_chat_id, int)
+            and not isinstance(incoming_chat_id, bool)
+            and isinstance(msg_sender_id, int)
+            and not isinstance(msg_sender_id, bool)
+            and str(incoming_chat_id) == admin_chat_id
+            and msg_sender_id == incoming_chat_id
+        )
         text_msg = str(message.get("text") or "").strip()
-        if text_msg.startswith("/start") and auto_bot_token and incoming_chat_id:
-            _qa_bot_api_json(
-                auto_bot_token,
-                "sendMessage",
-                {
-                    "chat_id": incoming_chat_id,
-                    "text": (
-                        "⚙️ OM.AI Automation Admin Bot Aktif\n\n"
-                        f"Chat ID Anda: {html.escape(incoming_chat_id)}\n"
-                        "Semua usulan dari tombol ➕ Buat Automasi pengguna akan masuk ke sini "
-                        "untuk Anda setujui dan bangun otomatis ke n8n."
-                    ),
-                    "parse_mode": "HTML",
-                },
-            )
+        if msg_auth_ok and text_msg.startswith("/start"):
+            try:
+                await asyncio.to_thread(
+                    _qa_bot_api_json,
+                    auto_bot_token,
+                    "sendMessage",
+                    {
+                        "chat_id": str(incoming_chat_id),
+                        "text": (
+                            "⚙️ OM.AI Automation Admin Bot Aktif\n\n"
+                            f"Chat ID Anda: {html.escape(str(incoming_chat_id))}\n"
+                            "Semua usulan dari tombol ➕ Buat Automasi pengguna akan masuk ke sini "
+                            "untuk Anda setujui dan bangun otomatis ke n8n."
+                        ),
+                        "parse_mode": "HTML",
+                    },
+                )
+            except Exception as exc:
+                print(
+                    f"[automation-admin] /start reply gagal: {type(exc).__name__}",
+                    flush=True,
+                )
     return {"ok": True}
 
 
@@ -7649,10 +9016,9 @@ async def qa_admin_telegram_webhook(
         default=None,
         alias="X-Telegram-Bot-Api-Secret-Token",
     ),
+    db: Session = Depends(get_db),
 ):
-    import html, os
-
-    qa_secret = os.getenv("QA_TELEGRAM_WEBHOOK_SECRET") or ""
+    qa_secret = (os.getenv("QA_TELEGRAM_WEBHOOK_SECRET") or "").strip()
     if (
         not qa_secret
         or not x_telegram_bot_api_secret_token
@@ -7664,74 +9030,139 @@ async def qa_admin_telegram_webhook(
         payload = await request.json()
     except ValueError:
         raise HTTPException(status_code=400, detail="Payload tidak valid.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload harus berupa objek.")
 
-    qa_token = os.getenv("QA_TELEGRAM_BOT_TOKEN") or ""
-    admin_chat_id = str(os.getenv("QA_TELEGRAM_ADMIN_CHAT_ID") or os.getenv("ADMIN_APPROVAL_CHAT_ID") or "9206637444")
+    if payload.get("edited_message") is not None:
+        return {"ok": True, "ignored": True, "edited": True}
+
+    update_id = payload.get("update_id")
+    if isinstance(update_id, bool) or not isinstance(update_id, int):
+        raise HTTPException(status_code=400, detail="Update ID tidak valid.")
+
+    if not claim_telegram_bot_update(db, "qa_admin", update_id):
+        return {"ok": True, "duplicate": True}
+
+    qa_token, admin_chat_id = _qa_admin_config()
+    if not qa_token or not admin_chat_id:
+        return {"ok": True, "ignored": True}
+
+    async def _reply_admin(payload_data: dict) -> None:
+        try:
+            await asyncio.to_thread(_qa_bot_api_json, qa_token, "sendMessage", payload_data)
+        except Exception as exc:
+            print(f"[qa-bridge] gagal mengirim pesan admin: {type(exc).__name__}", flush=True)
+
+    async def _answer_cb(cb_id_val: str, text: str, show_alert: bool = False) -> None:
+        if not cb_id_val:
+            return
+        try:
+            await asyncio.to_thread(
+                _qa_bot_api_json,
+                qa_token,
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": cb_id_val,
+                    "text": text,
+                    "show_alert": bool(show_alert),
+                },
+            )
+        except Exception as exc:
+            print(f"[qa-bridge] answerCallbackQuery gagal: {type(exc).__name__}", flush=True)
 
     cb = payload.get("callback_query")
     if isinstance(cb, dict):
         cb_id = str(cb.get("id") or "")
         cb_data = str(cb.get("data") or "")
-        cb_chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id") or "")
-        if cb_chat_id == admin_chat_id and cb_data.startswith("qa_admin:"):
+        cb_msg = cb.get("message") if isinstance(cb.get("message"), dict) else {}
+        cb_chat = cb_msg.get("chat") if isinstance(cb_msg.get("chat"), dict) else {}
+        cb_sender = cb.get("from") if isinstance(cb.get("from"), dict) else {}
+        cb_chat_id = cb_chat.get("id")
+        cb_sender_id = cb_sender.get("id")
+        cb_auth_ok = (
+            cb_chat.get("type") == "private"
+            and isinstance(cb_chat_id, int)
+            and not isinstance(cb_chat_id, bool)
+            and isinstance(cb_sender_id, int)
+            and not isinstance(cb_sender_id, bool)
+            and str(cb_chat_id) == admin_chat_id
+            and cb_sender_id == cb_chat_id
+        )
+        if not cb_auth_ok:
+            await _answer_cb(cb_id, "Anda tidak diizinkan menjalankan aksi ini.", True)
+            return {"ok": True, "ignored": True}
+
+        if cb_data.startswith("qa_admin:"):
             parts = cb_data.split(":")
             action = parts[1] if len(parts) > 1 else ""
             if action == "reply" and len(parts) > 2 and parts[2].lstrip("-").isdigit():
                 target_uid = int(parts[2])
                 target_name = _qa_get_user_name(target_uid)
                 _qa_set_admin_reply_target(admin_chat_id, target_uid)
-                if qa_token:
-                    _qa_bot_api_json(qa_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Membalas {target_name}"})
-                    _qa_bot_api_json(
-                        qa_token,
-                        "sendMessage",
-                        {
-                            "chat_id": admin_chat_id,
-                            "text": f"✍️ Ketik balasan untuk {html.escape(target_name)} (#ID:{target_uid}):",
-                            "parse_mode": "HTML",
-                            "reply_markup": {
-                                "force_reply": True,
-                                "selective": True,
-                                "input_field_placeholder": f"Tulis balasan untuk {target_name}...",
-                            },
+                await _answer_cb(cb_id, f"Membalas {target_name}")
+                await _reply_admin(
+                    {
+                        "chat_id": admin_chat_id,
+                        "text": f"✍️ Ketik balasan untuk {html.escape(target_name)} (#ID:{target_uid}):",
+                        "parse_mode": "HTML",
+                        "reply_markup": {
+                            "force_reply": True,
+                            "selective": True,
+                            "input_field_placeholder": f"Tulis balasan untuk {target_name}...",
                         },
-                    )
+                    }
+                )
             elif action == "cancel":
                 _qa_set_admin_reply_target(admin_chat_id, None)
-                if qa_token:
-                    _qa_bot_api_json(qa_token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Mode balas dibatalkan."})
+                await _answer_cb(cb_id, "Mode balas dibatalkan.")
+            else:
+                await _answer_cb(cb_id, "Aksi tidak dikenal.", True)
         return {"ok": True}
 
     message = payload.get("message")
     if not isinstance(message, dict):
-        return {"ok": True}
+        return {"ok": True, "ignored": True}
 
-    incoming_chat_id = str((message.get("chat") or {}).get("id") or "")
+    msg_chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    msg_sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+    incoming_chat_val = msg_chat.get("id")
+    msg_sender_id = msg_sender.get("id")
+    msg_auth_ok = (
+        msg_chat.get("type") == "private"
+        and isinstance(incoming_chat_val, int)
+        and not isinstance(incoming_chat_val, bool)
+        and isinstance(msg_sender_id, int)
+        and not isinstance(msg_sender_id, bool)
+        and str(incoming_chat_val) == admin_chat_id
+        and msg_sender_id == incoming_chat_val
+    )
+    if not msg_auth_ok:
+        return {"ok": True, "ignored": True}
+
+    incoming_chat_id = str(incoming_chat_val)
     text = str(message.get("text") or message.get("caption") or "").strip()
 
     if text.startswith("/start"):
-        if qa_token and incoming_chat_id:
-            _qa_bot_api_json(
-                qa_token,
-                "sendMessage",
-                {
-                    "chat_id": incoming_chat_id,
-                    "text": (
-                        "🤖 OM.AI Admin Q&A Bot Aktif\n\n"
-                        f"Chat ID Anda: {html.escape(incoming_chat_id)}\n"
-                        "Semua pesan dari menu Kontak Admin pengguna akan diteruskan ke sini. "
-                        "Cukup Reply pesan pengguna untuk mengirim balasan langsung ke akun Telegram mereka."
-                    ),
-                    "parse_mode": "HTML",
-                },
-            )
+        await _reply_admin(
+            {
+                "chat_id": incoming_chat_id,
+                "text": (
+                    "🤖 OM.AI Admin Q&A Bot Aktif\n\n"
+                    f"Chat ID Anda: {html.escape(incoming_chat_id)}\n"
+                    "Semua pesan dari menu Kontak Admin pengguna akan diteruskan ke sini. "
+                    "Cukup Reply pesan pengguna untuk mengirim balasan langsung ke akun Telegram mereka."
+                ),
+                "parse_mode": "HTML",
+            }
+        )
         return {"ok": True}
 
-    if incoming_chat_id != admin_chat_id:
-        return {"ok": True, "ignored": True}
-
     replied_msg = message.get("reply_to_message")
-    target_user_chat_id = _qa_lookup_user_chat_id(incoming_chat_id, replied_msg) if isinstance(replied_msg, dict) else None
+    target_user_chat_id = (
+        _qa_lookup_user_chat_id(incoming_chat_id, replied_msg)
+        if isinstance(replied_msg, dict)
+        else None
+    )
     if target_user_chat_id:
         _qa_set_admin_reply_target(incoming_chat_id, None)
     else:
@@ -7740,20 +9171,19 @@ async def qa_admin_telegram_webhook(
     if not target_user_chat_id:
         state = _qa_load_state()
         last_uid = state.get("last_user_chat_id")
-        if qa_token:
-            payload_hint = {
-                "chat_id": incoming_chat_id,
-                "text": "ℹ️ Klik tombol ↩️ Balas Pengguna di bawah (atau klik kanan/geser pesan pengguna lalu pilih Reply) untuk membalas.",
-                "parse_mode": "HTML",
+        hint_payload: dict = {
+            "chat_id": incoming_chat_id,
+            "text": "ℹ️ Klik tombol ↩️ Balas Pengguna di bawah (atau klik kanan/geser pesan pengguna lalu pilih Reply) untuk membalas.",
+            "parse_mode": "HTML",
+        }
+        if last_uid:
+            last_name = _qa_get_user_name(int(last_uid))
+            hint_payload["reply_markup"] = {
+                "inline_keyboard": [[
+                    {"text": f"↩️ Balas {last_name}", "callback_data": f"qa_admin:reply:{int(last_uid)}"}
+                ]]
             }
-            if last_uid:
-                last_name = _qa_get_user_name(int(last_uid))
-                payload_hint["reply_markup"] = {
-                    "inline_keyboard": [[
-                        {"text": f"↩️ Balas {last_name}", "callback_data": f"qa_admin:reply:{int(last_uid)}"}
-                    ]]
-                }
-            _qa_bot_api_json(qa_token, "sendMessage", payload_hint)
+        await _reply_admin(hint_payload)
         return {"ok": True}
 
     reply_btn = {
@@ -7766,10 +9196,13 @@ async def qa_admin_telegram_webhook(
         doc = message.get("document")
         photos = message.get("photo")
         if isinstance(doc, dict) and doc.get("file_id") and qa_token and OMAI_TELEGRAM_BOT_TOKEN:
-            fbytes, fname = _qa_download_tg_file(qa_token, str(doc["file_id"]))
+            fbytes, fname = await asyncio.to_thread(
+                _qa_download_tg_file, qa_token, str(doc["file_id"])
+            )
             orig_name = str(doc.get("file_name") or fname)
             cap = f"📩 Balasan Admin OM.AI:\n\n{html.escape(text)}" if text else "📩 Balasan Admin OM.AI"
-            _qa_send_multipart(
+            await asyncio.to_thread(
+                _qa_send_multipart,
                 OMAI_TELEGRAM_BOT_TOKEN,
                 "sendDocument",
                 target_user_chat_id,
@@ -7781,9 +9214,12 @@ async def qa_admin_telegram_webhook(
             )
         elif isinstance(photos, list) and photos and qa_token and OMAI_TELEGRAM_BOT_TOKEN:
             best = max(photos, key=lambda x: int(x.get("file_size") or 0))
-            fbytes, fname = _qa_download_tg_file(qa_token, str(best["file_id"]))
+            fbytes, fname = await asyncio.to_thread(
+                _qa_download_tg_file, qa_token, str(best["file_id"])
+            )
             cap = f"📩 Balasan Admin OM.AI:\n\n{html.escape(text)}" if text else "📩 Balasan Admin OM.AI"
-            _qa_send_multipart(
+            await asyncio.to_thread(
+                _qa_send_multipart,
                 OMAI_TELEGRAM_BOT_TOKEN,
                 "sendPhoto",
                 target_user_chat_id,
@@ -7804,26 +9240,22 @@ async def qa_admin_telegram_webhook(
                 },
             )
 
-        if qa_token:
-            _qa_bot_api_json(
-                qa_token,
-                "sendMessage",
-                {
-                    "chat_id": incoming_chat_id,
-                    "text": "✅ Balasan terkirim ke pengguna.",
-                    "reply_to_message_id": message.get("message_id"),
-                },
-            )
+        await _reply_admin(
+            {
+                "chat_id": incoming_chat_id,
+                "text": "✅ Balasan terkirim ke pengguna.",
+                "reply_to_message_id": message.get("message_id"),
+            }
+        )
     except Exception as exc:
-        print(f"[qa-bridge] Gagal mengirim balasan Admin ke user {target_user_chat_id}: {exc}", flush=True)
-        if qa_token:
-            _qa_bot_api_json(
-                qa_token,
-                "sendMessage",
-                {
-                    "chat_id": incoming_chat_id,
-                    "text": f"⚠️ Gagal mengirim balasan ke pengguna: {exc}",
-                },
-            )
+        print(
+            f"[qa-bridge] Gagal mengirim balasan Admin ke user {target_user_chat_id}: {type(exc).__name__}",
+            flush=True,
+        )
+        await _reply_admin(
+            {
+                "chat_id": incoming_chat_id,
+                "text": "⚠️ Gagal mengirim balasan ke pengguna. Detail teknis dicatat di log server.",
+            }
+        )
     return {"ok": True}
-

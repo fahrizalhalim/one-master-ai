@@ -48,7 +48,7 @@ def override_get_db():
         db.close()
 
 
-def fake_verify_admin_password(admin, password):
+def fake_verify_admin_password(admin, password, db=None):
     if password != "correct":
         raise HTTPException(
             status_code=401,

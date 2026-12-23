@@ -646,8 +646,8 @@ class TelegramWebhookTests(unittest.TestCase):
             self.assertEqual(first.json().get("status"), "file_menu")
 
             self.db.refresh(conversation)
-            self.assertIn("ISI DOKUMEN LAMA", conversation.pending_file_content or "")
-            self.assertIn("Nama file: lama.pdf", conversation.pending_file_content or "")
+            self.assertIsNone(conversation.pending_file_content)
+            self.assertEqual(conversation.pending_file_id, "FILE_FIRST")
             self.assertEqual(conversation.pending_file_name, "lama.pdf")
 
             second = self.client.post(
@@ -661,9 +661,8 @@ class TelegramWebhookTests(unittest.TestCase):
             self.assertEqual(second.json().get("status"), "file_menu")
 
             self.db.refresh(conversation)
-            self.assertIn("ISI DOKUMEN BARU", conversation.pending_file_content or "")
-            self.assertNotIn("ISI DOKUMEN LAMA", conversation.pending_file_content or "")
-            self.assertIn("Nama file: baru.pdf", conversation.pending_file_content or "")
+            self.assertIsNone(conversation.pending_file_content)
+            self.assertEqual(conversation.pending_file_id, "FILE_SECOND")
             self.assertEqual(conversation.pending_file_name, "baru.pdf")
 
         self.assertEqual(len(sent_texts), 2)

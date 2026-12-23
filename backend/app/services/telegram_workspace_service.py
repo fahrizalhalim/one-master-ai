@@ -4,6 +4,7 @@ Semua operasi dibatasi pada user_id pemilik workspace.
 Tidak mengelola token, webhook, atau akun bot Telegram.
 """
 
+import asyncio
 import os
 import re
 import uuid
@@ -21,6 +22,7 @@ from app.api.routes_files import (
     extract_text,
 )
 from app.services._max_upload_mb import get_user_max_upload_mb
+from app.services import metrics_service as metrics
 from app.services.audio_transcription_service import (
     ALL_AUDIO_EXTENSIONS,
     MEDIA_EXTENSIONS,
@@ -30,7 +32,10 @@ from app.services.audio_transcription_service import (
     TELEGRAM_VIDEO_MAX_BYTES,
     TELEGRAM_VIDEO_MAX_MB,
     VIDEO_EXTENSIONS,
+    TranscriptionPolicyError,
+    check_transcription_rate_limit,
 )
+from app.services.conversion_limits import ConversionBusyError
 
 MAX_TELEGRAM_AUDIO_DOWNLOAD = TELEGRAM_AUDIO_MAX_BYTES
 MAX_TELEGRAM_VIDEO_DOWNLOAD = TELEGRAM_VIDEO_MAX_BYTES
@@ -68,6 +73,7 @@ from app.services.workspace_folders import (
 UPLOAD_DIR = STORAGE_DIR / "uploads"
 GENERATED_DIR = STORAGE_DIR / "generated"
 MAX_TELEGRAM_DOWNLOAD = 5 * 1024 * 1024
+MAX_TELEGRAM_SEND_BYTES = TELEGRAM_PUBLIC_API_MAX_BYTES
 FILE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
@@ -428,6 +434,12 @@ async def upload_telegram_document(
     ):
         raise WorkspaceError("Identitas dokumen Telegram tidak valid.")
 
+    if ext in MEDIA_EXTENSIONS:
+        try:
+            check_transcription_rate_limit(str(user.id), db)
+        except TranscriptionPolicyError as exc:
+            raise WorkspaceError(str(exc)) from exc
+
     api_base = f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}"
     timeout = httpx.Timeout(30.0, connect=10.0)
 
@@ -517,10 +529,31 @@ async def upload_telegram_document(
             created_paths.append(path)
 
             try:
-                extracted = extract_text(path, ext, user_dir=user_dir)
+                extracted = await asyncio.to_thread(extract_text, path, ext, user_dir=user_dir)
+            except (TranscriptionPolicyError, ConversionBusyError):
+                metrics.inc("extraction_failures")
+                raise
             except Exception:
                 # Preview opsional; jangan membatalkan penyimpanan file asli.
+                metrics.inc("extraction_failures")
                 extracted = ""
+
+            if ext in MEDIA_EXTENSIONS and extracted.strip():
+                from app.services.transcription_billing import bill_transcript_text
+
+                try:
+                    bill_transcript_text(
+                        db,
+                        user,
+                        extracted,
+                        reference=f"transcribe-tg:{user.id}:{new_id}",
+                    )
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    extracted = ""
 
             _write_workspace_file_exclusive(
                 user_dir, extract_path, extracted.encode("utf-8")
@@ -538,6 +571,8 @@ async def upload_telegram_document(
                     _unlink_workspace_file(user_dir, created_path, missing_ok=True)
                 except OSError:
                     pass
+            if isinstance(exc, (TranscriptionPolicyError, ConversionBusyError)):
+                raise WorkspaceError(str(exc)) from exc
             raise WorkspaceError(
                 "File gagal disimpan atau tidak dapat diproses."
             ) from exc
@@ -794,6 +829,87 @@ def _optimize_media_for_telegram(
     return opt_bytes, opt_name, opt_mime
 
 
+def _prepare_generated_document_payload(
+    user_id: str,
+    filename_on_disk: str,
+    display_filename: str,
+    mime: str,
+) -> tuple[bytes, str, str]:
+    """Baca dan optimasi dokumen generated di thread terpisah."""
+    import stat
+
+    user_dir = _validated_user_dir(
+        user_id,
+        upload_root=GENERATED_DIR,
+        create=False,
+    )
+    directory_fd = None
+    file_fd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(user_dir, flags | nofollow)
+        file_fd = os.open(
+            filename_on_disk,
+            os.O_RDONLY | nofollow,
+            dir_fd=directory_fd,
+        )
+
+        metadata = os.fstat(file_fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
+            raise WorkspaceError("Hasil dokumen bukan file biasa yang valid.")
+        if metadata.st_size > MAX_TELEGRAM_SEND_BYTES:
+            raise WorkspaceError(
+                "Ukuran dokumen melebihi batas pengiriman Telegram "
+                f"({MAX_TELEGRAM_SEND_BYTES // 1_000_000} MB)."
+            )
+
+        with os.fdopen(file_fd, "rb") as handle:
+            file_fd = None
+            raw_payload = handle.read()
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+    return _optimize_media_for_telegram(
+        raw_payload,
+        display_filename,
+        mime,
+    )
+
+
+def _read_and_optimize_open_file(
+    fd: int,
+    filename: str,
+    mime: str,
+    declared_size: int | None = None,
+) -> tuple[bytes, str, str]:
+    """Baca berkas dari file descriptor lalu optimasi untuk Telegram."""
+    try:
+        if declared_size is not None and declared_size > MAX_TELEGRAM_SEND_BYTES:
+            raise WorkspaceError(
+                "Ukuran file melebihi batas pengiriman Telegram "
+                f"({MAX_TELEGRAM_SEND_BYTES // 1_000_000} MB)."
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_payload = handle.read(MAX_TELEGRAM_SEND_BYTES + 1)
+        if len(raw_payload) > MAX_TELEGRAM_SEND_BYTES:
+            raise WorkspaceError(
+                "Ukuran file melebihi batas pengiriman Telegram "
+                f"({MAX_TELEGRAM_SEND_BYTES // 1_000_000} MB)."
+            )
+        return _optimize_media_for_telegram(raw_payload, filename, mime)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 async def send_generated_document(
     chat_id: int,
     user_id: str,
@@ -815,54 +931,35 @@ async def send_generated_document(
     }:
         raise WorkspaceError("Format dokumen tidak valid.")
 
-    user_dir = _validated_user_dir(
-        user_id,
-        upload_root=GENERATED_DIR,
-        create=False,
-    )
     filename_on_disk = f"{file_id}.{file_format}"
     display_filename = f"{title}.{file_format}"
-    target = user_dir / filename_on_disk
 
-    directory_fd = None
-    file_fd = None
+    mime = {
+        "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc": "application/msword",
+        "txt": "text/plain",
+        "md": "text/markdown",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls": "application/vnd.ms-excel",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ppt": "application/vnd.ms-powerpoint",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "png": "image/png",
+    }[file_format]
+
+    api_url = (
+        f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}/sendDocument"
+    )
 
     try:
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
-        directory_fd = os.open(user_dir, flags | nofollow)
-        file_fd = os.open(filename_on_disk, os.O_RDONLY | nofollow, dir_fd=directory_fd)
-
-        metadata = os.fstat(file_fd)
-        import stat
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
-            raise WorkspaceError("Hasil dokumen bukan file biasa yang valid.")
-
-        mime = {
-            "pdf": "application/pdf",
-            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "doc": "application/msword",
-            "txt": "text/plain",
-            "md": "text/markdown",
-            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "xls": "application/vnd.ms-excel",
-            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            "ppt": "application/vnd.ms-powerpoint",
-            "jpg": "image/jpeg",
-            "jpeg": "image/jpeg",
-            "png": "image/png",
-        }[file_format]
-
-        api_url = (
-            f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}/sendDocument"
-        )
-
-        with os.fdopen(file_fd, "rb") as handle:
-            file_fd = None
-            raw_payload = handle.read()
-
-        opt_payload, opt_display_name, opt_mime = _optimize_media_for_telegram(
-            raw_payload, display_filename, mime
+        opt_payload, opt_display_name, opt_mime = await asyncio.to_thread(
+            _prepare_generated_document_payload,
+            user_id,
+            filename_on_disk,
+            display_filename,
+            mime,
         )
         async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(
@@ -891,11 +988,6 @@ async def send_generated_document(
         return None
     except OSError as exc:
         raise WorkspaceError("File hasil AI tidak dapat dibuka dengan aman.") from exc
-    finally:
-        if file_fd is not None:
-            os.close(file_fd)
-        if directory_fd is not None:
-            os.close(directory_fd)
 
 
 async def send_user_file(
@@ -907,7 +999,9 @@ async def send_user_file(
     if not OMAI_TELEGRAM_BOT_TOKEN:
         raise WorkspaceError("Konfigurasi bot pusat belum tersedia.")
 
-    fd, filename, extension, _size = open_file_for_download(user_id, file_id)
+    fd, filename, extension, declared_size = await asyncio.to_thread(
+        open_file_for_download, user_id, file_id
+    )
 
     mime = {
         ".pdf": "application/pdf",
@@ -927,11 +1021,14 @@ async def send_user_file(
     api_url = f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}/sendDocument"
 
     try:
-        with os.fdopen(fd, "rb") as handle:
-            raw_payload = handle.read()
-
-        opt_payload, opt_filename, opt_mime = _optimize_media_for_telegram(
-            raw_payload, filename, mime
+        read_fd = fd
+        fd = -1
+        opt_payload, opt_filename, opt_mime = await asyncio.to_thread(
+            _read_and_optimize_open_file,
+            read_fd,
+            filename,
+            mime,
+            declared_size,
         )
         async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(
@@ -957,6 +1054,13 @@ async def send_user_file(
 
     except httpx.RequestError:
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 
 async def send_user_image_preview(
     chat_id: int,
@@ -967,7 +1071,9 @@ async def send_user_image_preview(
     if not OMAI_TELEGRAM_BOT_TOKEN:
         raise WorkspaceError("Konfigurasi bot pusat belum tersedia.")
 
-    fd, filename, extension, _size = open_file_for_download(user_id, file_id)
+    fd, filename, extension, declared_size = await asyncio.to_thread(
+        open_file_for_download, user_id, file_id
+    )
 
     mime = {
         ".jpg": "image/jpeg",
@@ -982,11 +1088,14 @@ async def send_user_image_preview(
     api_url = f"https://api.telegram.org/bot{OMAI_TELEGRAM_BOT_TOKEN}/sendPhoto"
 
     try:
-        with os.fdopen(fd, "rb") as handle:
-            raw_payload = handle.read()
-
-        opt_payload, opt_filename, opt_mime = _optimize_media_for_telegram(
-            raw_payload, filename, mime
+        read_fd = fd
+        fd = -1
+        opt_payload, opt_filename, opt_mime = await asyncio.to_thread(
+            _read_and_optimize_open_file,
+            read_fd,
+            filename,
+            mime,
+            declared_size,
         )
         async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(
@@ -1012,3 +1121,9 @@ async def send_user_image_preview(
 
     except httpx.RequestError:
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass

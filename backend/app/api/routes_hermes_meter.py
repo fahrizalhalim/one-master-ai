@@ -2,9 +2,10 @@ import os
 import secrets
 import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
+from app.core.config import HERMES_ADMIN_USER_ID
 from app.models.database import get_db
 from app.models.sumopod_model_quota import SumopodModelQuota
 from app.models.subscription import TokenTransaction, TokenWallet
@@ -13,8 +14,6 @@ from app.models.user import User
 from app.services.token_service import _get_wallet, _lock_user, utc_now
 
 router = APIRouter(prefix="/api/v1/admin/internal", tags=["hermes-meter"])
-
-ADMIN_USER_ID = "875d034a-6917-4849-b049-1a98cf26789b"
 
 
 class HermesTokenUsagePayload(BaseModel):
@@ -26,6 +25,17 @@ class HermesTokenUsagePayload(BaseModel):
     completion_tokens: int = Field(default=0, ge=0)
     total_tokens: int = Field(..., ge=1)
     skill: str = Field(default="hermes-admin", max_length=60)
+
+    @model_validator(mode="after")
+    def _validate_token_consistency(self):
+        parts = int(self.prompt_tokens) + int(self.completion_tokens)
+        if parts > 0 and parts != int(self.total_tokens):
+            raise ValueError(
+                "total_tokens harus sama dengan prompt_tokens + completion_tokens."
+            )
+        if parts == 0 and int(self.total_tokens) <= 0:
+            raise ValueError("total_tokens harus lebih besar dari 0.")
+        return self
 
 
 def _expected_secret() -> str:
@@ -57,14 +67,14 @@ def record_hermes_admin_usage(
     existing_tx = (
         db.query(TokenTransaction)
         .filter(
-            TokenTransaction.user_id == ADMIN_USER_ID,
+            TokenTransaction.user_id == HERMES_ADMIN_USER_ID,
             TokenTransaction.reference == payload.reference,
             TokenTransaction.transaction_type == "usage",
         )
         .first()
     )
     if existing_tx is not None:
-        wallet = db.query(TokenWallet).filter(TokenWallet.user_id == ADMIN_USER_ID).first()
+        wallet = db.query(TokenWallet).filter(TokenWallet.user_id == HERMES_ADMIN_USER_ID).first()
         return {
             "ok": True,
             "idempotent": True,
@@ -73,25 +83,28 @@ def record_hermes_admin_usage(
         }
 
     try:
-        user: User | None = _lock_user(db, ADMIN_USER_ID)
+        user: User | None = _lock_user(db, HERMES_ADMIN_USER_ID)
         if user is None:
             raise HTTPException(status_code=404, detail="Akun admin OM.AI tidak ditemukan.")
 
-        wallet = _get_wallet(db, ADMIN_USER_ID)
+        wallet = _get_wallet(db, HERMES_ADMIN_USER_ID)
         now = utc_now()
 
         # Admin tetap melewati batas harian & blokir saldo, namun saldo dompet tetap dipotong.
         wallet.topup_balance = int(wallet.topup_balance) - int(payload.total_tokens)
         wallet.updated_at = now
 
-        model_quota = db.get(SumopodModelQuota, "claude-haiku-5-5") or db.get(SumopodModelQuota, (payload.model or "").strip())
+        model_name = (payload.model or "").strip() or "claude-haiku-5-5"
+        model_quota = db.get(SumopodModelQuota, model_name) or db.get(
+            SumopodModelQuota, "claude-haiku-5-5"
+        )
         if model_quota is not None:
             model_quota.initial_balance = int(model_quota.initial_balance or 0) - int(payload.total_tokens)
             model_quota.updated_at = now
 
         db.add(
             TokenUsage(
-                user_id=ADMIN_USER_ID,
+                user_id=HERMES_ADMIN_USER_ID,
                 skill=payload.skill,
                 prompt_tokens=int(payload.prompt_tokens),
                 completion_tokens=int(payload.completion_tokens),
@@ -106,7 +119,7 @@ def record_hermes_admin_usage(
         db.add(
             TokenTransaction(
                 id=str(uuid.uuid4()),
-                user_id=ADMIN_USER_ID,
+                user_id=HERMES_ADMIN_USER_ID,
                 transaction_type="usage",
                 amount=-int(payload.total_tokens),
                 balance_after=int(wallet.topup_balance),

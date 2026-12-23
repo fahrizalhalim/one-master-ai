@@ -1,5 +1,6 @@
 """Layanan pemantauan dan pemulihan otomatis antrean Telegram Pusat."""
 
+import asyncio
 import fcntl
 import json
 import logging
@@ -20,8 +21,10 @@ from app.core.config import OMAI_TELEGRAM_BOT_TOKEN
 from app.models.conversation import Conversation, Message
 from app.models.database import SessionLocal
 from app.models.sumopod_model_quota import SumopodModelQuota
+from app.models.telegram_account import TelegramAccount
 from app.models.telegram_central_link import TelegramCentralLink
 from app.models.telegram_central_update import TelegramCentralUpdate
+from app.models.telegram_update import TelegramUpdate
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
 from app.models.token_usage import TokenUsage
@@ -129,19 +132,30 @@ def _send_superadmin_telegram_alert(chat_ids: list[int], text: str) -> bool:
                         sent_any = True
                     else:
                         logger.warning(
-                            "@OMAI_Notif_Bot gagal mengirim alert ke admin %s (HTTP %s: %s)",
+                            "@OMAI_Notif_Bot gagal mengirim alert ke admin %s (HTTP %s)",
                             cid,
                             resp.status_code,
-                            data.get("description") or resp.text[:150],
                         )
                 except Exception as exc:
-                    logger.warning("@OMAI_Notif_Bot gagal kirim alert ke admin %s: %s", cid, exc)
+                    logger.warning(
+                        "@OMAI_Notif_Bot gagal kirim alert ke admin %s: %s",
+                        cid,
+                        type(exc).__name__,
+                    )
     except Exception as exc:
-        logger.warning("Koneksi HTTP @OMAI_Notif_Bot gagal: %s", exc)
+        logger.warning(
+            "Koneksi HTTP @OMAI_Notif_Bot gagal: %s",
+            type(exc).__name__,
+        )
     return sent_any
 
 
-def _check_and_notify_sumopod_quota(db, admin_chat_ids: list[int], state: dict, now: datetime) -> int:
+async def _check_and_notify_sumopod_quota(
+    db,
+    admin_chat_ids: list[int],
+    state: dict,
+    now: datetime,
+) -> int:
     if not admin_chat_ids:
         return 0
     try:
@@ -164,7 +178,7 @@ def _check_and_notify_sumopod_quota(db, admin_chat_ids: list[int], state: dict, 
         latest_usd = float(q.latest_key_spend_usd or 0.0)
 
         reasons: list[str] = []
-        if cal_usd > 0 or base_usd > 0:
+        if cal_usd > 0:
             spent_usd = max(0.0, latest_usd - base_usd)
             rem_usd = round(cal_usd - spent_usd, 4)
             if rem_usd <= low_usd:
@@ -202,11 +216,165 @@ def _check_and_notify_sumopod_quota(db, admin_chat_ids: list[int], state: dict, 
             + "\n".join(f"• {r}" for r in reasons)
             + "\n\nSegera isi ulang atau kalibrasi ulang meteran di panel /admin."
         )
-        if _send_superadmin_telegram_alert(admin_chat_ids, msg):
+        if await asyncio.to_thread(_send_superadmin_telegram_alert, admin_chat_ids, msg):
             sumopod_alerts[q.model_name] = now.isoformat()
             alerts_sent += 1
 
     return alerts_sent
+
+
+async def _run_per_account_update_monitor(
+    summary: dict,
+    now: datetime,
+) -> None:
+    """Pulihkan antrean TelegramUpdate milik bot per akun (reply_pending/processing)."""
+    from app.api.routes_telegram import (
+        _deliver_saved_telegram_reply,
+        decrypt_bot_token,
+    )
+
+    min_age_cutoff = now - timedelta(minutes=2)
+    stale_processing_cutoff = now - timedelta(minutes=10)
+
+    db = SessionLocal()
+    try:
+        candidates = (
+            db.query(TelegramUpdate.id)
+            .filter(
+                TelegramUpdate.status.in_(("reply_pending", "processing")),
+                TelegramUpdate.created_at <= min_age_cutoff,
+            )
+            .order_by(
+                func.coalesce(
+                    TelegramUpdate.updated_at,
+                    TelegramUpdate.created_at,
+                ).asc(),
+                TelegramUpdate.created_at.asc(),
+            )
+            .limit(50)
+            .all()
+        )
+        update_ids = [row[0] for row in candidates]
+    finally:
+        db.close()
+
+    for update_id in update_ids:
+        db = SessionLocal()
+        try:
+            update = (
+                db.query(TelegramUpdate)
+                .filter(TelegramUpdate.id == update_id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if update is None or update.status in ("completed", "failed"):
+                continue
+
+            account = db.get(TelegramAccount, update.account_id)
+            if account is None or account.status != "active":
+                update.updated_at = now
+                db.commit()
+                continue
+
+            if update.status == "reply_pending":
+                if not update.assistant_message_id:
+                    update.status = "needs_review"
+                    update.error_code = "reply_pending_without_message"
+                    update.updated_at = now
+                    db.commit()
+                    continue
+                owner_chat_id = account.telegram_owner_id
+                if (
+                    not isinstance(owner_chat_id, int)
+                    or isinstance(owner_chat_id, bool)
+                    or owner_chat_id <= 0
+                ):
+                    update.updated_at = now
+                    db.commit()
+                    continue
+                try:
+                    token = decrypt_bot_token(account)
+                except Exception:
+                    update.updated_at = now
+                    db.commit()
+                    continue
+                delivered = await _deliver_saved_telegram_reply(
+                    db,
+                    account,
+                    update,
+                    owner_chat_id,
+                    token,
+                )
+                if delivered:
+                    summary["user_retried_ok"] += 1
+                    continue
+                summary["user_retried_failed"] += 1
+                if update.status == "reply_pending":
+                    update.updated_at = now
+                    db.commit()
+                continue
+
+            # status == "processing"
+            if update.assistant_message_id:
+                owner_chat_id = account.telegram_owner_id
+                if (
+                    not isinstance(owner_chat_id, int)
+                    or isinstance(owner_chat_id, bool)
+                    or owner_chat_id <= 0
+                ):
+                    update.updated_at = now
+                    db.commit()
+                    continue
+                try:
+                    token = decrypt_bot_token(account)
+                except Exception:
+                    update.updated_at = now
+                    db.commit()
+                    continue
+                update.status = "reply_pending"
+                update.error_code = "auto_delivery_in_progress"
+                db.commit()
+                delivered = await _deliver_saved_telegram_reply(
+                    db,
+                    account,
+                    update,
+                    owner_chat_id,
+                    token,
+                )
+                if delivered:
+                    summary["user_retried_ok"] += 1
+                else:
+                    summary["user_retried_failed"] += 1
+                    if update.status == "reply_pending":
+                        update.updated_at = now
+                        db.commit()
+                continue
+
+            if update.created_at <= stale_processing_cutoff:
+                if update.reservation_id:
+                    update.status = "needs_review"
+                    update.error_code = "stale_processing_reservation_exists"
+                    update.completed_at = None
+                else:
+                    update.status = "failed"
+                    update.error_code = "auto_closed_stale_processing_user_bot"
+                    update.completed_at = now
+                update.updated_at = now
+                db.commit()
+                summary["user_auto_closed"] += 1
+                continue
+
+            update.updated_at = now
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Gagal memproses auto-monitoring TelegramUpdate id=%s",
+                update_id,
+            )
+        finally:
+            db.close()
 
 
 async def run_telegram_monitor_cycle() -> dict:
@@ -217,6 +385,10 @@ async def run_telegram_monitor_cycle() -> dict:
         "auto_closed": 0,
         "skipped_anomaly": 0,
         "admin_alerts_sent": 0,
+        "user_retried_ok": 0,
+        "user_retried_failed": 0,
+        "user_auto_closed": 0,
+        "followup_jobs_recovered": 0,
     }
 
     with _global_monitor_lock() as acquired:
@@ -239,8 +411,14 @@ async def run_telegram_monitor_cycle() -> dict:
                     ),
                     TelegramCentralUpdate.created_at <= min_age_cutoff,
                 )
-                .order_by(TelegramCentralUpdate.created_at.asc())
-                .limit(25)
+                .order_by(
+                    func.coalesce(
+                        TelegramCentralUpdate.updated_at,
+                        TelegramCentralUpdate.created_at,
+                    ).asc(),
+                    TelegramCentralUpdate.created_at.asc(),
+                )
+                .limit(50)
                 .all()
             )
             update_ids = [row[0] for row in candidates]
@@ -363,19 +541,35 @@ async def run_telegram_monitor_cycle() -> dict:
                 if (
                     update.status == "processing"
                     and update.created_at <= stale_processing_cutoff
-                    and result is None
-                    and (
+                ):
+                    if result is None and (
                         reservation is None
                         or (
                             reservation.status == "cancelled"
                             and (reservation.actual_tokens or 0) == 0
                         )
+                    ):
+                        update.status = "failed"
+                        update.error_code = "auto_closed_stale_processing"
+                        update.updated_at = now
+                        db.commit()
+                        summary["auto_closed"] += 1
+                        continue
+
+                    # Reservasi sudah settled/ada bukti tetapi pengiriman belum
+                    # terverifikasi: pindahkan ke needs_review agar tidak
+                    # menahan antrean processing sekaligus tetap dapat diaudit.
+                    update.status = "needs_review"
+                    update.error_code = (
+                        "processing_with_settled_reservation"
+                        if reservation is not None
+                        and reservation.status == "completed"
+                        else "stale_processing_requires_review"
                     )
-                ):
-                    update.status = "failed"
-                    update.error_code = "auto_closed_stale_processing"
+                    update.completed_at = None
+                    update.updated_at = now
                     db.commit()
-                    summary["auto_closed"] += 1
+                    summary["skipped_anomaly"] += 1
                     continue
 
                 # 3.5. Auto-close anomali yang telah menunggu > 24 jam tanpa solusi
@@ -385,12 +579,15 @@ async def run_telegram_monitor_cycle() -> dict:
                 ):
                     update.status = "failed"
                     update.error_code = "auto_closed_stale_anomaly"
+                    update.updated_at = now
                     db.commit()
                     summary["auto_closed"] += 1
                     continue
 
                 # 4. Kumpulkan kasus anomali untuk notifikasi ke Telegram SuperAdmin
                 summary["skipped_anomaly"] += 1
+                update.updated_at = now
+                db.commit()
                 user_obj = db.get(User, update.user_id) if update.user_id else None
                 anomaly_items.append(
                     {
@@ -445,12 +642,16 @@ async def run_telegram_monitor_cycle() -> dict:
                         f"  Status: {it['status']} | Error: {it['error_code']}"
                     )
                 lines.append("\nPeriksa atau tutup kasus melalui panel /admin → Telegram Pusat.")
-                if _send_superadmin_telegram_alert(admin_chat_ids, "\n".join(lines)):
+                if await asyncio.to_thread(
+                    _send_superadmin_telegram_alert,
+                    admin_chat_ids,
+                    "\n".join(lines),
+                ):
                     for it in fresh_anomalies:
                         notified_updates[str(it["update_id"])] = now.isoformat()
                     summary["admin_alerts_sent"] += len(fresh_anomalies)
 
-            summary["admin_alerts_sent"] += _check_and_notify_sumopod_quota(
+            summary["admin_alerts_sent"] += await _check_and_notify_sumopod_quota(
                 db, admin_chat_ids, state, now
             )
             _save_alert_state(state)
@@ -458,5 +659,14 @@ async def run_telegram_monitor_cycle() -> dict:
             logger.exception("Gagal mengevaluasi alert SuperAdmin Telegram")
         finally:
             db.close()
+
+        await _run_per_account_update_monitor(summary, now)
+
+        try:
+            from app.api.routes_telegram_central import _recover_stale_followup_jobs
+
+            summary["followup_jobs_recovered"] = await _recover_stale_followup_jobs(now)
+        except Exception:
+            logger.exception("Gagal memulihkan job tindak lanjut Telegram Pusat")
 
     return summary

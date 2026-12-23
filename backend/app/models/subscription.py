@@ -110,6 +110,11 @@ class TokenTransaction(Base):
             unique=True,
             postgresql_where=text("reservation_id IS NOT NULL"),
         ),
+        Index(
+            "ix_token_transactions_deleted_at_created_at",
+            "deleted_at",
+            "created_at",
+        ),
     )
 
     id: Mapped[str] = mapped_column(
@@ -129,4 +134,7 @@ class TokenTransaction(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now()
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
     )

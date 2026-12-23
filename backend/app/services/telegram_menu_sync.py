@@ -51,6 +51,13 @@ NOTIF_BOT_COMMANDS = [
 ]
 
 
+def _safe_tg_error(exc: Exception, method: str) -> str:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return f"Telegram {method} gagal (HTTP {code})"
+    return f"Telegram {method} gagal ({type(exc).__name__})"
+
+
 def _tg_post(token: str, method: str, payload: dict) -> dict:
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/{method}",
@@ -58,8 +65,13 @@ def _tg_post(token: str, method: str, payload: dict) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        # Exception urllib dapat memuat URL lengkap berisi token bot;
+        # jangan pernah teruskan pesan mentah ke log atau ringkasan.
+        raise RuntimeError(_safe_tg_error(exc, method)) from None
 
 
 def sync_telegram_bot_menus() -> dict:
@@ -78,8 +90,9 @@ def sync_telegram_bot_menus() -> dict:
             )
             summary["user_bot"] = "updated"
         except Exception as exc:
-            logger.warning("Gagal memperbarui menu default Bot User: %s", exc)
-            summary["user_bot"] = f"error:{exc}"
+            safe = _safe_tg_error(exc, "setMyCommands")
+            logger.warning("Gagal memperbarui menu default Bot User: %s", safe)
+            summary["user_bot"] = f"error:{safe}"
 
         # Berikan menu lengkap (User + Admin) khusus untuk chat_id milik akun role=admin
         db = SessionLocal()
@@ -137,8 +150,9 @@ def sync_telegram_bot_menus() -> dict:
                         pass
             summary["admin_bot"] = "updated"
         except Exception as exc:
-            logger.warning("Gagal memperbarui menu Bot Admin: %s", exc)
-            summary["admin_bot"] = f"error:{exc}"
+            safe = _safe_tg_error(exc, "setMyCommands")
+            logger.warning("Gagal memperbarui menu Bot Admin: %s", safe)
+            summary["admin_bot"] = f"error:{safe}"
 
     # Sinkronisasi menu Bot Notifikasi (@OMAI_Notif_Bot) — hanya perintah notifikasi.
     notif_token = os.getenv("NOTIF_TELEGRAM_BOT_TOKEN", "").strip()
@@ -166,7 +180,8 @@ def sync_telegram_bot_menus() -> dict:
                         pass
             summary["notif_bot"] = "updated"
         except Exception as exc:
-            logger.warning("Gagal memperbarui menu Bot Notifikasi: %s", exc)
-            summary["notif_bot"] = f"error:{exc}"
+            safe = _safe_tg_error(exc, "setMyCommands")
+            logger.warning("Gagal memperbarui menu Bot Notifikasi: %s", safe)
+            summary["notif_bot"] = f"error:{safe}"
 
     return summary

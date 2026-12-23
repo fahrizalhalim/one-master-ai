@@ -863,6 +863,23 @@ def build_admin_monitoring_overview(db: Session) -> dict[str, Any]:
         or 0
     )
 
+    try:
+        from app.services.meter_reconciliation_service import (
+            load_last_reconciliation_report,
+            reconcile_meters,
+        )
+        reconciliation = reconcile_meters(db)
+        reconciliation["last_scheduled"] = load_last_reconciliation_report()
+    except Exception as exc:
+        reconciliation = {"status": "error", "error": str(exc)[:200]}
+
+    try:
+        from app.services import metrics_service as metrics
+
+        runtime_metrics = metrics.snapshot()
+    except Exception:
+        runtime_metrics = {}
+
     return {
         "generated_at_wit": datetime.now(WIT).strftime("%d-%m-%Y %H:%M:%S WIT"),
         "total_users": total_users,
@@ -910,4 +927,6 @@ def build_admin_monitoring_overview(db: Session) -> dict[str, Any]:
             "approved_topups_30d_idr": int(rev_30d_row[1] or 0) if rev_30d_row else 0,
             "approved_topups_30d_tokens": int(rev_30d_row[2] or 0) if rev_30d_row else 0,
         },
+        "reconciliation": reconciliation,
+        "runtime_metrics": runtime_metrics,
     }

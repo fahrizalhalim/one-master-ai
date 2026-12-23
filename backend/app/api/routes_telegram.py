@@ -77,9 +77,12 @@ from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
     complete_reservation,
+    record_direct_usage,
     utc_now,
 )
 from app.services.token_counter import estimate_image_tokens, estimate_tokens
+from app.services.audio_transcription_service import TranscriptionPolicyError
+from app.services.conversion_limits import ConversionBusyError
 
 
 router = APIRouter(prefix="/api/v1/telegram", tags=["telegram"])
@@ -118,52 +121,69 @@ TELEGRAM_RATE_LIMIT_WINDOW_SECONDS = 60
 
 
 def _check_telegram_rate_limit(db: Session, chat_id: int) -> str | None:
-    """Periksa rate limit pesan AI per chat_id.
+    """Periksa rate limit pesan AI per chat_id secara atomik.
 
     Mengembalikan pesan penolakan bila melebihi batas, None bila masih
-    diizinkan. Baris diperbarui (count + window_start) untuk setiap
-    pemeriksaan yang lolos.
+    diizinkan. Baris dikunci dengan SELECT ... FOR UPDATE; bila dua
+    permintaan pertama membuat baris baru bersamaan, pihak yang kalah
+    mengulang dengan baris yang sudah terkunci.
     """
     now = utc_now()
-    row = db.get(TelegramRateLimit, chat_id)
-
-    if row is None:
-        row = TelegramRateLimit(
-            chat_id=chat_id,
-            count=1,
-            window_start=now,
-            updated_at=now,
+    for _ in range(3):
+        row = (
+            db.query(TelegramRateLimit)
+            .filter(TelegramRateLimit.chat_id == chat_id)
+            .with_for_update()
+            .first()
         )
-        db.add(row)
-        db.commit()
-        return None
 
-    # Reset jendela bila sudah lewat batas waktu.
-    if (
-        row.window_start is None
-        or (now - row.window_start).total_seconds()
-        > TELEGRAM_RATE_LIMIT_WINDOW_SECONDS
-    ):
-        row.count = 1
-        row.window_start = now
+        if row is None:
+            row = TelegramRateLimit(
+                chat_id=chat_id,
+                count=1,
+                window_start=now,
+                updated_at=now,
+            )
+            db.add(row)
+            try:
+                db.commit()
+                return None
+            except IntegrityError:
+                db.rollback()
+                continue
+
+        # Reset jendela bila sudah lewat batas waktu.
+        if (
+            row.window_start is None
+            or (now - row.window_start).total_seconds()
+            > TELEGRAM_RATE_LIMIT_WINDOW_SECONDS
+        ):
+            row.count = 1
+            row.window_start = now
+            row.updated_at = now
+            db.commit()
+            return None
+
+        if row.count >= TELEGRAM_RATE_LIMIT_MAX:
+            sisa = int(
+                TELEGRAM_RATE_LIMIT_WINDOW_SECONDS
+                - (now - row.window_start).total_seconds()
+            )
+            db.rollback()
+            return (
+                f"Terlalu banyak permintaan AI. Silakan tunggu sekitar "
+                f"{max(1, sisa)} detik sebelum mencoba lagi."
+            )
+
+        row.count += 1
         row.updated_at = now
         db.commit()
         return None
 
-    if row.count >= TELEGRAM_RATE_LIMIT_MAX:
-        sisa = int(
-            TELEGRAM_RATE_LIMIT_WINDOW_SECONDS
-            - (now - row.window_start).total_seconds()
-        )
-        return (
-            f"Terlalu banyak permintaan AI. Silakan tunggu sekitar "
-            f"{max(1, sisa)} detik sebelum mencoba lagi."
-        )
-
-    row.count += 1
-    row.updated_at = now
-    db.commit()
-    return None
+    return (
+        "Sistem sedang sibuk memeriksa batas permintaan. "
+        "Silakan coba lagi beberapa saat lagi."
+    )
 
 
 def _extract_media(message: dict) -> dict | None:
@@ -233,12 +253,14 @@ async def _download_telegram_document(
     # Batas ukuran: audio & video terpisah, non-media mengikuti paket langganan
     from app.services.audio_transcription_service import (
         ALL_AUDIO_EXTENSIONS,
+        MEDIA_EXTENSIONS,
         TELEGRAM_AUDIO_MAX_BYTES,
         TELEGRAM_AUDIO_MAX_MB,
         TELEGRAM_PUBLIC_API_MAX_BYTES,
         TELEGRAM_VIDEO_MAX_BYTES,
         TELEGRAM_VIDEO_MAX_MB,
         VIDEO_EXTENSIONS,
+        check_transcription_rate_limit,
     )
     if ext in VIDEO_EXTENSIONS:
         effective_max = TELEGRAM_VIDEO_MAX_BYTES
@@ -255,6 +277,9 @@ async def _download_telegram_document(
         raise ValueError(f"Ukuran dokumen maksimal {effective_mb} MB.")
 
     _check_telegram_ext(ext)
+
+    if ext in MEDIA_EXTENSIONS:
+        check_transcription_rate_limit(str(user_id), db)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         meta_response = await client.post(
@@ -369,11 +394,45 @@ async def _download_telegram_document(
 
         try:
             stage_original.write_bytes(content)
-            extracted = (
-                extract_text(stage_original, ext)
-                if ext in TEXT_EXTRACT_EXT
-                else ""
-            )
+
+            if ext in TEXT_EXTRACT_EXT or ext in MEDIA_EXTENSIONS:
+                try:
+                    extracted = await asyncio.to_thread(
+                        extract_text, stage_original, ext
+                    )
+                except (TranscriptionPolicyError, ConversionBusyError):
+                    from app.services import metrics_service as metrics
+
+                    metrics.inc("extraction_failures")
+                    raise
+                except Exception:
+                    from app.services import metrics_service as metrics
+
+                    metrics.inc("extraction_failures")
+                    extracted = ""
+            else:
+                extracted = ""
+
+            if ext in MEDIA_EXTENSIONS and extracted.strip():
+                from app.services.transcription_billing import bill_transcript_text
+
+                bill_user = db.get(User, user_id)
+                if bill_user is not None:
+                    try:
+                        bill_transcript_text(
+                            db,
+                            bill_user,
+                            extracted,
+                            reference=(
+                                f"transcribe-tg:{user_id}:{target_id}:{local_id}"
+                            ),
+                        )
+                    except Exception:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                        extracted = ""
             stage_extract.write_text(extracted, encoding="utf-8")
             stage_name.write_text(original_name, encoding="utf-8")
 
@@ -430,6 +489,9 @@ async def _download_telegram_document(
                     "Backup yang gagal dipulihkan tetap disimpan; "
                     "perlu pemeriksaan administrator."
                 ) from original_error
+
+            if isinstance(original_error, (TranscriptionPolicyError, ConversionBusyError)):
+                raise original_error
 
             raise ValueError(
                 "File gagal disimpan atau diperbarui. "
@@ -1129,6 +1191,20 @@ async def _deliver_saved_telegram_reply(
     if account.status != "active":
         return False
 
+    locked_update = (
+        db.query(TelegramUpdate)
+        .filter(TelegramUpdate.id == update.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if locked_update is None:
+        return False
+    update = locked_update
+
+    if update.status == "completed":
+        return True
+
     if not update.assistant_message_id:
         return False
 
@@ -1280,8 +1356,7 @@ async def _deliver_saved_telegram_reply(
     return True
 
 
-@router.post("/webhook/{account_id}")
-async def telegram_webhook(
+async def _telegram_webhook_impl(
     account_id: str,
     request: Request,
     x_telegram_bot_api_secret_token: str | None = Header(
@@ -1482,6 +1557,17 @@ async def telegram_webhook(
                 )
             except HTTPException:
                 pass
+        elif code:
+            try:
+                token = decrypt_bot_token(account)
+                await _send_telegram_message_checked(
+                    token,
+                    sender_id,
+                    "Kode tautan tidak valid atau sudah kedaluwarsa. "
+                    "Minta tautan pengaitan baru kepada admin, lalu kirim ulang /start KODE.",
+                )
+            except HTTPException:
+                pass
 
         return {"ok": True, "linked": linked}
 
@@ -1524,6 +1610,18 @@ async def telegram_webhook(
         db.commit()
         return {"ok": True, "command": "help", "sent": sent}
 
+    # Semua pesan AI dan data akun hanya boleh berasal dari pemilik bot aktif.
+    if (
+        account.status != "active"
+        or account.telegram_owner_id is None
+        or sender_id != account.telegram_owner_id
+    ):
+        update.status = "completed"
+        update.completed_at = now
+        update.error_code = "unauthorized_sender_or_inactive_bot"
+        db.commit()
+        return {"ok": True, "ignored": True}
+
     if command == "/saldo":
         token = decrypt_bot_token(account)
         user = db.get(User, account.user_id)
@@ -1565,18 +1663,6 @@ async def telegram_webhook(
         db.commit()
         return {"ok": True, "command": "saldo", "sent": True}
 
-    # Semua pesan AI hanya boleh berasal dari pemilik bot.
-    if (
-        account.status != "active"
-        or account.telegram_owner_id is None
-        or sender_id != account.telegram_owner_id
-    ):
-        update.status = "completed"
-        update.completed_at = now
-        update.error_code = "unauthorized_sender_or_inactive_bot"
-        db.commit()
-        return {"ok": True, "ignored": True}
-
     user = db.get(User, account.user_id)
 
     if user is None or not user.is_active or user.status != "active":
@@ -1595,24 +1681,24 @@ async def telegram_webhook(
 
     # Perintah pengelolaan file tidak menggunakan AI atau token.
     if command == "/files":
-        user_dir = _user_dir(user.id)
         entries = []
+        with user_storage_lock(user.id):
+            user_dir = _user_dir(user.id)
+            for path in sorted(user_dir.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
+                if not path.is_file():
+                    continue
+                if not path.stem.isalnum():
+                    continue
 
-        for path in sorted(user_dir.iterdir(), key=lambda item: item.stat().st_mtime, reverse=True):
-            if not path.is_file():
-                continue
-            if not path.stem.isalnum():
-                continue
-
-            name_path = user_dir / f"{path.stem}.name.txt"
-            original_name = (
-                name_path.read_text(encoding="utf-8", errors="ignore").strip()
-                if name_path.is_file()
-                else path.name
-            )
-            entries.append(
-                f"ID: {path.stem}\nNama: {original_name[:120]}\nUkuran: {path.stat().st_size} byte"
-            )
+                name_path = user_dir / f"{path.stem}.name.txt"
+                original_name = (
+                    name_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    if name_path.is_file()
+                    else path.name
+                )
+                entries.append(
+                    f"ID: {path.stem}\nNama: {original_name[:120]}\nUkuran: {path.stat().st_size} byte"
+                )
 
         if entries:
             reply = "FILE ANDA (maksimal 20 terbaru):\n\n" + "\n\n".join(entries[:20])
@@ -1764,7 +1850,12 @@ async def telegram_webhook(
                 db=db,
                 replace_file_id=file_id,
             )
-        except (ValueError, httpx.RequestError) as exc:
+        except (
+            ValueError,
+            httpx.RequestError,
+            TranscriptionPolicyError,
+            ConversionBusyError,
+        ) as exc:
             update.status = "failed"
             update.error_code = "telegram_document_download_failed"
             update.completed_at = datetime.utcnow()
@@ -1774,9 +1865,32 @@ async def telegram_webhook(
                 chat_id,
                 (
                     str(exc)
-                    if isinstance(exc, ValueError)
+                    if isinstance(
+                        exc,
+                        (
+                            ValueError,
+                            TranscriptionPolicyError,
+                            ConversionBusyError,
+                        ),
+                    )
                     else "File gagal diunduh dari Telegram. Silakan coba lagi."
                 ),
+            )
+            return {"ok": True, "status": "update_failed"}
+        except Exception as exc:
+            update.status = "failed"
+            update.error_code = "telegram_update_processing_failed"
+            update.completed_at = datetime.utcnow()
+            db.commit()
+            print(
+                f"[telegram] /update error: {type(exc).__name__}",
+                flush=True,
+            )
+            await _send_telegram_message_checked(
+                token,
+                chat_id,
+                "Pembaruan file gagal diproses. File lama tidak diubah. "
+                "Silakan coba lagi atau hubungi admin.",
             )
             return {"ok": True, "status": "update_failed"}
 
@@ -1809,7 +1923,7 @@ async def telegram_webhook(
                     db=db,
                 )
             )
-        except (ValueError, httpx.RequestError) as exc:
+        except (ValueError, httpx.RequestError, TranscriptionPolicyError, ConversionBusyError) as exc:
             update.status = "failed"
             update.error_code = "telegram_document_download_failed"
             update.completed_at = datetime.utcnow()
@@ -1819,7 +1933,7 @@ async def telegram_webhook(
                 chat_id,
                 (
                     str(exc)
-                    if isinstance(exc, ValueError)
+                    if isinstance(exc, (ValueError, TranscriptionPolicyError, ConversionBusyError))
                     else "File gagal diunduh dari Telegram. Silakan coba lagi."
                 ),
             )
@@ -1850,7 +1964,9 @@ async def telegram_webhook(
             try:
                 from app.services.video_frames_service import get_workspace_video_frames
 
-                _video_frames = get_workspace_video_frames(str(user.id), file_id)
+                _video_frames = await asyncio.to_thread(
+                    get_workspace_video_frames, str(user.id), file_id
+                )
             except Exception:
                 _video_frames = []
             if _video_frames:
@@ -1946,8 +2062,12 @@ async def telegram_webhook(
         conv.updated_at = datetime.utcnow()
         db.commit()
         token = decrypt_bot_token(account)
-        await _send_telegram_message_checked(token, chat_id, _done_reply)
-        return {"ok": True, "status": "file_menu_done"}
+        sent = await _send_telegram_message_checked(token, chat_id, _done_reply)
+        update.status = "completed" if sent else "failed"
+        update.error_code = None if sent else "telegram_send_failed"
+        update.completed_at = datetime.utcnow()
+        db.commit()
+        return {"ok": True, "status": "file_menu_done", "sent": sent}
 
     _pending_bound = _pending_option_bound(history, _option_source_id)
     if _has_pending and _chosen_option and not _pending_bound:
@@ -1960,13 +2080,18 @@ async def telegram_webhook(
         db.commit()
     elif _has_pending and _chosen_option and _pending_bound:
         from app.services.file_followups import map_option_to_instruction
+        from app.services.pending_file_service import resolve_pending_content
 
         option_instruction = map_option_to_instruction(_chosen_option)
+        _pending_doc_text = resolve_pending_content(str(user.id), conv)
+        if conv.pending_file_id:
+            figure_file_id = conv.pending_file_id
+            figure_filename = conv.pending_file_name or figure_filename
         file_text = (
             f"{option_instruction}\n\n"
             f"Nama file: {conv.pending_file_name or 'dokumen'}\n\n"
             "--- AWAL DOKUMEN ---\n"
-            f"{conv.pending_file_content}\n--- AKHIR DOKUMEN ---"
+            f"{_pending_doc_text}\n--- AKHIR DOKUMEN ---"
         )
         conv.pending_file_content = None
         conv.pending_file_name = None
@@ -1988,9 +2113,14 @@ async def telegram_webhook(
 
         attached_ext = _Path(figure_filename or "").suffix.lower()
         attached_filename = figure_filename or "file ini"
-        conv.pending_file_content = file_text
-        conv.pending_file_name = attached_filename
-        conv.pending_file_ext = attached_ext
+        from app.services.pending_file_service import set_pending_file
+
+        set_pending_file(
+            conv,
+            file_id=figure_file_id,
+            filename=attached_filename,
+            extension=attached_ext,
+        )
         db.add(conv)
         db.commit()
 
@@ -2027,12 +2157,16 @@ async def telegram_webhook(
         db.refresh(asst_msg)
 
         token = decrypt_bot_token(account)
-        await _send_telegram_message_checked(
+        sent = await _send_telegram_message_checked(
             token,
             chat_id,
             _options_block,
         )
-        return {"ok": True, "status": "file_menu"}
+        update.status = "completed" if sent else "failed"
+        update.error_code = None if sent else "telegram_send_failed"
+        update.completed_at = datetime.utcnow()
+        db.commit()
+        return {"ok": True, "status": "file_menu", "sent": sent}
 
     # Review gambar tertanam (paritas web): frasa "review gambar..." atau
     # balasan "1" atas opsi pasca-review teks -> ekstrak gambar dokumen
@@ -2045,7 +2179,9 @@ async def telegram_webhook(
             try:
                 from app.services.embedded_figures import get_workspace_figures
 
-                _figures = get_workspace_figures(str(user.id), figure_file_id)
+                _figures = await asyncio.to_thread(
+                    get_workspace_figures, str(user.id), figure_file_id
+                )
             except Exception:
                 _figures = []
             figure_review_done = True
@@ -2471,8 +2607,11 @@ async def telegram_webhook(
             if not figure_review_done:
                 from app.services.embedded_figures import get_workspace_figures
 
-                _inventory = get_workspace_figures(
-                    str(user.id), figure_file_id, with_data_url=False,
+                _inventory = await asyncio.to_thread(
+                    get_workspace_figures,
+                    str(user.id),
+                    figure_file_id,
+                    with_data_url=False,
                 )
             from pathlib import Path as _Path
 
@@ -2498,11 +2637,19 @@ async def telegram_webhook(
             pass
 
     # Ganti placeholder "sedang memproses" dengan jawaban final (bila placeholder tersimpan).
+    placeholder_delivered = False
     if _ph_msg_id is not None:
         try:
-            await _edit_telegram_message(token, chat_id, _ph_msg_id, str(result["answer"]))
+            placeholder_delivered = bool(
+                await _edit_telegram_message(
+                    token,
+                    chat_id,
+                    _ph_msg_id,
+                    str(result["answer"]),
+                )
+            )
         except Exception:
-            pass
+            placeholder_delivered = False
 
     # Simpan jawaban sebelum settlement dan sebelum mengirim ke Telegram.
     assistant_message = Message(
@@ -2536,29 +2683,107 @@ async def telegram_webhook(
             )
         )
     else:
-        db.add(
-            TokenUsage(
-                user_id=user.id,
-                skill=result["skill"],
-                prompt_tokens=result["prompt_tokens"],
-                completion_tokens=result["completion_tokens"],
-                total_tokens=result["total_tokens"],
-            )
+        record_direct_usage(
+            db,
+            user,
+            skill=result["skill"],
+            prompt_tokens=result["prompt_tokens"],
+            completion_tokens=result["completion_tokens"],
+            total_tokens=result["total_tokens"],
+            model=result.get("model"),
+            description="Pemakaian bot Telegram (tanpa reservasi).",
         )
 
     db.commit()
 
-    token = decrypt_bot_token(account)
-    delivered = await _deliver_saved_telegram_reply(
-        db,
-        account,
-        update,
-        chat_id,
-        token,
-    )
+    if placeholder_delivered:
+        now_sent = datetime.utcnow()
+        update.status = "completed"
+        update.error_code = None
+        update.response_sent_at = now_sent
+        update.completed_at = now_sent
+        db.commit()
+        delivered = True
+    else:
+        token = decrypt_bot_token(account)
+        delivered = await _deliver_saved_telegram_reply(
+            db,
+            account,
+            update,
+            chat_id,
+            token,
+        )
+
+    if not delivered:
+        raise HTTPException(
+            status_code=503,
+            detail="Jawaban tersimpan namun belum terkirim ke Telegram.",
+        )
 
     return {
         "ok": True,
-        "status": "completed" if delivered else "reply_pending",
+        "status": "completed",
     }
+
+
+@router.post("/webhook/{account_id}")
+async def telegram_webhook(
+    account_id: str,
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(
+        default=None,
+        alias="X-Telegram-Bot-Api-Secret-Token",
+    ),
+    db: Session = Depends(get_db),
+):
+    try:
+        return await _telegram_webhook_impl(
+            account_id=account_id,
+            request=request,
+            x_telegram_bot_api_secret_token=x_telegram_bot_api_secret_token,
+            db=db,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(
+            f"[telegram] unexpected webhook error account={account_id}: "
+            f"{type(exc).__name__}",
+            flush=True,
+        )
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        try:
+            payload = await request.json()
+            update_id = payload.get("update_id") if isinstance(payload, dict) else None
+            account = db.get(TelegramAccount, account_id)
+            if (
+                account is not None
+                and isinstance(update_id, int)
+                and not isinstance(update_id, bool)
+            ):
+                row = (
+                    db.query(TelegramUpdate)
+                    .filter(
+                        TelegramUpdate.account_id == account.id,
+                        TelegramUpdate.update_id == update_id,
+                    )
+                    .first()
+                )
+                if row is not None and row.status == "processing":
+                    row.status = "needs_review"
+                    row.error_code = "unexpected_processing_error"
+                    row.completed_at = None
+                    db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=500,
+            detail="Terjadi kesalahan internal saat memproses update Telegram.",
+        )
 

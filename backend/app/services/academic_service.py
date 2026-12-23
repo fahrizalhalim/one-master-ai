@@ -22,6 +22,24 @@ def _slug_key(title: str) -> str:
     return (clean[:64] or "skripsi_utama")
 
 
+def purge_thesis_review_history(user_id: str) -> int:
+    """Hapus riwayat pra-review skripsi milik pengguna (draf + catatan AI)."""
+    if not psycopg or not _DSN:
+        return 0
+    try:
+        with psycopg.connect(_DSN, connect_timeout=3) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM thesis_review_history WHERE user_id = %s",
+                    (str(user_id),),
+                )
+                deleted = int(cur.rowcount or 0)
+            conn.commit()
+        return deleted
+    except Exception:
+        return 0
+
+
 def _compute_diff(old_text: str, new_text: str, max_chars: int = 4500) -> str:
     old_lines = [l.strip() for l in (old_text or "").splitlines() if l.strip()]
     new_lines = [l.strip() for l in (new_text or "").splitlines() if l.strip()]
@@ -178,12 +196,15 @@ def create_academic_docx(title: str, content: str, user_id: str | int) -> Path:
 def create_academic_pdf(title: str, content: str, user_id: str | int) -> Path:
     """Konversi dokumen akademik DOCX ke PDF presisi via LibreOffice headless."""
     import subprocess
+    from app.services.conversion_limits import libreoffice_slot
+
     docx_path = create_academic_docx(title, content, user_id)
-    subprocess.run(
-        ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(docx_path.parent), str(docx_path)],
-        check=True,
-        timeout=30,
-    )
+    with libreoffice_slot():
+        subprocess.run(
+            ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(docx_path.parent), str(docx_path)],
+            check=True,
+            timeout=30,
+        )
     pdf_path = docx_path.with_suffix(".pdf")
     try:
         docx_path.unlink()

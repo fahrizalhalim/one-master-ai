@@ -301,6 +301,8 @@ def _build_image(title: str, body_text: str, path: Path, image_format: str) -> N
 
 def _convert_legacy(source: Path, target_ext: str, output_dir: Path) -> Path:
     """Konversi ke format Office lama dengan LibreOffice headless."""
+    from app.services.conversion_limits import libreoffice_slot
+
     executable = shutil.which("soffice") or shutil.which("libreoffice")
     if not executable:
         raise RuntimeError("LibreOffice belum tersedia pada lingkungan generator.")
@@ -315,16 +317,17 @@ def _convert_legacy(source: Path, target_ext: str, output_dir: Path) -> Path:
         str(source),
     ]
 
-    result = subprocess.run(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=90,
-        check=False,
-        env={**os.environ, "HOME": str(output_dir)},
-    )
+    with libreoffice_slot():
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=90,
+            check=False,
+            env={**os.environ, "HOME": str(output_dir)},
+        )
 
     converted = output_dir / f"{source.stem}.{target_ext}"
     if result.returncode != 0 or not converted.is_file() or converted.stat().st_size == 0:

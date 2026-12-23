@@ -1,6 +1,8 @@
 """Pembaca otomatis meteran kredit Sumopod (x-litellm-key-spend)."""
 
 import logging
+import math
+
 import httpx
 from app.core.config import OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL
 from app.models.database import SessionLocal
@@ -17,9 +19,10 @@ def _parse_float(headers, key: str) -> float | None:
     if val is None:
         return None
     try:
-        return float(val)
+        value = float(val)
     except (TypeError, ValueError):
         return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def record_sumopod_headers(headers, model_name: str | None = None) -> None:
@@ -46,7 +49,9 @@ def record_sumopod_headers(headers, model_name: str | None = None) -> None:
                 )
                 db.add(row)
             if key_spend is not None:
-                row.latest_key_spend_usd = max(0.0, key_spend)
+                row.latest_key_spend_usd = max(
+                    float(row.latest_key_spend_usd or 0.0), key_spend
+                )
             if resp_cost is not None and mname == target_model:
                 row.last_response_cost_usd = max(0.0, resp_cost)
                 row.total_cost_usd = float(row.total_cost_usd or 0.0) + max(0.0, resp_cost)

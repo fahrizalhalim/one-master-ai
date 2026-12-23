@@ -40,6 +40,7 @@ from app.models.user import User
 from app.models.conversation import Conversation, Message
 from app.models.telegram_central_link import TelegramCentralLink
 from app.models.telegram_central_update import TelegramCentralUpdate
+from app.models.telegram_qa_state import TelegramQaState
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
 from app.api import routes_telegram_central as central
@@ -92,6 +93,11 @@ class TelegramCentralIsolatedTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.db = Session()
+        try:
+            self.db.query(TelegramQaState).delete()
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
 
     def tearDown(self):
         self.db.close()
@@ -802,5 +808,512 @@ class TelegramCentralIsolatedTests(unittest.IsolatedAsyncioTestCase):
         print("LULUS: preview gambar tidak pasti masuk needs_review.")
 
 
+    def create_active_link(self, user, tg_id, conversation_id=None):
+        link = TelegramCentralLink(
+            user_id=user.id,
+            telegram_user_id=tg_id,
+            telegram_username="pengguna_tes",
+            conversation_id=conversation_id,
+            linked_at=datetime.utcnow(),
+            is_active=True,
+        )
+        self.db.add(link)
+        self.db.commit()
+        self.db.refresh(link)
+        return link
+
+    def make_callback(self, data, tg_id, chat_type="private", cb_id=None):
+        return {
+            "id": cb_id or f"cb-{uuid.uuid4().hex[:12]}",
+            "from": {"id": tg_id, "is_bot": False, "first_name": "T"},
+            "message": {
+                "message_id": 55,
+                "chat": {"id": tg_id, "type": chat_type},
+            },
+            "data": data,
+        }
+
+    async def test_16_filesaya_delete_all_requires_single_use_user_bound_nonce(self):
+        from app.models.telegram_action_nonce import TelegramActionNonce
+        from app.services import telegram_workspace_service as ws
+
+        user = self.create_user()
+        other = self.create_user()
+        self.create_active_link(user, 910001)
+        self.create_active_link(other, 910002)
+
+        with (
+            patch.object(
+                central, "_send_raw_telegram_method",
+                new_callable=AsyncMock, return_value={"ok": True},
+            ),
+            patch.object(
+                ws, "delete_all_user_files",
+                return_value={
+                    "deleted_files": 1,
+                    "deleted_components": 1,
+                    "freed_bytes": 10,
+                    "cleared_rag": 0,
+                    "failed_files": 0,
+                },
+            ) as delete_mock,
+            patch.object(ws, "_storage_footer", return_value=""),
+        ):
+            legacy = await central._handle_filesaya_callback(
+                self.make_callback("fdelall:confirm", 910001), self.db
+            )
+            self.assertTrue(legacy.get("invalid_nonce"))
+            delete_mock.assert_not_called()
+
+            nonce = central._issue_action_nonce(self.db, "fdelall", user.id)
+            self.assertFalse(
+                central._consume_action_nonce(self.db, nonce, "fdelall", other.id),
+                "nonce tidak boleh dipakai user lain",
+            )
+            self.assertFalse(
+                central._consume_action_nonce(self.db, nonce, "cdedup", user.id),
+                "nonce tidak boleh dipakai aksi lain",
+            )
+
+            ok_res = await central._handle_filesaya_callback(
+                self.make_callback(f"fdelall:confirm:{nonce}", 910001), self.db
+            )
+            self.assertTrue(ok_res.get("deleted_all"))
+            delete_mock.assert_called_once_with(user.id)
+
+            replay = await central._handle_filesaya_callback(
+                self.make_callback(f"fdelall:confirm:{nonce}", 910001), self.db
+            )
+            self.assertTrue(replay.get("invalid_nonce"))
+            delete_mock.assert_called_once()
+
+            expired_nonce = central._issue_action_nonce(self.db, "fdelall", user.id)
+            row = (
+                self.db.query(TelegramActionNonce)
+                .filter(TelegramActionNonce.nonce == expired_nonce)
+                .one()
+            )
+            row.expires_at = datetime.utcnow() - timedelta(seconds=1)
+            self.db.commit()
+            expired_res = await central._handle_filesaya_callback(
+                self.make_callback(f"fdelall:confirm:{expired_nonce}", 910001), self.db
+            )
+            self.assertTrue(expired_res.get("invalid_nonce"))
+            delete_mock.assert_called_once()
+        print("LULUS: hapus semua file butuh nonce sekali pakai, terikat user & aksi, dan TTL")
+
+    async def test_17_conversation_cdedup_requires_confirmation_nonce(self):
+        from app.models.telegram_action_nonce import TelegramActionNonce
+        from app.services import multimodal_sync_service as mms
+
+        user = self.create_user()
+        conv_active = self.create_conversation(user)
+        conv_active.title = "Sesi Duplikat"
+        self.db.commit()
+        conv_dup = self.create_conversation(user)
+        conv_dup.title = "Sesi Duplikat"
+        self.db.commit()
+        conv_dup_id = conv_dup.id
+        self.create_active_link(user, 910003, conversation_id=conv_active.id)
+
+        with (
+            patch.object(
+                central, "_send_raw_telegram_method",
+                new_callable=AsyncMock, return_value={"ok": True},
+            ) as send_mock,
+            patch.object(
+                mms, "build_unified_conversations_payload",
+                return_value=("history", {"inline_keyboard": []}),
+            ),
+        ):
+            prompt = await central._handle_conversation_callback(
+                self.make_callback("cdedup", 910003), self.db
+            )
+            self.assertEqual(prompt.get("dedup_confirm_sent"), 1)
+            self.assertIsNotNone(self.db.get(Conversation, conv_dup_id))
+            texts = " ".join(str(call.args[1].get("text") or "") for call in send_mock.await_args_list)
+            self.assertNotIn("🧹", texts, "klik awal tidak boleh langsung menghapus")
+
+            nonce_row = (
+                self.db.query(TelegramActionNonce)
+                .filter_by(action="cdedup", user_id=user.id)
+                .one()
+            )
+            confirmed = await central._handle_conversation_callback(
+                self.make_callback(f"cdedup:confirm:{nonce_row.nonce}", 910003), self.db
+            )
+            self.assertEqual(confirmed.get("dedup_removed"), 1)
+            self.assertIsNone(self.db.get(Conversation, conv_dup_id))
+            self.assertIsNotNone(self.db.get(Conversation, conv_active.id))
+
+            replay = await central._handle_conversation_callback(
+                self.make_callback(f"cdedup:confirm:{nonce_row.nonce}", 910003), self.db
+            )
+            self.assertTrue(replay.get("invalid_nonce"))
+        print("LULUS: pembersihan sesi duplikat wajib konfirmasi nonce sekali pakai")
+
+    async def test_18_wcmd_callback_prefix_reaches_dispatcher(self):
+        user = self.create_user()
+        self.create_active_link(user, 910004)
+        with (
+            patch.object(
+                central, "_send_raw_telegram_method",
+                new_callable=AsyncMock, return_value={"ok": True},
+            ),
+            patch.object(
+                central, "_try_dispatch_webchat_command_for_telegram",
+                new_callable=AsyncMock, return_value=True,
+            ) as dispatch_mock,
+        ):
+            ok_res = await central._handle_filesaya_callback(
+                self.make_callback("wcmd:/menu", 910004), self.db
+            )
+            self.assertEqual(ok_res.get("wcmd"), "/menu")
+            dispatch_mock.assert_awaited_once()
+
+            bad_res = await central._handle_filesaya_callback(
+                self.make_callback("wcmd:bukanperintah", 910004), self.db
+            )
+            self.assertTrue(bad_res.get("ignored"))
+            dispatch_mock.assert_awaited_once()
+        print("LULUS: callback wcmd: kini mencapai dispatcher dan menolak non-perintah")
+
+    async def test_19_pmenu_callback_requires_private_chat_owner(self):
+        user = self.create_user()
+        self.create_active_link(user, 910005)
+        with patch.object(
+            central, "_send_raw_telegram_method",
+            new_callable=AsyncMock, return_value={"ok": True},
+        ) as send_mock:
+            res_group = await central._handle_automation_callback(
+                self.make_callback("pmenu:prof", 910005, chat_type="group"),
+                self.db,
+            )
+            self.assertTrue(res_group.get("ignored"))
+            forged = self.make_callback("pmenu:prof", 910005)
+            forged["from"]["id"] = 910006
+            res_forged = await central._handle_automation_callback(forged, self.db)
+            self.assertTrue(res_forged.get("ignored"))
+            methods = [call.args[0] for call in send_mock.await_args_list]
+            self.assertNotIn("editMessageText", methods)
+        print("LULUS: callback pmenu: hanya chat pribadi milik akun terhubung")
+
+    async def test_20_central_webhook_callback_dedup(self):
+        user = self.create_user()
+        self.create_conversation(user)
+        self.create_active_link(user, 910007)
+        update_id = uuid.uuid4().int % 10**12
+        payload = {
+            "update_id": update_id,
+            "callback_query": self.make_callback("cnoop", 910007),
+        }
+        with (
+            patch.object(central, "OMAI_TELEGRAM_WEBHOOK_SECRET", "secret-tes"),
+            patch.object(
+                central, "_send_raw_telegram_method",
+                new_callable=AsyncMock, return_value={"ok": True},
+            ),
+        ):
+            first = await central.central_telegram_webhook(
+                make_request(payload), "secret-tes", self.db
+            )
+            second = await central.central_telegram_webhook(
+                make_request(payload), "secret-tes", self.db
+            )
+        self.assertTrue(first.get("noop"))
+        self.assertTrue(second.get("duplicate"))
+        row = (
+            self.db.query(TelegramCentralUpdate)
+            .filter_by(update_id=update_id)
+            .one()
+        )
+        self.assertEqual(row.status, "completed")
+        print("LULUS: callback pusat dideduplikasi lewat update_id dan ditandai completed")
+
+    async def test_21_qa_state_lock_atomic_and_concurrent(self):
+        import threading
+
+        with patch.object(central, "SessionLocal", Session):
+            def worker():
+                for _ in range(40):
+                    def mutate(st):
+                        st["counter"] = int(st.get("counter", 0)) + 1
+                    central._qa_mutate_state(mutate)
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            check = Session()
+            try:
+                row = check.get(TelegramQaState, central._QA_STATE_ROW_ID)
+                data = json.loads(row.state_json)
+            finally:
+                check.close()
+            self.assertEqual(data.get("counter"), 240)
+        print("LULUS: state QA aman dari race dan tersimpan atomik di database")
+
+    async def test_22_automation_and_qa_webhook_separation_auth_dedup(self):
+        from urllib.error import URLError
+
+        real_qa_bot_api_json = central._qa_bot_api_json
+        env_patch = {
+            "AUTOMATION_TELEGRAM_WEBHOOK_SECRET": "auto-secret",
+            "QA_TELEGRAM_WEBHOOK_SECRET": "qa-secret",
+            "AUTOMATION_TELEGRAM_BOT_TOKEN": "auto-token",
+            "AUTOMATION_TELEGRAM_ADMIN_CHAT_ID": "555",
+            "QA_TELEGRAM_BOT_TOKEN": "qa-token",
+            "QA_TELEGRAM_ADMIN_CHAT_ID": "777",
+        }
+        with (
+            patch.dict(os.environ, env_patch, clear=False),
+            patch.object(central, "SessionLocal", Session),
+            patch.object(
+                central, "_qa_bot_api_json",
+                Mock(return_value={"ok": True}),
+            ) as qa_api_mock,
+            patch.object(
+                central, "_send_raw_telegram_method",
+                new_callable=AsyncMock, return_value={"ok": True},
+            ) as raw_send_mock,
+        ):
+            def auto_payload(update_id, callback):
+                return {"update_id": update_id, "callback_query": callback}
+
+            cb_admin = self.make_callback("auto_adm:approve:AUTO-123456", 555, cb_id="cb-auto-1")
+            with self.assertRaises(HTTPException) as err:
+                await central.automation_admin_telegram_webhook(
+                    make_request(auto_payload(1001, cb_admin)),
+                    "qa-secret",
+                    self.db,
+                )
+            self.assertEqual(err.exception.status_code, 401)
+
+            cb_unauth = self.make_callback("auto_adm:approve:AUTO-123456", 999, cb_id="cb-auto-2")
+            unauth_res = await central.automation_admin_telegram_webhook(
+                make_request(auto_payload(1002, cb_unauth)),
+                "auto-secret",
+                self.db,
+            )
+            self.assertTrue(unauth_res.get("ignored"))
+
+            central._auto_prop_save_ticket(
+                "AUTO-123456",
+                {
+                    "ticket_id": "AUTO-123456",
+                    "user_id": "u-test",
+                    "user_chat_id": 910100,
+                    "user_label": "Pengguna Tes",
+                    "spec_text": "Webhook RSS -> AI -> Telegram",
+                    "reservation_id": "",
+                    "token_fee": 1000,
+                    "status": "PENDING_REVIEW",
+                },
+            )
+            with patch.object(
+                central, "_run_automation_ticket_approval",
+                new_callable=AsyncMock,
+            ) as bg_mock:
+                approve_res = await central.automation_admin_telegram_webhook(
+                    make_request(auto_payload(1003, cb_admin)),
+                    "auto-secret",
+                    self.db,
+                )
+                self.assertTrue(approve_res.get("approval_queued"))
+                await asyncio.sleep(0)
+                self.assertEqual(
+                    central._auto_prop_get_ticket("AUTO-123456").get("status"),
+                    "PROCESSING_APPROVAL",
+                )
+                bg_mock.assert_awaited_once_with(
+                    "AUTO-123456", "555", 55, "auto-token"
+                )
+
+                repeat = await central.automation_admin_telegram_webhook(
+                    make_request(auto_payload(1004, cb_admin)),
+                    "auto-secret",
+                    self.db,
+                )
+                self.assertTrue(repeat.get("already_processed"))
+                await asyncio.sleep(0)
+                bg_mock.assert_awaited_once()
+
+            central._auto_prop_save_ticket(
+                "AUTO-654321",
+                {
+                    "ticket_id": "AUTO-654321",
+                    "user_id": "u-test",
+                    "user_chat_id": 910101,
+                    "user_label": "Pengguna Tes",
+                    "spec_text": "Workflow ditolak",
+                    "reservation_id": "",
+                    "token_fee": 1000,
+                    "status": "PENDING_REVIEW",
+                },
+            )
+            cb_reject = self.make_callback("auto_adm:reject:AUTO-654321", 555, cb_id="cb-auto-3")
+            reject_res = await central.automation_admin_telegram_webhook(
+                make_request(auto_payload(1005, cb_reject)),
+                "auto-secret",
+                self.db,
+            )
+            self.assertTrue(reject_res.get("rejected"))
+            self.assertEqual(
+                central._auto_prop_get_ticket("AUTO-654321").get("status"),
+                "REJECTED",
+            )
+
+            start_payload = {
+                "update_id": 1006,
+                "message": {
+                    "message_id": 9,
+                    "from": {"id": 555, "is_bot": False},
+                    "chat": {"id": 555, "type": "private"},
+                    "text": "/start",
+                },
+            }
+            await central.automation_admin_telegram_webhook(
+                make_request(start_payload), "auto-secret", self.db
+            )
+            call_count = qa_api_mock.call_count
+            dup_start = await central.automation_admin_telegram_webhook(
+                make_request(start_payload), "auto-secret", self.db
+            )
+            self.assertTrue(dup_start.get("duplicate"))
+            self.assertEqual(qa_api_mock.call_count, call_count)
+
+            # QA secret terpisah dari automation
+            raw_send_mock.reset_mock()
+            qa_api_mock.reset_mock()
+            with self.assertRaises(HTTPException) as qa_err:
+                await central.qa_admin_telegram_webhook(
+                    make_request({"update_id": 1100}), "auto-secret", self.db
+                )
+            self.assertEqual(qa_err.exception.status_code, 403)
+
+            cb_qa_unauth = self.make_callback("qa_admin:reply:910200", 888, chat_type="group")
+            qa_unauth = await central.qa_admin_telegram_webhook(
+                make_request({"update_id": 1101, "callback_query": cb_qa_unauth}),
+                "qa-secret",
+                self.db,
+            )
+            self.assertTrue(qa_unauth.get("ignored"))
+
+            msg_unauth_payload = {
+                "update_id": 1102,
+                "message": {
+                    "message_id": 10,
+                    "from": {"id": 888, "is_bot": False},
+                    "chat": {"id": 888, "type": "private"},
+                    "text": "Halo",
+                },
+            }
+            msg_unauth = await central.qa_admin_telegram_webhook(
+                make_request(msg_unauth_payload), "qa-secret", self.db
+            )
+            self.assertTrue(msg_unauth.get("ignored"))
+            raw_send_mock.assert_not_awaited()
+
+            cb_qa_reply = self.make_callback("qa_admin:reply:910200", 777, cb_id="cb-qa-1")
+            reply_cb_payload = {"update_id": 1103, "callback_query": cb_qa_reply}
+            qa_reply_ok = await central.qa_admin_telegram_webhook(
+                make_request(reply_cb_payload), "qa-secret", self.db
+            )
+            self.assertTrue(qa_reply_ok.get("ok"))
+            self.assertEqual(central._qa_pop_admin_reply_target("777"), 910200)
+            qa_reply_dup = await central.qa_admin_telegram_webhook(
+                make_request(reply_cb_payload), "qa-secret", self.db
+            )
+            self.assertTrue(qa_reply_dup.get("duplicate"))
+            self.assertIsNone(central._qa_pop_admin_reply_target("777"))
+
+            central._qa_set_admin_reply_target("777", 910201)
+            admin_msg_payload = {
+                "update_id": 1104,
+                "message": {
+                    "message_id": 11,
+                    "from": {"id": 777, "is_bot": False},
+                    "chat": {"id": 777, "type": "private"},
+                    "text": "Balasan admin",
+                },
+            }
+            await central.qa_admin_telegram_webhook(
+                make_request(admin_msg_payload), "qa-secret", self.db
+            )
+            sent_payloads = [c.args[1] for c in raw_send_mock.await_args_list]
+            self.assertTrue(
+                any(p.get("chat_id") == 910201 for p in sent_payloads),
+                sent_payloads,
+            )
+            raw_count = raw_send_mock.await_count
+            dup_reply_msg = await central.qa_admin_telegram_webhook(
+                make_request(admin_msg_payload), "qa-secret", self.db
+            )
+            self.assertTrue(dup_reply_msg.get("duplicate"))
+            self.assertEqual(raw_send_mock.await_count, raw_count)
+
+            with patch(
+                "urllib.request.urlopen",
+                side_effect=URLError(
+                    "boom https://api.telegram.org/bot123:SUPERSECRET/sendMessage"
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as runtime_err:
+                    real_qa_bot_api_json("123:SUPERSECRET", "sendMessage", {})
+            self.assertNotIn("SUPERSECRET", str(runtime_err.exception))
+            self.assertIn("sendMessage", str(runtime_err.exception))
+        print("LULUS: webhook automation & QA terpisah, terotorisasi, berdedup, dan error tersanitasi")
+
+    async def test_23_callback_proposal_unknown_action_and_qa_support_auth(self):
+        with (
+            patch.object(central, "SessionLocal", Session),
+            patch.object(
+                central, "_send_raw_telegram_method",
+                new_callable=AsyncMock, return_value={"ok": True},
+            ),
+            patch.object(
+                central, "_send_message",
+                new_callable=AsyncMock, return_value=True,
+            ),
+        ):
+            user = self.create_user()
+            self.create_active_link(user, 910006)
+            central._auto_prop_save_draft(
+                "DRAFT9999",
+                {"user_chat_id": 910006, "refined_prompt": "Workflow uji"},
+            )
+            bad_action = await central._handle_automation_proposal_callback(
+                self.make_callback("aprop:rusak:DRAFT9999", 910006),
+                self.db,
+            )
+            self.assertTrue(bad_action.get("ignored"))
+            state = central._qa_load_state()
+            self.assertIn("DRAFT9999", state.get("auto_proposal_drafts") or {})
+
+            unlinked = await central._handle_automation_proposal_callback(
+                self.make_callback("aprop:cancel:DRAFT9999", 910099),
+                self.db,
+            )
+            self.assertTrue(unlinked.get("unlinked"))
+            state = central._qa_load_state()
+            self.assertIn("DRAFT9999", state.get("auto_proposal_drafts") or {})
+
+            unlinked_qa = await central._handle_qa_support_callback(
+                self.make_callback("qa_support:start", 910099),
+                self.db,
+            )
+            self.assertTrue(unlinked_qa.get("unlinked"))
+
+            linked_qa = await central._handle_qa_support_callback(
+                self.make_callback("qa_support:start", 910006),
+                self.db,
+            )
+            self.assertEqual(linked_qa.get("qa_support"), "started")
+            self.assertTrue(central._qa_is_pending(910006))
+        print("LULUS: aksi proposal tak dikenal tidak menghapus draf & callback QA wajib akun aktif")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

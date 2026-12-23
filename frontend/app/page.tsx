@@ -1124,6 +1124,22 @@ export default function Home() {
                           </>
                         )}
                       </button>
+                      <div className="my-1 border-t border-gray-800" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInfoMenuOpen(false);
+                          void logout();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-red-300 transition-colors hover:bg-red-950/40 hover:text-red-200"
+                      >
+                        <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                          <polyline points="16 17 21 12 16 7" />
+                          <line x1="21" y1="12" x2="9" y2="12" />
+                        </svg>
+                        <span>Keluar</span>
+                      </button>
                     </div>
                   </>
                 )}

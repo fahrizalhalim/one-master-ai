@@ -102,9 +102,11 @@ def thesis_revision_review_endpoint(
         reserve_tokens,
     )
 
+    from app.services.token_counter import estimate_tokens
+
     # Billing sama seperti chat: reservasi dulu, settlement sesuai token
     # aktual provider (termasuk bila jatuh ke model gratis).
-    estimated_prompt = (min(len(data.draft_text), 14000) + 1500) // 3
+    estimated_prompt = estimate_tokens(data.draft_text[:14000]) + 400
     reservation = reserve_tokens(
         db=db,
         user=current_user,
@@ -132,7 +134,7 @@ def thesis_revision_review_endpoint(
     actual_ct = int(res.get("completion_tokens") or 0)
     if actual_pt + actual_ct <= 0:
         actual_pt = estimated_prompt
-        actual_ct = max(1, len(str(res.get("review_notes") or "")) // 4)
+        actual_ct = max(1, estimate_tokens(str(res.get("review_notes") or "")))
     complete_reservation(
         db=db,
         reservation_id=reservation.id,

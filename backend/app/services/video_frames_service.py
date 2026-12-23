@@ -14,10 +14,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from app.services.media_cache import TTLCache
+
 logger = logging.getLogger(__name__)
 
 VIDEO_FRAME_MAX = 8
 _VIDEO_MAX_BYTES = 26 * 1024 * 1024
+_VIDEO_FRAME_CACHE = TTLCache(maxsize=8, ttl_seconds=1800, name="video_frames")
 
 
 def _probe_duration(path: Path) -> float | None:
@@ -65,14 +68,17 @@ def extract_video_frame_data_urls(video_bytes: bytes, ext: str) -> list[str]:
             for idx, ts in enumerate(stamps):
                 frame_path = Path(td) / f"frame{idx}.jpg"
                 try:
-                    subprocess.run(
-                        [
-                            ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", str(src),
-                            "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
-                            "-q:v", "3", str(frame_path),
-                        ],
-                        capture_output=True, timeout=45, check=True,
-                    )
+                    from app.services.conversion_limits import ffmpeg_slot
+
+                    with ffmpeg_slot():
+                        subprocess.run(
+                            [
+                                ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", str(src),
+                                "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
+                                "-q:v", "3", str(frame_path),
+                            ],
+                            capture_output=True, timeout=45, check=True,
+                        )
                 except Exception:
                     continue
                 if not frame_path.is_file() or frame_path.stat().st_size == 0:
@@ -101,12 +107,24 @@ def get_workspace_video_frames(user_id: str, file_id: str) -> list[str]:
     from app.services.storage_service import user_storage_lock
     from app.services.workspace_service import _find_file_with_root
 
-    with user_storage_lock(user_id):
-        _root, _user_dir, original = _find_file_with_root(user_id, file_id)
-        ext = original.suffix.lower()
-        if ext not in VIDEO_EXTENSIONS:
-            return []
-        if original.stat().st_size > VIDEO_MAX_BYTES:
-            return []
-        data = original.read_bytes()
-    return extract_video_frame_data_urls(data, ext)
+    try:
+        with user_storage_lock(user_id):
+            _root, _user_dir, original = _find_file_with_root(user_id, file_id)
+            ext = original.suffix.lower()
+            if ext not in VIDEO_EXTENSIONS:
+                return []
+            stat = original.stat()
+            if stat.st_size > VIDEO_MAX_BYTES:
+                return []
+            cache_key = (str(user_id), str(file_id), stat.st_mtime_ns, stat.st_size)
+            cached = _VIDEO_FRAME_CACHE.get(cache_key)
+            if cached is not None:
+                return list(cached)
+            data = original.read_bytes()
+    except Exception:
+        return []
+
+    urls = extract_video_frame_data_urls(data, ext)
+    if urls:
+        _VIDEO_FRAME_CACHE.set(cache_key, tuple(urls))
+    return urls

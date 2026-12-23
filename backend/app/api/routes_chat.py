@@ -41,6 +41,7 @@ from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
     complete_reservation,
+    record_direct_usage,
 )
 from app.services.token_counter import estimate_image_tokens, estimate_tokens
 from app.services.doc_reference_markers import (
@@ -566,7 +567,8 @@ async def chat_stream(
     )
     history = list(reversed(history))
 
-    prep = _prepare_chat_turn(
+    prep = await asyncio.to_thread(
+        _prepare_chat_turn,
         data,
         current_user,
         db,
@@ -1005,15 +1007,15 @@ async def chat_stream(
                     )
                     db.rollback()
             else:
-                db.add(
-                    TokenUsage(
-                        user_id=current_user.id,
-                        skill=skill,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        total_tokens=total_tokens,
-                        model=model,
-                    )
+                record_direct_usage(
+                    db,
+                    current_user,
+                    skill=skill,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    model=model,
+                    description="Chat streaming aplikasi ONE MASTER AI (tanpa reservasi).",
                 )
                 db.commit()
 
@@ -1471,6 +1473,20 @@ def _prepare_chat_turn(
             }
         }
 
+    _pending_content_text = ""
+    if (
+        conv
+        and resolved_option_text is not None
+        and _pending_bound
+        and (conv.pending_file_id or conv.pending_file_content)
+        and (conv.pending_file_ext or "").lower() not in IMAGE_EXTENSIONS
+    ):
+        from app.services.pending_file_service import resolve_pending_content
+
+        _pending_content_text = resolve_pending_content(
+            str(current_user.id), conv
+        )
+
     if _has_pending and _resolved_option_text is not None and not _pending_bound:
         # Menu sudah usang atau balasan opsi merujuk pesan lain: jangan proses file lama.
         _clear_pending()
@@ -1492,8 +1508,11 @@ def _prepare_chat_turn(
         and resolved_option_text is not None
         and _pending_bound
         and (
-            conv.pending_file_content
-            or (conv.pending_file_id and conv.pending_file_ext in VIDEO_EXTENSIONS)
+            _pending_content_text
+            or (
+                conv.pending_file_id
+                and (conv.pending_file_ext or "").lower() in VIDEO_EXTENSIONS
+            )
         )
     ):
         option_instruction = map_option_to_instruction(resolved_option_text)
@@ -1501,7 +1520,7 @@ def _prepare_chat_turn(
             f"{option_instruction}\n\n"
             f"Nama file: {conv.pending_file_name or 'dokumen'}\n\n"
             "--- AWAL DOKUMEN ---\n"
-            f"{conv.pending_file_content}\n--- AKHIR DOKUMEN ---"
+            f"{_pending_content_text}\n--- AKHIR DOKUMEN ---"
         )
         attached_ext = conv.pending_file_ext or ""
         attached_filename = conv.pending_file_name or "dokumen"
@@ -1549,7 +1568,7 @@ def _prepare_chat_turn(
             file_result = read_file(
                 str(current_user.id),
                 data.file_id,
-                max_chars=DOC_SOURCE_READ_LIMIT,
+                max_chars=1,
             )
             attached_ext = _Path(file_result.get("filename", "")).suffix.lower()
             attached_filename = file_result.get("filename", "file ini")
@@ -1561,14 +1580,14 @@ def _prepare_chat_turn(
         # "3" untuk OCR) tetap mengikat gambar yang baru diunggah sebagai sumber
         # visual. Non-gambar tetap menggunakan alur menu pertama (paritas web).
         if attached_ext not in IMAGE_EXTENSIONS:
-            text = fit_document_text_to_budget(
-                _compact_document_with_audit(file_result.get("content") or ""),
-                DEFAULT_DOC_PROMPT_BUDGET,
+            from app.services.pending_file_service import set_pending_file
+
+            set_pending_file(
+                conv,
+                file_id=data.file_id,
+                filename=attached_filename,
+                extension=attached_ext,
             )
-            conv.pending_file_content = text
-            conv.pending_file_name = attached_filename
-            conv.pending_file_ext = attached_ext
-            conv.pending_file_id = data.file_id
             db.add(conv)
             db.commit()
 
@@ -2055,10 +2074,6 @@ def _chat_impl(
     _save_message(db, conv.id, "user", data.message)
 
     try:
-        import sys as _sys
-        _debug_frames = len(image_data_urls or [])
-        _debug_file_block = len(file_block or "")
-        print(f"[C14_DEBUG] image_data_urls={_debug_frames} file_block_len={_debug_file_block} effective_user_message={effective_user_message[:60]!r}", file=_sys.stderr)
         result = master_agent(
             user_message=effective_user_message,
             profession=current_user.profession or "umum",
@@ -2196,7 +2211,16 @@ def _chat_impl(
                 except Exception:
                     db.rollback()
             elif used_total > 0:
-                db.add(TokenUsage(user_id=current_user.id, skill=prepared["skill"], prompt_tokens=used_pt, completion_tokens=used_ct, total_tokens=used_total, model=used_model))
+                record_direct_usage(
+                    db,
+                    current_user,
+                    skill=prepared["skill"],
+                    prompt_tokens=used_pt,
+                    completion_tokens=used_ct,
+                    total_tokens=used_total,
+                    model=used_model,
+                    description="Chat aplikasi dibatalkan pengguna (tanpa reservasi).",
+                )
                 db.commit()
             raise HTTPException(status_code=499, detail=f"cancelled_by_user:{used_total}") from exc
 
@@ -2297,16 +2321,16 @@ def _chat_impl(
         db.commit()
 
     else:
-        # Admin tidak menggunakan reservasi, tetapi statistik tetap dicatat.
-        db.add(
-            TokenUsage(
-                user_id=current_user.id,
-                skill=result["skill"],
-                prompt_tokens=result["prompt_tokens"],
-                completion_tokens=result["completion_tokens"],
-                total_tokens=result["total_tokens"],
-                model=result.get("model"),
-            )
+        # Jalur non-reservasi tetap mencatat statistik dan memotong saldo.
+        record_direct_usage(
+            db,
+            current_user,
+            skill=result["skill"],
+            prompt_tokens=result["prompt_tokens"],
+            completion_tokens=result["completion_tokens"],
+            total_tokens=result["total_tokens"],
+            model=result.get("model"),
+            description="Chat aplikasi ONE MASTER AI (tanpa reservasi).",
         )
         db.commit()
 

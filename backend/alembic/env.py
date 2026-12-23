@@ -29,8 +29,12 @@ import app.models.refresh_session  # noqa: E402
 import app.models.subscription  # noqa: E402
 import app.models.sumopod_model_quota  # noqa: E402
 import app.models.telegram_account  # noqa: E402
+import app.models.telegram_action_nonce  # noqa: E402
+import app.models.telegram_bot_update  # noqa: E402
 import app.models.telegram_central_link  # noqa: E402
 import app.models.telegram_central_update  # noqa: E402
+import app.models.telegram_followup_job  # noqa: E402
+import app.models.telegram_qa_state  # noqa: E402
 import app.models.telegram_rate_limit  # noqa: E402
 import app.models.telegram_update  # noqa: E402
 import app.models.token_reservation  # noqa: E402
@@ -44,6 +48,9 @@ target_metadata = Base.metadata
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
+
+# URL database selalu diambil dari konfigurasi aplikasi/env, bukan alembic.ini.
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

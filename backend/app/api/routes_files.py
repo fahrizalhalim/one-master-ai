@@ -1,5 +1,6 @@
 """Upload & ekstraksi teks file (DOCX, PDF, TXT, MD) per user."""
 
+import asyncio
 import io
 import json
 import mimetypes
@@ -53,8 +54,12 @@ from app.services.audio_transcription_service import (
     VIDEO_EXTENSIONS,
     VIDEO_MAX_BYTES,
     VIDEO_MAX_MB,
+    TranscriptionPolicyError,
+    check_transcription_rate_limit,
     transcribe_audio_bytes,
 )
+from app.services import metrics_service as metrics
+from app.services.conversion_limits import ConversionBusyError, libreoffice_slot
 
 MAX_SIZE = 5 * 1024 * 1024
 IMAGE_EXTENSIONS = {
@@ -337,6 +342,10 @@ def _extract_zip_entry_texts(data: bytes, outer_name: str) -> str:
             entry_ext = Path(info.filename).suffix.lower()
             if entry_ext not in ALLOWED_EXT or entry_ext == ".zip":
                 continue
+            # Media di dalam arsip tidak ditranskripsi otomatis (tanpa konteks
+            # billing pengguna); transkripsi tersedia lewat endpoint /transcribe.
+            if entry_ext in MEDIA_EXTENSIONS:
+                continue
             entry_cap = VIDEO_MAX_BYTES if entry_ext in VIDEO_EXTENSIONS else (AUDIO_MAX_BYTES if entry_ext in ALL_AUDIO_EXTENSIONS else MAX_SIZE)
             if info.file_size > entry_cap:
                 continue
@@ -433,6 +442,8 @@ def _extract_archive_entry_texts(data: bytes, ext: str) -> str:
                 entry_ext = entry_file.suffix.lower()
                 if entry_ext not in ALLOWED_EXT or entry_ext in {".zip", ".7z", ".rar"}:
                     continue
+                if entry_ext in MEDIA_EXTENSIONS:
+                    continue
                 entry_cap = VIDEO_MAX_BYTES if entry_ext in VIDEO_EXTENSIONS else (AUDIO_MAX_BYTES if entry_ext in ALL_AUDIO_EXTENSIONS else MAX_SIZE)
                 if entry_file.stat().st_size > entry_cap:
                     continue
@@ -484,23 +495,26 @@ def extract_text(
                 tmp_in = Path(tmpdir) / f"input{ext}"
                 tmp_in.write_bytes(raw_bytes)
                 profile_dir = Path(tmpdir) / f"lo-profile-{uuid.uuid4().hex}"
-                subprocess.run(
-                    [
-                        "soffice",
-                        f"-env:UserInstallation={profile_dir.as_uri()}",
-                        "--headless",
-                        "--convert-to", target_ext,
-                        "--outdir", tmpdir,
-                        str(tmp_in),
-                    ],
-                    capture_output=True,
-                    timeout=30,
-                    check=True,
-                    env={**os.environ, "HOME": tmpdir},
-                )
+                with libreoffice_slot():
+                    subprocess.run(
+                        [
+                            "soffice",
+                            f"-env:UserInstallation={profile_dir.as_uri()}",
+                            "--headless",
+                            "--convert-to", target_ext,
+                            "--outdir", tmpdir,
+                            str(tmp_in),
+                        ],
+                        capture_output=True,
+                        timeout=30,
+                        check=True,
+                        env={**os.environ, "HOME": tmpdir},
+                    )
                 converted = Path(tmpdir) / f"input.{target_ext}"
                 if converted.is_file():
                     return extract_text(converted, f".{target_ext}", user_dir=None)
+        except ConversionBusyError:
+            raise
         except Exception:
             return ""
         return ""
@@ -740,6 +754,7 @@ def extract_text(
                         and len(payload) <= MAX_SIZE
                         and attach_ext in ALLOWED_EXT
                         and attach_ext not in IMAGE_EXTENSIONS
+                        and attach_ext not in MEDIA_EXTENSIONS
                         and attach_ext != ".zip"
                     ):
                         with tempfile.TemporaryDirectory(prefix="omai-eml-") as td:
@@ -915,6 +930,12 @@ async def upload_file(
                 ),
             )
 
+        if ext in MEDIA_EXTENSIONS:
+            try:
+                check_transcription_rate_limit(str(current_user.id), db)
+            except TranscriptionPolicyError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
         existing_ids = {item.stem for item in _original_files(user_dir)}
         file_id = uuid.uuid4().hex[:12]
         while file_id in existing_ids:
@@ -933,11 +954,45 @@ async def upload_file(
                 detail="File gagal disimpan.",
             ) from exc
 
-        # Preview bersifat opsional. File asli tetap disimpan jika ekstraksi gagal.
+        # Preview bersifat opsional. File asli tetap disimpan jika ekstraksi gagal,
+        # kecuali penolakan kebijakan transkripsi/antrean konversi yang harus dilaporkan.
         try:
-            text = extract_text(path, ext)
+            text = await asyncio.to_thread(extract_text, path, ext)
+        except TranscriptionPolicyError as exc:
+            metrics.inc("extraction_failures")
+            path.unlink(missing_ok=True)
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except ConversionBusyError as exc:
+            metrics.inc("extraction_failures")
+            path.unlink(missing_ok=True)
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         except Exception:
+            metrics.inc("extraction_failures")
             text = ""
+
+        if ext in MEDIA_EXTENSIONS and text.strip():
+            # Transkripsi otomatis tetap ditagih seperti endpoint /transcribe.
+            from app.services.transcription_billing import bill_transcript_text
+
+            try:
+                await asyncio.to_thread(
+                    bill_transcript_text,
+                    db,
+                    current_user,
+                    text,
+                    reference=f"transcribe-upload:{current_user.id}:{file_id}",
+                )
+            except HTTPException:
+                db.rollback()
+                path.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                db.rollback()
+                path.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Transkripsi file tidak dapat ditagihkan: {exc}",
+                ) from None
 
         try:
             extract_path.write_text(text, encoding="utf-8")
@@ -1071,6 +1126,7 @@ def get_file_text(
 def delete_user_file(
     file_id: str,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     """Hapus file personal beserta sidecar dari folder tempat file berada."""
     if len(file_id) != 12 or any(
@@ -1107,6 +1163,28 @@ def delete_user_file(
                     status_code=500,
                     detail="File gagal dihapus dengan aman.",
                 ) from exc
+
+    # Bersihkan data turunan: pin/chunk RAG, referensi lampiran percakapan,
+    # dan cache ekstraksi media (gambar/frame) milik file ini.
+    from app.models.conversation import Conversation
+    from app.services.knowledge_rag_service import delete_rag_file_data
+    from app.services.media_cache import invalidate_media_cache
+
+    delete_rag_file_data(str(current_user.id), file_id)
+    db.query(Conversation).filter(
+        Conversation.user_id == str(current_user.id),
+        Conversation.pending_file_id == file_id,
+    ).update(
+        {
+            Conversation.pending_file_content: None,
+            Conversation.pending_file_name: None,
+            Conversation.pending_file_ext: None,
+            Conversation.pending_file_id: None,
+        },
+        synchronize_session=False,
+    )
+    db.commit()
+    invalidate_media_cache(str(current_user.id), file_id)
 
     return {
         "ok": True,
@@ -1145,9 +1223,16 @@ async def transcribe_web_audio(
 
     _validate_upload_content(ext, audio_bytes)
 
+    from app.services.transcription_billing import transcript_tokens
+
+    try:
+        check_transcription_rate_limit(str(current_user.id), db)
+    except TranscriptionPolicyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
     # Billing transkripsi: reservasi dulu, settlement proporsional panjang
-    # transkrip (Whisper tidak melaporkan token, estimasi len//4 konsisten
-    # dengan fallback estimasi di llm_router).
+    # transkrip (Whisper tidak melaporkan token, estimasi tiktoken sama
+    # dengan jalur ekstraksi otomatis upload).
     from app.services.token_service import (
         cancel_reservation,
         complete_reservation,
@@ -1164,7 +1249,19 @@ async def transcribe_web_audio(
         description="Transkripsi audio AI",
     )
     try:
-        raw_transcript = transcribe_audio_bytes(audio_bytes, fname)
+        raw_transcript = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes, fname)
+    except TranscriptionPolicyError as exc:
+        try:
+            cancel_reservation(db, reservation.id)
+        except Exception:
+            db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    except ConversionBusyError as exc:
+        try:
+            cancel_reservation(db, reservation.id)
+        except Exception:
+            db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     except Exception as exc:
         try:
             cancel_reservation(db, reservation.id)
@@ -1172,9 +1269,10 @@ async def transcribe_web_audio(
             db.rollback()
         raise HTTPException(status_code=502, detail=f"Transkripsi audio gagal: {exc}") from None
 
-    import re as _re
-    clean_text = _re.sub(r"^\[Transkrip Audio:[^\]]*\]\s*", "", str(raw_transcript or ""), flags=_re.IGNORECASE).strip()
-    actual_tokens = max(1, (len(clean_text) + 3) // 4) if clean_text else 1
+    from app.services.transcription_billing import clean_transcript
+
+    clean_text = clean_transcript(raw_transcript)
+    actual_tokens = max(1, transcript_tokens(clean_text)) if clean_text else 1
     complete_reservation(
         db=db,
         reservation_id=reservation.id,

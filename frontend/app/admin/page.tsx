@@ -62,7 +62,7 @@ type Skill = { name: string; instruction_file: string; chars: number };
 type FreeProv = { configured: boolean; model: string; daily_limit: number; used: number; blocked_until_utc: string | null; cooldown: boolean };
 type FreeStatus = { openrouter: FreeProv; groq: FreeProv };
 
-type SumopodModelItem = { model_name: string; display_name: string; is_default: boolean; initial_tokens: number; used_tokens_since_calibration: number; remaining_tokens: number; calibrated_credit_usd: number; latest_key_spend_usd: number; spent_since_calibration_usd: number; remaining_credit_usd: number; calibrated_at: string; updated_at: string; };
+type SumopodModelItem = { model_name: string; display_name: string; is_default: boolean; initial_tokens: number; used_tokens_since_calibration: number; remaining_tokens: number; tokens_calibrated: boolean; credit_calibrated: boolean; is_configured: boolean; calibrated_credit_usd: number; latest_key_spend_usd: number; spent_since_calibration_usd: number; remaining_credit_usd: number; calibrated_at: string; updated_at: string; };
 
 type TokenRow = {
   user_id: string;
@@ -286,6 +286,27 @@ type TelegramCentralUser = {
   linked_at: string | null;
 };
 
+type TelegramFollowupJobItem = {
+  id: string;
+  user_id: string;
+  email: string | null;
+  full_name: string | null;
+  file_id: string;
+  option_index: number;
+  chosen: string;
+  file_name: string;
+  status: string;
+  attempts: number;
+  error_code: string | null;
+  reservation_status: string | null;
+  reservation_actual_tokens: number;
+  retry_allowed: boolean;
+  close_allowed: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  completed_at: string | null;
+};
+
 type ProtectedAdminAction = {
   title: string;
   url: string;
@@ -356,8 +377,12 @@ const [telegramCentralReview, setTelegramCentralReview] =
   useState<TelegramCentralReviewItem[]>([]);
 const [telegramCentralUsers, setTelegramCentralUsers] =
   useState<TelegramCentralUser[]>([]);
+const [telegramFollowupJobs, setTelegramFollowupJobs] =
+  useState<TelegramFollowupJobItem[]>([]);
+const [telegramFollowupCounts, setTelegramFollowupCounts] =
+  useState<Record<string, number>>({});
 const [telegramCentralSection, setTelegramCentralSection] =
-  useState<"users" | "monitoring">("users");
+  useState<"users" | "monitoring" | "followup">("users");
   const [topupRequests, setTopupRequests] = useState<TopUpAdminRequest[]>([]);
   const [adminPackages, setAdminPackages] = useState<AdminPackage[]>([]);
   const [packageEditor, setPackageEditor] = useState<PackageForm | null>(null);
@@ -370,6 +395,8 @@ const [telegramCentralSection, setTelegramCentralSection] =
   const [proofUrl, setProofUrl] = useState<string | null>(null);
   const [proofType, setProofType] = useState("");
   const [proofBusy, setProofBusy] = useState<string | null>(null);
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [infoMenuOpen, setInfoMenuOpen] = useState(false);
   const [pendingAdminAction, setPendingAdminAction] =
     useState<ProtectedAdminAction | null>(null);
   const [adminPassword, setAdminPassword] = useState("");
@@ -379,10 +406,36 @@ const [telegramCentralSection, setTelegramCentralSection] =
     [token]
   );
 
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("omai_theme");
+      const active = saved === "light" || saved === "dark"
+        ? saved
+        : document.documentElement.dataset.theme === "light"
+          ? "light"
+          : "dark";
+      setTheme(active);
+      document.documentElement.dataset.theme = active;
+    } catch {
+      document.documentElement.dataset.theme = "dark";
+    }
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem("omai_theme", next);
+      } catch {}
+      document.documentElement.dataset.theme = next;
+      return next;
+    });
+  }, []);
+
   const load = useCallback(async () => {
     if (!token) return;
     try {
-        const [s, u, k, tk, rv, tp, pk, tc, tu, sm, sy] = await Promise.all([
+        const [s, u, k, tk, rv, tp, pk, tc, tu, tf, sm, sy] = await Promise.all([
 fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/users`, { headers: headers() }),
         fetch(`${API_URL}/api/v1/admin/skills`, { headers: headers() }),
@@ -399,6 +452,9 @@ fetch(`${API_URL}/api/v1/admin/stats`, { headers: headers() }),
           headers: headers(),
         }),
         fetch(`${API_URL}/api/v1/admin/telegram-central/users`, {
+          headers: headers(),
+        }),
+        fetch(`${API_URL}/api/v1/admin/telegram-central/followup-jobs`, {
           headers: headers(),
         }),
         fetch(`${API_URL}/api/v1/admin/sumopod-models`, {
@@ -431,6 +487,11 @@ if (tc.ok) {
 if (tu.ok) {
   const centralUsersData = await tu.json();
   setTelegramCentralUsers(centralUsersData.items || []);
+}
+if (tf.ok) {
+  const followupData = await tf.json();
+  setTelegramFollowupJobs(followupData.items || []);
+  setTelegramFollowupCounts(followupData.counts || {});
 }
       if (rv.ok) {
         const reviewData = await rv.json();
@@ -1368,19 +1429,76 @@ if (tu.ok) {
       {/* Header */}
       <header className="flex items-center justify-between gap-2 border-b border-gray-800 px-3 py-3 sm:px-6 sm:py-4">
         <h1 className="text-base font-bold sm:text-xl">👑 Panel SuperAdmin</h1>
-        <div className="flex shrink-0 gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <a
             href="/"
             className="rounded-lg border border-gray-700 px-3 py-2 text-xs text-gray-300 hover:bg-gray-800 sm:px-4 sm:text-sm"
           >
             ← Chat
           </a>
-          <button
-            onClick={logout}
-            className="rounded-lg border border-gray-700 px-4 py-1.5 text-sm text-gray-300 hover:bg-gray-800"
-          >
-            Keluar
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setInfoMenuOpen((v) => !v)}
+              title="Info & Pengaturan Tema"
+              aria-label="Info & Pengaturan Tema"
+              aria-expanded={infoMenuOpen}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-gray-700 text-gray-300 transition-colors hover:bg-gray-800 hover:text-white"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M12 16v-4" />
+                <path d="M12 8h.01" />
+              </svg>
+            </button>
+            {infoMenuOpen && (
+              <>
+                <div
+                  aria-hidden="true"
+                  onClick={() => setInfoMenuOpen(false)}
+                  className="fixed inset-0 z-40"
+                />
+                <div className="absolute right-0 z-50 mt-2 w-48 origin-top-right rounded-xl border border-gray-800 bg-neutral-950 p-1.5 shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleTheme();
+                      setInfoMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-gray-200 transition-colors hover:bg-neutral-900 hover:text-white"
+                  >
+                    {theme === "dark" ? (
+                      <>
+                        <svg className="h-3.5 w-3.5 shrink-0 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                        <span>Tema Terang</span>
+                      </>
+                    ) : (
+                      <>
+                        <svg className="h-3.5 w-3.5 shrink-0 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                        <span>Tema Gelap</span>
+                      </>
+                    )}
+                  </button>
+                  <div className="my-1 border-t border-gray-800" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInfoMenuOpen(false);
+                      void logout();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-red-300 transition-colors hover:bg-red-950/40 hover:text-red-200"
+                  >
+                    <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                      <polyline points="16 17 21 12 16 7" />
+                      <line x1="21" y1="12" x2="9" y2="12" />
+                    </svg>
+                    <span>Keluar</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1431,10 +1549,14 @@ if (tu.ok) {
                       <button type="button" onClick={() => calibrateSumopodModel(m.model_name, m.display_name, m.remaining_tokens, m.remaining_credit_usd)} className="rounded border border-amber-700/60 bg-amber-950/30 px-2 py-0.5 text-[11px] text-amber-300">⚖️ Kalibrasi</button>
                     </div>
                     <div className="mt-1.5 flex items-end justify-between">
-                      <p className={`text-lg font-bold ${m.remaining_tokens <= 0 ? "text-red-400" : isPro ? "text-purple-300" : "text-emerald-300"}`}>{m.remaining_tokens.toLocaleString("id-ID")} <span className="text-xs font-normal text-gray-400">tok</span></p>
+                      {m.tokens_calibrated ? (
+                        <p className={`text-lg font-bold ${m.remaining_tokens <= 0 ? "text-red-400" : isPro ? "text-purple-300" : "text-emerald-300"}`}>{m.remaining_tokens.toLocaleString("id-ID")} <span className="text-xs font-normal text-gray-400">tok</span></p>
+                      ) : (
+                        <p className="text-sm font-semibold text-gray-400">Token: Belum dikalibrasi</p>
+                      )}
                       <div className="text-right text-[11px] text-gray-400">
                         <p>Key: ${m.latest_key_spend_usd.toFixed(4)}</p>
-                        <p>Kredit: ${m.remaining_credit_usd.toFixed(4)}</p>
+                        <p>{m.credit_calibrated ? `Kredit: $${m.remaining_credit_usd.toFixed(4)}` : "Kredit: Belum dikalibrasi"}</p>
                       </div>
                     </div>
                     <div className="mt-1.5 flex justify-between border-t border-gray-800 pt-1 text-[10px] text-gray-400">
@@ -1647,6 +1769,16 @@ if (tu.ok) {
       >
         Monitoring Pesan ({telegramCentralReview.length})
       </button>
+      <button
+        onClick={() => setTelegramCentralSection("followup")}
+        className={`rounded-lg px-4 py-2 text-sm font-medium ${
+          telegramCentralSection === "followup"
+            ? "bg-blue-600 text-white"
+            : "bg-gray-800 text-gray-300"
+        }`}
+      >
+        Antrean Follow-up ({telegramFollowupJobs.length})
+      </button>
     </div>
 
     {telegramCentralSection === "users" ? (
@@ -1738,6 +1870,164 @@ if (tu.ok) {
           </div>
         )}
       </div>
+    ) : telegramCentralSection === "followup" ? (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold">
+              Antrean Tindak Lanjut File Telegram
+            </h2>
+            <p className="text-sm text-gray-400">
+              Job pasca-upload yang diproses di latar belakang. Retry hanya
+              tersedia bila belum ada reservasi tercatat agar tidak menagih ganda.
+            </p>
+          </div>
+          <button
+            onClick={load}
+            className="rounded-lg bg-gray-700 px-3 py-2 text-xs hover:bg-gray-600"
+          >
+            ↻ Muat Ulang
+          </button>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {(["pending", "processing", "completed", "failed", "needs_review"] as const).map(
+            (statusKey) => (
+              <div
+                key={statusKey}
+                className="rounded-xl border border-gray-800 bg-gray-900 p-4"
+              >
+                <p className="text-xs uppercase tracking-wide text-gray-500">
+                  {statusKey.replaceAll("_", " ")}
+                </p>
+                <p className="mt-1 text-2xl font-bold">
+                  {telegramFollowupCounts[statusKey] || 0}
+                </p>
+              </div>
+            )
+          )}
+        </div>
+
+        {telegramFollowupJobs.length === 0 ? (
+          <div className="rounded-xl border border-gray-800 bg-gray-900 p-8 text-center text-gray-400">
+            Belum ada job tindak lanjut file.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {telegramFollowupJobs.map((job) => (
+              <div
+                key={job.id}
+                className="rounded-xl border border-gray-800 bg-gray-900 p-4"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="font-semibold">
+                      {job.full_name || "Nama tidak tersedia"}
+                    </p>
+                    <p className="text-sm text-gray-400">
+                      {job.email || "Email tidak tersedia"}
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-full px-3 py-1 text-xs font-medium ${
+                      job.status === "completed"
+                        ? "bg-emerald-900/50 text-emerald-300"
+                        : job.status === "failed" || job.status === "needs_review"
+                          ? "bg-amber-900/50 text-amber-300"
+                          : "bg-blue-900/50 text-blue-300"
+                    }`}
+                  >
+                    {job.status.replaceAll("_", " ")}
+                  </span>
+                </div>
+
+                <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
+                  <div>
+                    <span className="text-gray-500">Job ID:</span>{" "}
+                    <span className="break-all text-gray-300">{job.id}</span>
+                  </div>
+                  <div>
+                    <span className="text-gray-500">Tindakan:</span>{" "}
+                    <span className="text-gray-300">{job.chosen || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-gray-500">File:</span>{" "}
+                    <span className="text-gray-300">
+                      {job.file_name || job.file_id} (opsi {job.option_index})
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-gray-500">Error:</span>{" "}
+                    <span className="text-gray-300">{job.error_code || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-gray-500">Reservasi:</span>{" "}
+                    <span className="text-gray-300">
+                      {job.reservation_status
+                        ? `${job.reservation_status} (${job.reservation_actual_tokens} token)`
+                        : "belum ada"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-gray-500">Percobaan / Waktu:</span>{" "}
+                    <span className="text-gray-300">
+                      {job.attempts}× ·{" "}
+                      {job.updated_at
+                        ? new Date(job.updated_at).toLocaleString("id-ID")
+                        : "—"}
+                    </span>
+                  </div>
+                </div>
+
+                {(job.retry_allowed || job.close_allowed) && (
+                  <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-gray-800 pt-3">
+                    {job.retry_allowed && (
+                      <button
+                        onClick={() =>
+                          requestAdminPassword({
+                            title:
+                              `Jadwalkan ulang job tindak lanjut ${job.id}? ` +
+                              "Backend memeriksa reservasi lebih dulu agar tidak menagih ulang.",
+                            url:
+                              `${API_URL}/api/v1/admin/telegram-central/followup-jobs/` +
+                              `${job.id}/retry`,
+                            method: "POST",
+                            body: {},
+                            successMessage: "Job tindak lanjut dijadwalkan ulang.",
+                          })
+                        }
+                        className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500"
+                      >
+                        ↻ Retry Job
+                      </button>
+                    )}
+                    {job.close_allowed && (
+                      <button
+                        onClick={() =>
+                          requestAdminPassword({
+                            title:
+                              `Tutup job tindak lanjut ${job.id} (${job.error_code || job.status})? ` +
+                              "Reservasi pending tanpa hasil akan dilepaskan otomatis.",
+                            url:
+                              `${API_URL}/api/v1/admin/telegram-central/followup-jobs/` +
+                              `${job.id}/close`,
+                            method: "POST",
+                            body: {},
+                            successMessage: `Job ${job.id} berhasil ditutup.`,
+                          })
+                        }
+                        className="rounded-lg border border-gray-700 bg-gray-800 px-3.5 py-2 text-xs font-semibold text-gray-200 hover:border-red-700 hover:bg-red-950/60 hover:text-red-200"
+                      >
+                        ✕ Tutup Job
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     ) : (
       <>
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1786,12 +2076,12 @@ if (tu.ok) {
             (item.status === "reply_pending" &&
               item.error_code === "telegram_send_failed");
 
-          const manualOnly =
-            item.error_code === "telegram_delivery_uncertain";
-
           const recoveryAllowed =
             item.status === "needs_review" &&
             item.error_code === "reservation_or_user_missing";
+
+          const manualOnly =
+            item.status === "needs_review" && !retryAllowed && !recoveryAllowed;
 
           return (
             <div
@@ -1823,7 +2113,9 @@ if (tu.ok) {
                       ? "Perlu Recovery Terverifikasi"
                       : retryAllowed
                         ? "Dapat Dipulihkan"
-                        : "Sedang Diproses"}
+                        : item.status === "reply_pending"
+                          ? "Menunggu Kirim Ulang"
+                          : "Sedang Diproses"}
                 </span>
               </div>
 
@@ -1864,9 +2156,9 @@ if (tu.ok) {
 
               {manualOnly && (
                 <div className="mt-3 rounded-lg border border-red-800/50 bg-red-950/30 p-3 text-xs text-red-300">
-                  Pengiriman sebelumnya mungkin sudah diterima pengguna.
-                  Jangan kirim ulang secara otomatis untuk mencegah pesan
-                  ganda. Periksa riwayat pengiriman secara manual.
+                  Kasus ini memerlukan pemeriksaan manual. Pengiriman
+                  sebelumnya mungkin sudah diterima pengguna; jangan kirim
+                  ulang otomatis untuk mencegah pesan ganda.
                 </div>
               )}
 

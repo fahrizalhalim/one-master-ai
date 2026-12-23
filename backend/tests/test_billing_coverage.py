@@ -255,7 +255,9 @@ def test_transcribe_bills_by_transcript_length(monkeypatch):
         files={"file": ("vn.wav", wav, "audio/wav")},
     )
     assert r.status_code == 200, r.text
-    expected = max(1, (len(transcript) + 3) // 4)
+    from app.services.transcription_billing import transcript_tokens
+
+    expected = transcript_tokens(transcript)
     assert _wallet_balance(uid) == 500000 - expected
     rows = _usage_rows(uid, "transcription")
     assert len(rows) == 1

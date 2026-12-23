@@ -1,13 +1,20 @@
 """Transkripsi file audio gratis menggunakan Groq Whisper (whisper-large-v3-turbo)."""
 
+import json
 import logging
 import mimetypes
 import shutil
 import subprocess
 import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 import httpx
+from sqlalchemy.orm import Session
 from app.core.config import GROQ_API_KEY, GROQ_BASE_URL
+from app.services import metrics_service as metrics
+from app.services.conversion_limits import ffmpeg_slot
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +35,99 @@ TELEGRAM_AUDIO_MAX_BYTES = TELEGRAM_AUDIO_MAX_MB * 1000000
 TELEGRAM_VIDEO_MAX_BYTES = TELEGRAM_VIDEO_MAX_MB * 1000000
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
 
+TRANSCRIBE_MAX_SECONDS = 15 * 60
+TRANSCRIBE_MAX_PER_HOUR = 10
+TRANSCRIBE_MAX_QUEUE = 8
+TRANSCRIBE_QUEUE_TIMEOUT = 180.0
+_TRANSCRIBE_SEMAPHORE = threading.BoundedSemaphore(2)
+_TRANSCRIBE_QUEUE_LOCK = threading.Lock()
+_TRANSCRIBE_QUEUED = 0
+
+
+class TranscriptionPolicyError(RuntimeError):
+    """Transkripsi ditolak kebijakan (durasi terlalu panjang / rate limit)."""
+
+    def __init__(self, message: str, *, status_code: int = 422):
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+def _probe_duration_bytes(data: bytes, filename: str) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not data:
+        return None
+    suffix = Path(filename).suffix.lower() or ".bin"
+    try:
+        with tempfile.TemporaryDirectory(prefix="omai-probe-") as td:
+            src = Path(td) / f"in{suffix}"
+            src.write_bytes(data)
+            res = subprocess.run(
+                [
+                    ffprobe, "-v", "error", "-show_entries", "format=duration",
+                    "-of", "json", str(src),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            if res.returncode != 0:
+                return None
+            duration = float(
+                (json.loads(res.stdout or "{}").get("format") or {}).get("duration") or 0
+            )
+            return duration if duration > 0 else None
+    except Exception:
+        return None
+
+
+def enforce_media_duration(data: bytes, filename: str) -> float | None:
+    """Tolak media yang lebih panjang dari TRANSCRIBE_MAX_SECONDS."""
+    duration = _probe_duration_bytes(data, filename)
+    if duration is not None and duration > TRANSCRIBE_MAX_SECONDS:
+        metrics.inc("transcription_policy_rejected.duration")
+        raise TranscriptionPolicyError(
+            f"Durasi media {duration / 60:.1f} menit melebihi batas "
+            f"{TRANSCRIBE_MAX_SECONDS // 60} menit."
+        )
+    return duration
+
+
+def check_transcription_rate_limit(
+    user_id: str,
+    db: Session | None = None,
+) -> None:
+    """Batas transkripsi per pengguna per jam berbasis riwayat TokenUsage."""
+    from sqlalchemy import func
+
+    from app.models.token_usage import TokenUsage
+
+    owns_session = False
+    if db is None:
+        from app.models.database import SessionLocal
+
+        db = SessionLocal()
+        owns_session = True
+    try:
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)
+        used = (
+            db.query(func.count(TokenUsage.id))
+            .filter(
+                TokenUsage.user_id == str(user_id),
+                TokenUsage.skill == "transcription",
+                TokenUsage.created_at >= since,
+            )
+            .scalar()
+            or 0
+        )
+    finally:
+        if owns_session:
+            db.close()
+    if int(used) >= TRANSCRIBE_MAX_PER_HOUR:
+        metrics.inc("transcription_policy_rejected.rate_limit")
+        raise TranscriptionPolicyError(
+            f"Batas transkripsi {TRANSCRIBE_MAX_PER_HOUR} per jam tercapai. "
+            "Coba lagi nanti.",
+            status_code=429,
+        )
+
 
 def _compress_audio_if_needed(audio_bytes: bytes, filename: str) -> tuple[bytes, str]:
     """Padatkan audio > 8 MB menjadi mono 16 kHz agar unggahan ke Whisper cepat dan stabil."""
@@ -39,12 +139,13 @@ def _compress_audio_if_needed(audio_bytes: bytes, filename: str) -> tuple[bytes,
             src = Path(td) / f"in{suffix}"
             dst = Path(td) / "out.mp3"
             src.write_bytes(audio_bytes)
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), "-ac", "1", "-ar", "16000", "-b:a", "32k", str(dst)],
-                capture_output=True,
-                timeout=60,
-                check=True,
-            )
+            with ffmpeg_slot():
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(src), "-ac", "1", "-ar", "16000", "-b:a", "32k", str(dst)],
+                    capture_output=True,
+                    timeout=60,
+                    check=True,
+                )
             if dst.is_file() and dst.stat().st_size > 0:
                 return dst.read_bytes(), f"{Path(filename).stem}.mp3"
     except Exception as exc:
@@ -63,12 +164,13 @@ def _extract_audio_with_ffmpeg(audio_bytes: bytes, filename: str) -> tuple[bytes
         dst = Path(td) / "out.mp3"
         src.write_bytes(audio_bytes)
         try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(dst)],
-                capture_output=True,
-                timeout=300,
-                check=True,
-            )
+            with ffmpeg_slot():
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(dst)],
+                    capture_output=True,
+                    timeout=300,
+                    check=True,
+                )
         except Exception as exc:
             raise RuntimeError(f"Gagal mengekstrak audio dengan ffmpeg: {exc}") from exc
         if not dst.is_file() or dst.stat().st_size == 0:
@@ -77,6 +179,44 @@ def _extract_audio_with_ffmpeg(audio_bytes: bytes, filename: str) -> tuple[bytes
 
 
 def transcribe_audio_bytes(audio_bytes: bytes, filename: str) -> str:
+    """Kirim byte audio ke Groq Whisper (antrean terbatas + batas durasi)."""
+    global _TRANSCRIBE_QUEUED
+    enforce_media_duration(audio_bytes, filename)
+    with _TRANSCRIBE_QUEUE_LOCK:
+        if _TRANSCRIBE_QUEUED >= TRANSCRIBE_MAX_QUEUE:
+            metrics.inc("transcription_policy_rejected.queue_full")
+            raise TranscriptionPolicyError(
+                "Antrean transkripsi sedang penuh. Coba lagi beberapa saat lagi.",
+                status_code=429,
+            )
+        _TRANSCRIBE_QUEUED += 1
+    acquired = False
+    try:
+        acquired = _TRANSCRIBE_SEMAPHORE.acquire(timeout=TRANSCRIBE_QUEUE_TIMEOUT)
+        if not acquired:
+            metrics.inc("transcription_policy_rejected.queue_timeout")
+            raise TranscriptionPolicyError(
+                "Antrean transkripsi penuh terlalu lama. Coba lagi beberapa saat lagi.",
+                status_code=429,
+            )
+        started = monotonic()
+        try:
+            return _transcribe_audio_bytes_impl(audio_bytes, filename)
+        except TranscriptionPolicyError:
+            raise
+        except Exception:
+            metrics.inc("transcription_failures")
+            raise
+        finally:
+            metrics.observe("transcription_duration_seconds", monotonic() - started)
+    finally:
+        with _TRANSCRIBE_QUEUE_LOCK:
+            _TRANSCRIBE_QUEUED = max(0, _TRANSCRIBE_QUEUED - 1)
+        if acquired:
+            _TRANSCRIBE_SEMAPHORE.release()
+
+
+def _transcribe_audio_bytes_impl(audio_bytes: bytes, filename: str) -> str:
     """Kirim byte audio ke Groq Whisper dan kembalikan teks transkrip berlabel."""
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY belum dikonfigurasi.")

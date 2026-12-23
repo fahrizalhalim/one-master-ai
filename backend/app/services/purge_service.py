@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.models.automation import AutomationExecution, AutomationWorkflowAccess
@@ -18,7 +19,12 @@ from app.models.subscription import (
     UserSubscription,
 )
 from app.models.telegram_account import TelegramAccount
+from app.models.telegram_action_nonce import TelegramActionNonce
+from app.models.telegram_bot_update import TelegramBotUpdate
 from app.models.telegram_central_link import TelegramCentralLink
+from app.models.telegram_central_update import TelegramCentralUpdate
+from app.models.telegram_followup_job import TelegramFollowupJob
+from app.models.telegram_rate_limit import TelegramRateLimit
 from app.models.telegram_update import TelegramUpdate
 from app.models.token_reservation import TokenReservation
 from app.models.token_reservation_result import TokenReservationResult
@@ -37,6 +43,12 @@ logger = logging.getLogger("oma.purge")
 UPLOAD_DIR = STORAGE_DIR / "uploads"
 PURGE_LOCK_PATH = STORAGE_DIR / ".auto-purge.lock"
 UNPAID_SIGNUP_TTL = timedelta(hours=6)
+PENDING_CONTENT_TTL = timedelta(hours=24)
+TELEGRAM_FOLLOWUP_RETENTION = timedelta(days=30)
+TELEGRAM_UPDATE_RETENTION = timedelta(days=30)
+TELEGRAM_BOT_UPDATE_RETENTION = timedelta(days=7)
+TELEGRAM_NONCE_RETENTION = timedelta(days=1)
+TELEGRAM_RATE_LIMIT_RETENTION = timedelta(hours=24)
 
 
 def _utc_now_naive() -> datetime:
@@ -101,6 +113,20 @@ def _delete_user_files(user_id: str, upload_root: Path) -> tuple[int, int]:
     return deleted_items, freed_bytes
 
 
+def _delete_user_derived_data(user_id: str) -> dict:
+    """Hapus data turunan di luar file & tabel utama: RAG, prefs, riwayat skripsi."""
+    from app.services.academic_service import purge_thesis_review_history
+    from app.services.knowledge_rag_service import purge_user_rag_data
+    from app.services.media_cache import invalidate_media_cache
+    from app.services.multimodal_sync_service import purge_user_sync_prefs
+
+    rag_chunks = purge_user_rag_data(user_id)
+    purge_user_sync_prefs(user_id)
+    thesis_reviews = purge_thesis_review_history(user_id)
+    invalidate_media_cache(user_id)
+    return {"rag_chunks_deleted": rag_chunks, "thesis_reviews_deleted": thesis_reviews}
+
+
 def _delete_user_memory(db: Session, user_id: str) -> tuple[int, int]:
     """Menghapus seluruh riwayat percakapan & memory pesan milik user di PostgreSQL."""
     conv_ids = [
@@ -127,6 +153,99 @@ def _delete_user_memory(db: Session, user_id: str) -> tuple[int, int]:
     )
 
     return int(deleted_conversations or 0), int(deleted_messages or 0)
+
+
+def _clear_stale_pending_content(db: Session, now_utc: datetime) -> int:
+    """Kosongkan lampiran dokumen percakapan yang tak dipakai > 24 jam."""
+    cutoff = now_utc - PENDING_CONTENT_TTL
+    updated = (
+        db.query(Conversation)
+        .filter(
+            or_(
+                Conversation.pending_file_content.isnot(None),
+                Conversation.pending_file_id.isnot(None),
+            ),
+            Conversation.updated_at < cutoff,
+        )
+        .update(
+            {
+                Conversation.pending_file_content: None,
+                Conversation.pending_file_name: None,
+                Conversation.pending_file_ext: None,
+                Conversation.pending_file_id: None,
+            },
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    return int(updated or 0)
+
+
+def _purge_stale_telegram_records(
+    db: Session,
+    now_utc: datetime,
+) -> dict[str, int]:
+    """Hapus jejak operasional Telegram yang sudah melewati masa retensi."""
+    followup_cutoff = now_utc - TELEGRAM_FOLLOWUP_RETENTION
+    update_cutoff = now_utc - TELEGRAM_UPDATE_RETENTION
+    bot_update_cutoff = now_utc - TELEGRAM_BOT_UPDATE_RETENTION
+    nonce_cutoff = now_utc - TELEGRAM_NONCE_RETENTION
+    rate_cutoff = now_utc - TELEGRAM_RATE_LIMIT_RETENTION
+
+    counts = {
+        "telegram_followup_jobs": int(
+            db.query(TelegramFollowupJob)
+            .filter(
+                TelegramFollowupJob.status.in_(["completed", "failed"]),
+                TelegramFollowupJob.updated_at < followup_cutoff,
+            )
+            .delete(synchronize_session=False)
+            or 0
+        ),
+        "telegram_central_updates": int(
+            db.query(TelegramCentralUpdate)
+            .filter(
+                TelegramCentralUpdate.status.in_(["completed", "failed"]),
+                TelegramCentralUpdate.created_at < update_cutoff,
+            )
+            .delete(synchronize_session=False)
+            or 0
+        ),
+        "telegram_updates": int(
+            db.query(TelegramUpdate)
+            .filter(
+                TelegramUpdate.status.in_(["completed", "failed"]),
+                TelegramUpdate.created_at < update_cutoff,
+            )
+            .delete(synchronize_session=False)
+            or 0
+        ),
+        "telegram_bot_updates": int(
+            db.query(TelegramBotUpdate)
+            .filter(TelegramBotUpdate.created_at < bot_update_cutoff)
+            .delete(synchronize_session=False)
+            or 0
+        ),
+        "telegram_action_nonces": int(
+            db.query(TelegramActionNonce)
+            .filter(
+                or_(
+                    TelegramActionNonce.expires_at < nonce_cutoff,
+                    TelegramActionNonce.used_at < nonce_cutoff,
+                )
+            )
+            .delete(synchronize_session=False)
+            or 0
+        ),
+        "telegram_rate_limits": int(
+            db.query(TelegramRateLimit)
+            .filter(TelegramRateLimit.updated_at < rate_cutoff)
+            .delete(synchronize_session=False)
+            or 0
+        ),
+    }
+    db.commit()
+    return counts
 
 
 def is_unpaid_signup_expired(
@@ -194,6 +313,7 @@ def delete_unpaid_user_account(
 
     deleted_items, freed_bytes = _delete_user_files(uid, upload_root)
     deleted_convs, deleted_msgs = _delete_user_memory(db, uid)
+    derived = _delete_user_derived_data(uid)
 
     tg_ids = [
         row[0]
@@ -203,12 +323,18 @@ def delete_unpaid_user_account(
     ]
     if tg_ids:
         db.query(TelegramUpdate).filter(
-            TelegramUpdate.telegram_account_id.in_(tg_ids)
+            TelegramUpdate.account_id.in_(tg_ids)
         ).delete(synchronize_session=False)
 
     db.query(TelegramAccount).filter(TelegramAccount.user_id == uid).delete(
         synchronize_session=False
     )
+    db.query(TelegramFollowupJob).filter(
+        TelegramFollowupJob.user_id == uid
+    ).delete(synchronize_session=False)
+    db.query(TelegramActionNonce).filter(
+        TelegramActionNonce.user_id == uid
+    ).delete(synchronize_session=False)
     db.query(TelegramCentralLink).filter(
         TelegramCentralLink.user_id == uid
     ).delete(synchronize_session=False)
@@ -254,6 +380,7 @@ def delete_unpaid_user_account(
         "freed_bytes": freed_bytes,
         "deleted_conversations": deleted_convs,
         "deleted_messages": deleted_msgs,
+        **derived,
     }
     logger.info("Akun baru belum top-up > 6 jam dihapus otomatis: %s", info)
     return info
@@ -276,6 +403,10 @@ def purge_expired_user_data(
         try:
             users = session.query(User).filter(User.role != "admin").all()
             now_utc = _utc_now_naive()
+            cleared_pending = 0 if dry_run else _clear_stale_pending_content(session, now_utc)
+            cleared_telegram = (
+                {} if dry_run else _purge_stale_telegram_records(session, now_utc)
+            )
 
             for user in users:
                 if is_unpaid_signup_expired(session, user, now_utc=now_utc):
@@ -314,6 +445,7 @@ def purge_expired_user_data(
 
                 deleted_items, freed_bytes = _delete_user_files(user.id, upload_root)
                 deleted_convs, deleted_msgs = _delete_user_memory(session, user.id)
+                derived = _delete_user_derived_data(user.id)
                 session.commit()
 
                 info = {
@@ -325,6 +457,7 @@ def purge_expired_user_data(
                     "freed_bytes": freed_bytes,
                     "deleted_conversations": deleted_convs,
                     "deleted_messages": deleted_msgs,
+                    **derived,
                 }
                 results.append(info)
                 logger.info("Auto-purge selesai: %s", info)
@@ -333,6 +466,8 @@ def purge_expired_user_data(
                 "status": "ok",
                 "dry_run": dry_run,
                 "purged_count": len(results),
+                "cleared_pending_attachments": cleared_pending,
+                "cleared_telegram_records": cleared_telegram,
                 "details": results,
             }
         except Exception:

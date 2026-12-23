@@ -49,6 +49,7 @@ TEST_ADMIN_PASSWORD_HASH = hash_password(TEST_ADMIN_PASSWORD)
 
 
 class TelegramAdminApprovalTests(unittest.TestCase):
+    _admin_update_seq = 1000
 
     @classmethod
     def setUpClass(cls):
@@ -489,10 +490,23 @@ class TelegramAdminApprovalTests(unittest.TestCase):
 
     # --- Admin bot: unlinked admin boleh operasional, pribadi butuh link ---
 
-    def _post_admin_webhook(self, tg_user_id, text, secret="test-admin-secret", chat_id=None):
+    def _post_admin_webhook(
+        self,
+        tg_user_id,
+        text,
+        secret="test-admin-secret",
+        chat_id=None,
+        update_id=None,
+        chat_type="private",
+    ):
         from app.api import routes_telegram_admin_bot as adm
 
         sent = []
+        if update_id is None:
+            seq = TelegramAdminApprovalTests._admin_update_seq + 1
+            TelegramAdminApprovalTests._admin_update_seq = seq
+        else:
+            seq = update_id
 
         async def fake_send(token, chat_id_arg, msg):
             sent.append(msg)
@@ -502,15 +516,16 @@ class TelegramAdminApprovalTests(unittest.TestCase):
         with patch.object(adm, "OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET", secret), \
              patch.object(adm, "OMAI_ADMIN_TELEGRAM_BOT_TOKEN", "123:test"), \
              patch.object(adm, "OMAI_ADMIN_TELEGRAM_CHAT_IDS", allowed), \
+             patch.object(adm, "OMAI_TELEGRAM_BOT_TOKEN", "456:test-user"), \
              patch.object(adm, "_tg_send", side_effect=fake_send):
             response = self.client.post(
                 "/api/v1/telegram-admin/webhook",
                 json={
-                    "update_id": 1,
+                    "update_id": seq,
                     "message": {
                         "message_id": 1,
                         "from": {"id": tg_user_id, "is_bot": False, "first_name": "T"},
-                        "chat": {"id": tg_user_id, "type": "private"},
+                        "chat": {"id": tg_user_id, "type": chat_type},
                         "date": 0,
                         "text": text,
                     },
@@ -567,6 +582,196 @@ class TelegramAdminApprovalTests(unittest.TestCase):
         self.assertNotIn("/delete", joined, "HELP admin tidak boleh menyebut /delete")
         self.assertNotIn("/saldo", joined, "HELP admin tidak boleh menyebut /saldo")
         print("LULUS: HELP admin tanpa perintah file/saldo")
+
+
+    def test_23_admin_webhook_ignores_edited_duplicate_and_non_private(self):
+        from app.api import routes_telegram_admin_bot as adm
+
+        sent = []
+
+        async def fake_send(token, chat_id_arg, msg):
+            sent.append(msg)
+            return True, "ok"
+
+        seq = TelegramAdminApprovalTests._admin_update_seq + 1
+        TelegramAdminApprovalTests._admin_update_seq = seq
+        with patch.object(adm, "OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET", "test-admin-secret"), \
+             patch.object(adm, "OMAI_ADMIN_TELEGRAM_BOT_TOKEN", "123:test"), \
+             patch.object(adm, "OMAI_ADMIN_TELEGRAM_CHAT_IDS", "888010"), \
+             patch.object(adm, "_tg_send", side_effect=fake_send):
+            response = self.client.post(
+                "/api/v1/telegram-admin/webhook",
+                json={
+                    "update_id": seq,
+                    "edited_message": {
+                        "message_id": 2,
+                        "from": {"id": 888010, "is_bot": False},
+                        "chat": {"id": 888010, "type": "private"},
+                        "date": 0,
+                        "text": "/stats",
+                    },
+                },
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test-admin-secret"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(sent, [], "edited_message harus diabaikan")
+
+        first = self._post_admin_webhook(888010, "/stats", update_id=seq + 1)
+        self.assertTrue(first, "update pertama harus diproses")
+        duplicate = self._post_admin_webhook(888010, "/stats", update_id=seq + 1)
+        self.assertEqual(duplicate, [], "retry update_id sama harus diabaikan")
+
+        non_private = self._post_admin_webhook(888010, "/stats", chat_type="group")
+        self.assertEqual(non_private, [], "chat non-pribadi harus diabaikan")
+        print("LULUS: webhook admin menolak edited/duplikat/non-pribadi")
+
+    def test_24_admin_topup_updates_wallet_and_rate_limit_enforced(self):
+        from app.models.admin_action_log import AdminActionLog
+        from app.models.subscription import TokenTransaction, TokenWallet
+
+        sent = self._post_admin_webhook(
+            888020, f"/topup {self.regular_user.email} 1500"
+        )
+        self.assertTrue(any("diperbarui" in m for m in sent), sent)
+        wallet = (
+            self.db.query(TokenWallet)
+            .filter(TokenWallet.user_id == self.regular_user.id)
+            .first()
+        )
+        self.assertEqual(int(wallet.topup_balance), 1500)
+        txs = (
+            self.db.query(TokenTransaction)
+            .filter(TokenTransaction.user_id == self.regular_user.id)
+            .all()
+        )
+        self.assertEqual(len(txs), 1)
+        self.assertEqual(int(txs[0].amount), 1500)
+        self.assertEqual(int(txs[0].balance_after), 1500)
+
+        for i in range(20):
+            self.db.add(
+                AdminActionLog(
+                    admin_user_id=self.admin.id,
+                    admin_tg_id=888021,
+                    action="/topup",
+                    detail=f"fill-{i}",
+                )
+            )
+        self.db.commit()
+        limited = self._post_admin_webhook(
+            888021, f"/topup {self.regular_user.email} 100"
+        )
+        self.assertTrue(any("Batas" in m for m in limited), limited)
+        self.db.expire_all()
+        wallet = self.db.query(TokenWallet).filter_by(user_id=self.regular_user.id).one()
+        self.assertEqual(int(wallet.topup_balance), 1500, "rate limit tidak boleh mengubah saldo")
+        print("LULUS: topup atomik dan rate limit admin bekerja")
+
+    def test_25_admin_set_paket_single_active_no_duplicate_bonus(self):
+        from app.models.subscription import (
+            SubscriptionPlan,
+            TokenTransaction,
+            TokenWallet,
+            UserSubscription,
+        )
+
+        plan_a = SubscriptionPlan(
+            id=str(uuid.uuid4()),
+            code="reguler_tes",
+            name="Reguler Tes",
+            token_amount=500,
+            daily_token_limit=1000,
+            duration_days=30,
+            is_active=True,
+        )
+        plan_b = SubscriptionPlan(
+            id=str(uuid.uuid4()),
+            code="pro_tes",
+            name="Pro Tes",
+            token_amount=300,
+            daily_token_limit=2000,
+            duration_days=30,
+            is_active=True,
+        )
+        self.db.add_all([plan_a, plan_b])
+        self.db.commit()
+
+        sent = self._post_admin_webhook(
+            888030, f"/set_paket {self.regular_user.email} reguler_tes"
+        )
+        self.assertTrue(any("diaktifkan" in m.lower() for m in sent), sent)
+        subs = (
+            self.db.query(UserSubscription)
+            .filter(UserSubscription.user_id == self.regular_user.id)
+            .all()
+        )
+        self.assertEqual(len(subs), 1)
+        first_id = subs[0].id
+        wallet = self.db.query(TokenWallet).filter_by(user_id=self.regular_user.id).one()
+        self.assertEqual(int(wallet.topup_balance), 500)
+        tx_count = (
+            self.db.query(TokenTransaction)
+            .filter(TokenTransaction.user_id == self.regular_user.id)
+            .count()
+        )
+        self.assertEqual(tx_count, 1)
+
+        sent_repeat = self._post_admin_webhook(
+            888030, f"/set_paket {self.regular_user.email} reguler_tes"
+        )
+        self.assertTrue(any("diperpanjang" in m.lower() for m in sent_repeat), sent_repeat)
+        self.db.expire_all()
+        subs = (
+            self.db.query(UserSubscription)
+            .filter(UserSubscription.user_id == self.regular_user.id)
+            .all()
+        )
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(subs[0].id, first_id)
+        wallet = self.db.query(TokenWallet).filter_by(user_id=self.regular_user.id).one()
+        self.assertEqual(int(wallet.topup_balance), 500, "paket sama tidak boleh bonus dobel")
+        self.assertEqual(
+            self.db.query(TokenTransaction)
+            .filter(TokenTransaction.user_id == self.regular_user.id)
+            .count(),
+            1,
+        )
+
+        self._post_admin_webhook(
+            888030, f"/set_paket {self.regular_user.email} pro_tes"
+        )
+        self.db.expire_all()
+        subs = (
+            self.db.query(UserSubscription)
+            .filter(UserSubscription.user_id == self.regular_user.id)
+            .all()
+        )
+        active = [s for s in subs if s.status == "active"]
+        cancelled = [s for s in subs if s.status == "cancelled"]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].plan_id, plan_b.id)
+        self.assertEqual(len(cancelled), 1)
+        wallet = self.db.query(TokenWallet).filter_by(user_id=self.regular_user.id).one()
+        self.assertEqual(int(wallet.topup_balance), 800)
+        print("LULUS: set_paket hanya satu langganan aktif dan bonus tidak dobel")
+
+    def test_26_admin_dm_rate_limit_blocks_before_send(self):
+        from app.models.admin_action_log import AdminActionLog
+
+        for i in range(30):
+            self.db.add(
+                AdminActionLog(
+                    admin_user_id=self.admin.id,
+                    admin_tg_id=888040,
+                    action="/dm",
+                    detail=f"fill-{i}",
+                )
+            )
+        self.db.commit()
+        sent = self._post_admin_webhook(888040, "/dm 910001 halo")
+        self.assertTrue(any("Batas" in m for m in sent), sent)
+        self.assertFalse(any("Pesan dari Admin" in m for m in sent), sent)
+        print("LULUS: rate limit /dm menolak sebelum mengirim pesan")
 
 
 if __name__ == "__main__":

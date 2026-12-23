@@ -9,6 +9,7 @@ Gunakan bot utama untuk file sendiri.
 """
 
 import asyncio
+import hashlib
 import logging
 import secrets
 import shutil
@@ -30,7 +31,7 @@ from app.core.config import (
     OMAI_TELEGRAM_BOT_TOKEN,
 )
 from app.models.admin_action_log import AdminActionLog  # noqa: F401
-from app.models.database import get_db
+from app.models.database import SessionLocal, get_db
 from app.models.subscription import (
     SubscriptionPlan,
     TokenTransaction,
@@ -40,6 +41,7 @@ from app.models.subscription import (
 from app.models.telegram_central_link import TelegramCentralLink
 from app.models.token_usage import TokenUsage
 from app.models.user import User
+from app.services.telegram_bot_updates import claim_telegram_bot_update
 
 logger = logging.getLogger(__name__)
 WIT_TZ = ZoneInfo("Asia/Jayapura")
@@ -97,7 +99,7 @@ def _set_admin_commands(token: str) -> None:
             timeout=10.0,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Gagal setMyCommands bot: %s", exc)
+        logger.warning("Gagal setMyCommands bot: %s", type(exc).__name__)
 
 
 def _now_wit_naive() -> datetime:
@@ -119,12 +121,13 @@ async def _tg_send(bot_token: str, chat_id: int, text_msg: str) -> tuple[bool, s
             res = await client.post(url, json=payload)
             if res.status_code == 200 and res.json().get("ok"):
                 return True, "ok"
-            err = f"HTTP {res.status_code}: {res.text[:160]}"
+            err = f"HTTP {res.status_code}"
             logger.error("_tg_send gagal ke chat_id=%s: %s", chat_id, err)
             return False, err
     except Exception as exc:
-        logger.error("_tg_send exception ke chat_id=%s: %s", chat_id, str(exc))
-        return False, str(exc)
+        err = type(exc).__name__
+        logger.error("_tg_send exception ke chat_id=%s: %s", chat_id, err)
+        return False, err
 
 
 def _is_whitelisted_admin_tg_id(tg_user_id: int) -> bool:
@@ -158,6 +161,8 @@ def _is_admin_user(db: Session, tg_user_id: int) -> bool:
         .filter(
             TelegramCentralLink.telegram_user_id == tg_user_id,
             TelegramCentralLink.is_active.is_(True),
+            User.is_active.is_(True),
+            User.status == "active",
         )
         .first()
     )
@@ -165,7 +170,12 @@ def _is_admin_user(db: Session, tg_user_id: int) -> bool:
 
 
 def _get_or_create_wallet(db: Session, user_id: str) -> TokenWallet:
-    wallet = db.query(TokenWallet).filter(TokenWallet.user_id == user_id).first()
+    wallet = (
+        db.query(TokenWallet)
+        .filter(TokenWallet.user_id == user_id)
+        .with_for_update()
+        .first()
+    )
     if not wallet:
         wallet = TokenWallet(
             user_id=user_id,
@@ -209,6 +219,56 @@ ADMIN_ACTION_RATE_LIMIT = {
     "/dm": (30, 3600),
 }
 
+_ADMIN_BG_TASKS: set[asyncio.Task] = set()
+
+
+async def _run_admin_broadcast(
+    target_ids: list[int],
+    broadcast_body: str,
+    admin_chat_id: int,
+    admin_user_id: str | None,
+    admin_tg_id: int,
+    message_preview: str,
+) -> None:
+    sent = 0
+    failed = 0
+    try:
+        for target_id in target_ids:
+            ok, _ = await _tg_send(
+                OMAI_TELEGRAM_BOT_TOKEN,
+                int(target_id),
+                broadcast_body,
+            )
+            if ok:
+                sent += 1
+            else:
+                failed += 1
+            await asyncio.sleep(0.05)
+    except Exception as exc:
+        logger.error("Broadcast background gagal: %s", type(exc).__name__)
+    finally:
+        audit_db = SessionLocal()
+        try:
+            _log_admin_action(
+                audit_db,
+                action="/broadcast_done",
+                detail=f"target={len(target_ids)} sent={sent} failed={failed} msg={message_preview}",
+                admin_user_id=admin_user_id,
+                admin_tg_id=admin_tg_id,
+            )
+        except Exception:
+            pass
+        finally:
+            audit_db.close()
+    try:
+        await _tg_send(
+            OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
+            int(admin_chat_id),
+            f"✅ Broadcast selesai.\n• Total: {len(target_ids)}\n• Terkirim: {sent}\n• Gagal: {failed}",
+        )
+    except Exception:
+        pass
+
 
 def _check_admin_rate_limit(db: Session, action: str, admin_tg_id: int) -> str | None:
     limit = ADMIN_ACTION_RATE_LIMIT.get(action)
@@ -245,10 +305,22 @@ async def telegram_admin_webhook(
     ):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
-    update = await request.json()
-    msg = update.get("message") or update.get("edited_message")
+    try:
+        update = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Payload tidak valid.")
+    if not isinstance(update, dict):
+        raise HTTPException(status_code=400, detail="Payload harus berupa objek.")
+
+    if update.get("edited_message") is not None:
+        return {"ok": True, "ignored": True, "edited": True}
+    msg = update.get("message")
     if not isinstance(msg, dict):
         return {"ok": True}
+
+    update_id = update.get("update_id")
+    if isinstance(update_id, bool) or not isinstance(update_id, int):
+        raise HTTPException(status_code=400, detail="Update ID tidak valid.")
 
     chat = msg.get("chat") or {}
     sender = msg.get("from") or {}
@@ -256,8 +328,20 @@ async def telegram_admin_webhook(
     tg_user_id = sender.get("id")
     text_in = (msg.get("text") or "").strip()
 
-    if not chat_id or not tg_user_id or not text_in:
+    if (
+        not isinstance(chat_id, int)
+        or isinstance(chat_id, bool)
+        or not isinstance(tg_user_id, int)
+        or isinstance(tg_user_id, bool)
+    ):
+        return {"ok": True, "ignored": True}
+    if chat.get("type") != "private" or chat_id != tg_user_id:
+        return {"ok": True, "ignored": True, "non_private": True}
+    if not text_in:
         return {"ok": True}
+
+    if not claim_telegram_bot_update(db, "admin_bot", update_id):
+        return {"ok": True, "duplicate": True}
 
     # Cek apakah user sudah terlink (via TelegramCentralLink)
     linked_user = _get_linked_user(db, int(tg_user_id))
@@ -310,6 +394,7 @@ async def telegram_admin_webhook(
                 TelegramCentralLink.link_code_expires_at > datetime.utcnow(),
                 TelegramCentralLink.is_active.is_(True),
             )
+            .with_for_update()
             .first()
         )
 
@@ -329,6 +414,7 @@ async def telegram_admin_webhook(
                 TelegramCentralLink.telegram_user_id == tg_user_id,
                 TelegramCentralLink.is_active.is_(True),
             )
+            .with_for_update()
             .first()
         )
         if existing_link and existing_link.user_id != link_row.user_id:
@@ -454,36 +540,44 @@ async def telegram_admin_webhook(
                 "Tidak ada user aktif yang terhubung ke bot Telegram.",
             )
             return {"ok": True}
-        await _tg_send(
-            OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
-            int(chat_id),
-            f"📣 Memulai broadcast ke {len(links)} user...",
-        )
-        sent = 0
-        failed = 0
-        broadcast_body = f"📢 Pengumuman ONE MASTER AI\n\n{arg_str}"
-        for link in links:
-            ok, _ = await _tg_send(
-                OMAI_TELEGRAM_BOT_TOKEN,
-                int(link.telegram_user_id),
-                broadcast_body,
+        target_ids = [
+            int(link.telegram_user_id)
+            for link in links
+            if isinstance(link.telegram_user_id, int)
+            and not isinstance(link.telegram_user_id, bool)
+            and link.telegram_user_id > 0
+        ]
+        if not target_ids:
+            await _tg_send(
+                OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
+                int(chat_id),
+                "Tidak ada user aktif yang terhubung ke bot Telegram.",
             )
-            if ok:
-                sent += 1
-            else:
-                failed += 1
-            await asyncio.sleep(0.05)
+            return {"ok": True}
+        broadcast_body = f"📢 Pengumuman ONE MASTER AI\n\n{arg_str}"
         _log_admin_action(
             db, action="/broadcast",
-            detail=f"target={len(links)} sent={sent} failed={failed} msg={arg_str[:200]}",
+            detail=f"target={len(target_ids)} sent=0 failed=0 started msg={arg_str[:200]}",
             admin_user_id=admin_actor_id, admin_tg_id=int(tg_user_id),
         )
         await _tg_send(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
             int(chat_id),
-            f"✅ Broadcast selesai.\n• Total: {len(links)}\n• Terkirim: {sent}\n• Gagal: {failed}",
+            f"📣 Memulai broadcast ke {len(target_ids)} user...",
         )
-        return {"ok": True}
+        task = asyncio.create_task(
+            _run_admin_broadcast(
+                target_ids,
+                broadcast_body,
+                int(chat_id),
+                admin_actor_id,
+                int(tg_user_id),
+                arg_str[:200],
+            )
+        )
+        _ADMIN_BG_TASKS.add(task)
+        task.add_done_callback(_ADMIN_BG_TASKS.discard)
+        return {"ok": True, "broadcast_queued": len(target_ids)}
 
     if cmd in {"/dm", "/pesan"}:
         dm_parts = arg_str.split(None, 1)
@@ -519,6 +613,10 @@ async def telegram_admin_webhook(
                 int(chat_id),
                 f"❌ User '{target_key}' tidak ditemukan atau belum terhubung.",
             )
+            return {"ok": True}
+        rate_err = _check_admin_rate_limit(db, "/dm", int(tg_user_id))
+        if rate_err:
+            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
             return {"ok": True}
         ok, err = await _tg_send(
             OMAI_TELEGRAM_BOT_TOKEN,
@@ -636,13 +734,22 @@ async def telegram_admin_webhook(
                 "❌ Jumlah token tidak boleh 0.",
             )
             return {"ok": True}
-        u = db.query(User).filter(func.lower(User.email) == target_email.lower()).first()
+        u = (
+            db.query(User)
+            .filter(func.lower(User.email) == target_email.lower())
+            .with_for_update()
+            .first()
+        )
         if not u:
             await _tg_send(
                 OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
                 int(chat_id),
                 f"❌ User '{target_email}' tidak ditemukan.",
             )
+            return {"ok": True}
+        rate_err = _check_admin_rate_limit(db, "/topup", int(tg_user_id))
+        if rate_err:
+            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
             return {"ok": True}
         wallet = _get_or_create_wallet(db, u.id)
         new_bal = int(wallet.topup_balance or 0) + delta
@@ -696,7 +803,12 @@ async def telegram_admin_webhook(
             )
             return {"ok": True}
         target_email, plan_code = p_parts[0].strip(), p_parts[1].strip().lower()
-        u = db.query(User).filter(func.lower(User.email) == target_email.lower()).first()
+        u = (
+            db.query(User)
+            .filter(func.lower(User.email) == target_email.lower())
+            .with_for_update()
+            .first()
+        )
         if not u:
             await _tg_send(
                 OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
@@ -718,20 +830,53 @@ async def telegram_admin_webhook(
                 f"❌ Kode paket '{plan_code}' tidak ditemukan. Tersedia: {codes}",
             )
             return {"ok": True}
+        rate_err = _check_admin_rate_limit(db, "/set_paket", int(tg_user_id))
+        if rate_err:
+            await _tg_send(OMAI_ADMIN_TELEGRAM_BOT_TOKEN, int(chat_id), rate_err)
+            return {"ok": True}
         now = _now_wit_naive()
         duration = int(plan.duration_days or 30)
-        sub = UserSubscription(
-            id=str(uuid.uuid4()),
-            user_id=u.id,
-            plan_id=plan.id,
-            status="active",
-            daily_token_limit=int(plan.daily_token_limit or 0),
-            current_period_start=now,
-            current_period_end=now + timedelta(days=duration),
-            created_at=now,
+        active_subs = (
+            db.query(UserSubscription)
+            .filter(
+                UserSubscription.user_id == u.id,
+                UserSubscription.status == "active",
+            )
+            .with_for_update()
+            .all()
         )
-        db.add(sub)
-        bonus_tokens = int(plan.token_amount or 0)
+        existing_same = next(
+            (
+                item
+                for item in active_subs
+                if item.plan_id == plan.id and item.current_period_end > now
+            ),
+            None,
+        )
+        for item in active_subs:
+            if item is not existing_same:
+                item.status = "cancelled"
+        if existing_same is not None:
+            sub = existing_same
+            sub.daily_token_limit = int(plan.daily_token_limit or 0)
+            sub.current_period_start = now
+            sub.current_period_end = now + timedelta(days=duration)
+            bonus_tokens = 0
+            action_label = "diperpanjang"
+        else:
+            sub = UserSubscription(
+                id=str(uuid.uuid4()),
+                user_id=u.id,
+                plan_id=plan.id,
+                status="active",
+                daily_token_limit=int(plan.daily_token_limit or 0),
+                current_period_start=now,
+                current_period_end=now + timedelta(days=duration),
+                created_at=now,
+            )
+            db.add(sub)
+            bonus_tokens = int(plan.token_amount or 0)
+            action_label = "diaktifkan"
         new_bal: int | None = None
         if bonus_tokens > 0:
             wallet = _get_or_create_wallet(db, u.id)
@@ -761,7 +906,7 @@ async def telegram_admin_webhook(
             OMAI_ADMIN_TELEGRAM_BOT_TOKEN,
             int(chat_id),
             (
-                f"✅ Paket langganan diaktifkan.\n"
+                f"✅ Paket langganan {action_label}.\n"
                 f"• User: {u.email}\n"
                 f"• Paket: {plan.name} ({plan.code})\n"
                 f"• Masa aktif: {duration} hari (s/d {sub.current_period_end.strftime('%Y-%m-%d')})"

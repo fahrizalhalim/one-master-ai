@@ -181,6 +181,13 @@ def set_auto_sync_enabled(user_id: str, enabled: bool) -> bool:
     return bool(enabled)
 
 
+def purge_user_sync_prefs(user_id: str) -> None:
+    try:
+        _sync_pref_file(user_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def sync_telegram_link_conversation(
     db: Session,
     user_id: str,
@@ -256,7 +263,11 @@ def detect_conversation_source(db: Session, conversation_id: str) -> str:
 
         has_tg = (
             db.query(TelegramCentralUpdate.id)
-            .filter(TelegramCentralUpdate.conversation_id == str(conversation_id))
+            .join(
+                Message,
+                TelegramCentralUpdate.assistant_message_id == Message.id,
+            )
+            .filter(Message.conversation_id == str(conversation_id))
             .first()
             is not None
         )

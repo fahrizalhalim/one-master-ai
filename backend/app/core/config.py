@@ -109,3 +109,9 @@ OMAI_ADMIN_TELEGRAM_BOT_USERNAME = _get(
 ).lstrip("@")
 OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET = _get("OMAI_ADMIN_TELEGRAM_WEBHOOK_SECRET")
 OMAI_ADMIN_TELEGRAM_CHAT_IDS = _get("OMAI_ADMIN_TELEGRAM_CHAT_IDS", "")
+
+# Akun admin yang pemakaian Hermes Admin Bot-nya dicatat langsung ke ledger.
+HERMES_ADMIN_USER_ID = _get(
+    "HERMES_ADMIN_USER_ID",
+    "875d034a-6917-4849-b049-1a98cf26789b",
+)

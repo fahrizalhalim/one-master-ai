@@ -502,6 +502,14 @@ def test_automation_refine_parse_failure_still_bills_provider_usage():
         raw_mock = AsyncMock()
         with (
             patch("app.models.database.SessionLocal", Session),
+            patch.dict(
+                os.environ,
+                {
+                    "AUTOMATION_TELEGRAM_BOT_TOKEN": "test-token",
+                    "AUTOMATION_TELEGRAM_ADMIN_CHAT_ID": "123456",
+                },
+                clear=False,
+            ),
             patch(
                 "app.services.automation_builder.get_llm_credentials",
                 lambda: ("http://llm.invalid/v1", "key", "model-refine"),

@@ -68,6 +68,63 @@ def _get_wallet(db: Session, user_id: str) -> TokenWallet:
 
 
 
+def record_direct_usage(
+    db: Session,
+    user: User,
+    *,
+    skill: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    model: str | None = None,
+    reference: str | None = None,
+    description: str = "",
+) -> TokenUsage:
+    """Catat pemakaian non-reservasi sekaligus potong saldo dan ledger."""
+    locked_user = _lock_user(db, user.id)
+    if locked_user is None:
+        raise HTTPException(status_code=404, detail="Akun pengguna tidak ditemukan.")
+
+    wallet = _get_wallet(db, locked_user.id)
+    now = utc_now()
+    billed = max(0, int(total_tokens or 0))
+    wallet.topup_balance = int(wallet.topup_balance or 0) - billed
+    wallet.updated_at = now
+
+    usage = TokenUsage(
+        user_id=locked_user.id,
+        skill=skill,
+        prompt_tokens=int(prompt_tokens or 0),
+        completion_tokens=int(completion_tokens or 0),
+        total_tokens=billed,
+        package_tokens=0,
+        reservation_id=None,
+        model=model,
+        created_at=now,
+    )
+    db.add(usage)
+
+    tx_reference = (reference or f"direct:{uuid.uuid4()}").strip()[:100]
+    db.add(
+        TokenTransaction(
+            id=str(uuid.uuid4()),
+            user_id=locked_user.id,
+            transaction_type="usage",
+            amount=-billed,
+            balance_after=int(wallet.topup_balance),
+            reference=tx_reference,
+            description=(
+                description
+                or f"Pemakaian AI langsung: {billed} token "
+                f"(prompt={usage.prompt_tokens}, completion={usage.completion_tokens})."
+            ),
+            reservation_id=None,
+            created_at=now,
+        )
+    )
+    return usage
+
+
 def reserve_tokens(
     db: Session,
     user: User,
@@ -305,6 +362,13 @@ def reserve_tokens(
 
         db.commit()
         db.refresh(reservation)
+        try:
+            from app.services import metrics_service as metrics
+
+            metrics.inc("reservations_created")
+            metrics.inc("reserved_tokens_total", float(reserved_topup))
+        except Exception:
+            pass
 
         # Atribut sementara ini tidak disimpan ke database.
         # Pemanggil meneruskannya ke batas output provider.
@@ -429,6 +493,13 @@ def cancel_reservation(
             )
 
         db.commit()
+        try:
+            from app.services import metrics_service as metrics
+
+            metrics.inc("reservations_cancelled")
+            metrics.inc("cancelled_refund_tokens_total", float(topup_refund))
+        except Exception:
+            pass
 
     except Exception:
         db.rollback()
@@ -496,6 +567,12 @@ def purge_expired_token_reservations(db: Session) -> int:
 
     if purged > 0:
         db.commit()
+        try:
+            from app.services import metrics_service as metrics
+
+            metrics.inc("reservations_expired_cancelled", float(purged))
+        except Exception:
+            pass
 
     return purged
 
@@ -644,7 +721,7 @@ def complete_reservation(
                 package_tokens=package_tokens,
                 reservation_id=reservation.id,
                 model=model,
-                created_at=reservation.created_at,
+                created_at=utc_now(),
             )
         )
 
@@ -668,6 +745,19 @@ def complete_reservation(
         )
 
         db.commit()
+        try:
+            from app.services import metrics_service as metrics
+
+            metrics.inc("reservation_settlements")
+            metrics.inc("settlement_reserved_tokens_total", float(effective_reserved_topup))
+            metrics.inc("settled_tokens_total", float(topup_actual))
+            if topup_refund > 0:
+                metrics.inc("settlement_refund_tokens_total", float(topup_refund))
+            if extra > 0:
+                metrics.inc("settlement_overage_count")
+                metrics.inc("settlement_overage_tokens_total", float(extra))
+        except Exception:
+            pass
 
     except Exception:
         db.rollback()

@@ -19,6 +19,7 @@ from app.services.token_service import (
     reserve_tokens,
     cancel_reservation,
     complete_reservation,
+    record_direct_usage,
 )
 
 router = APIRouter()
@@ -441,17 +442,15 @@ async def chat_proxy(
             ) from exc
 
     else:
-        # Administrator tidak menggunakan reservasi, tetapi statistik
-        # pemakaian tetap dicatat.
-        db.add(
-            TokenUsage(
-                user_id=user.id,
-                skill="open_webui",
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=actual_tokens,
-                model=usage_model,
-            )
+        record_direct_usage(
+            db,
+            user,
+            skill="open_webui",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=actual_tokens,
+            model=usage_model,
+            description="Pemakaian proxy Open WebUI (tanpa reservasi).",
         )
         db.commit()
 

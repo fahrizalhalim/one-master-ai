@@ -35,6 +35,10 @@ from app.models.telegram_rate_limit import TelegramRateLimit  # noqa: F401
 from app.models.telegram_update import TelegramUpdate  # noqa: F401
 from app.models.telegram_central_link import TelegramCentralLink  # noqa: F401
 from app.models.telegram_central_update import TelegramCentralUpdate  # noqa: F401
+from app.models.telegram_bot_update import TelegramBotUpdate  # noqa: F401
+from app.models.telegram_action_nonce import TelegramActionNonce  # noqa: F401
+from app.models.telegram_followup_job import TelegramFollowupJob  # noqa: F401
+from app.models.telegram_qa_state import TelegramQaState  # noqa: F401
 from app.models.academic_integrity import AcademicIntegrityCheck  # noqa: F401
 from app.models.user import User  # noqa: F401 — pastikan model terdaftar
 from app.models.rate_limit import LoginRateLimitAttempt  # noqa: F401
@@ -50,10 +54,12 @@ import logging
 from contextlib import asynccontextmanager
 from app.services.purge_service import purge_expired_user_data
 from app.services.telegram_monitor_service import run_telegram_monitor_cycle
+from app.services.meter_reconciliation_service import run_scheduled_reconciliation
 
 logger = logging.getLogger("oma.main")
 PURGE_INTERVAL_SECONDS = 5 * 60
 TELEGRAM_MONITOR_INTERVAL_SECONDS = 60
+RECONCILIATION_INTERVAL_SECONDS = 60 * 60
 
 # Buat tabel otomatis saat startup (untuk tabel baru seperti users_jwt)
 Base.metadata.create_all(bind=engine)
@@ -91,16 +97,36 @@ async def _auto_telegram_monitor_loop():
         await asyncio.sleep(TELEGRAM_MONITOR_INTERVAL_SECONDS)
 
 
+async def _auto_reconciliation_loop():
+    await asyncio.sleep(45)
+    while True:
+        try:
+            report = await asyncio.to_thread(run_scheduled_reconciliation)
+            if report.get("status") == "warning":
+                logger.warning(
+                    "Rekonsiliasi meter berkala: issues=%s warnings=%s",
+                    report.get("issues_count"),
+                    report.get("warnings_count"),
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("Gagal menjalankan rekonsiliasi meter berkala.")
+        await asyncio.sleep(RECONCILIATION_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     purge_task = asyncio.create_task(_auto_purge_loop())
     monitor_task = asyncio.create_task(_auto_telegram_monitor_loop())
+    reconcile_task = asyncio.create_task(_auto_reconciliation_loop())
     try:
         yield
     finally:
         purge_task.cancel()
         monitor_task.cancel()
-        for task in (purge_task, monitor_task):
+        reconcile_task.cancel()
+        for task in (purge_task, monitor_task, reconcile_task):
             try:
                 await task
             except asyncio.CancelledError:

@@ -1,9 +1,9 @@
 """Endpoint SuperAdmin: kelola user & skill (khusus role=admin)."""
 
+import hashlib
+import json
 import secrets
 import uuid
-from datetime import timedelta
-
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -22,8 +22,10 @@ from sqlalchemy import and_, func, or_, text
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.models.admin_action_log import AdminActionLog
 from app.models.conversation import Conversation, Message
 from app.models.database import engine, get_db
+from app.models.rate_limit import LoginRateLimitAttempt
 from app.models.refresh_session import RefreshSession
 from app.models.token_usage import TokenUsage
 from app.models.sumopod_model_quota import SumopodModelQuota
@@ -37,6 +39,7 @@ from app.models.topup import TopUpRequest
 from app.models.user import User
 from app.models.telegram_central_update import TelegramCentralUpdate
 from app.models.telegram_central_link import TelegramCentralLink
+from app.models.telegram_followup_job import TelegramFollowupJob
 from app.models.telegram_account import TelegramAccount
 from app.services.master_agent import SKILLS_DIR
 from app.api.routes_telegram import activate_telegram_account
@@ -55,12 +58,74 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
-def verify_admin_password(admin: User, password: str) -> None:
+ADMIN_PASSWORD_MAX_ATTEMPTS = 5
+ADMIN_PASSWORD_WINDOW_SECONDS = 15 * 60
+
+
+def _admin_password_key_hash(admin_id: str) -> str:
+    return hashlib.sha256(
+        f"admin-password:{admin_id}".encode("utf-8")
+    ).hexdigest()
+
+
+def verify_admin_password(admin: User, password: str, db: Session) -> None:
+    key_hash = _admin_password_key_hash(str(admin.id))
+    now = utc_now()
+    cutoff = now - timedelta(seconds=ADMIN_PASSWORD_WINDOW_SECONDS)
+
+    db.query(LoginRateLimitAttempt).filter(
+        LoginRateLimitAttempt.key_hash == key_hash,
+        LoginRateLimitAttempt.created_at < cutoff,
+    ).delete(synchronize_session=False)
+
+    recent_failures = (
+        db.query(LoginRateLimitAttempt)
+        .filter(
+            LoginRateLimitAttempt.key_hash == key_hash,
+            LoginRateLimitAttempt.created_at >= cutoff,
+        )
+        .count()
+    )
+    if recent_failures >= ADMIN_PASSWORD_MAX_ATTEMPTS:
+        db.commit()
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Terlalu banyak percobaan password admin yang salah. "
+                "Silakan coba lagi dalam 15 menit."
+            ),
+            headers={"Retry-After": str(ADMIN_PASSWORD_WINDOW_SECONDS)},
+        )
+
     if not password or not verify_password(password, admin.password_hash):
+        db.add(LoginRateLimitAttempt(key_hash=key_hash, created_at=now))
+        db.commit()
         raise HTTPException(
             status_code=401,
             detail="Password admin salah. Tindakan dibatalkan.",
         )
+
+    db.query(LoginRateLimitAttempt).filter(
+        LoginRateLimitAttempt.key_hash == key_hash
+    ).delete(synchronize_session=False)
+    db.commit()
+
+
+def _log_token_history_delete(
+    db: Session,
+    admin: User,
+    action: str,
+    detail: dict,
+) -> None:
+    db.add(
+        AdminActionLog(
+            admin_user_id=admin.id,
+            action=action,
+            target_email=None,
+            detail=json.dumps(detail, ensure_ascii=False),
+            created_at=utc_now(),
+        )
+    )
 
 
 # ---------- Schemas ----------
@@ -234,7 +299,7 @@ def settle_reservation_as_admin(
     db: Session = Depends(get_db),
 ):
     """Setujui settlement berdasarkan bukti usage AI yang tersimpan."""
-    verify_admin_password(admin, payload.admin_password)
+    verify_admin_password(admin, payload.admin_password, db)
 
     reservation = db.get(TokenReservation, reservation_id)
     if reservation is None:
@@ -348,7 +413,7 @@ def release_expired_reservations_as_admin(
     db: Session = Depends(get_db),
 ):
     """Lepas seluruh reservasi pending kedaluwarsa yang belum memiliki hasil AI."""
-    verify_admin_password(admin, payload.admin_password)
+    verify_admin_password(admin, payload.admin_password, db)
     now_utc = datetime.utcnow()
     expired_rows = (
         db.query(TokenReservation)
@@ -387,7 +452,7 @@ def cancel_reservation_as_admin(
     db: Session = Depends(get_db),
 ):
     """Batalkan reservasi pending/needs_review melalui persetujuan Admin."""
-    verify_admin_password(admin, payload.admin_password)
+    verify_admin_password(admin, payload.admin_password, db)
 
     cancel_reservation(
         db=db,
@@ -411,7 +476,7 @@ def dismiss_cancelled_reservation_review(
     db: Session = Depends(get_db),
 ):
     """Arsipkan bukti hasil AI pada reservasi yang sudah dibatalkan tanpa memotong saldo ulang."""
-    verify_admin_password(admin, payload.admin_password)
+    verify_admin_password(admin, payload.admin_password, db)
 
     reservation = db.get(TokenReservation, reservation_id)
     if reservation is None:
@@ -631,18 +696,23 @@ def list_sumopod_models(admin: User = Depends(require_admin), db: Session = Depe
         base_usd = float(q.spend_at_calibration_usd or 0.0)
         latest_usd = float(q.latest_key_spend_usd or 0.0)
         spent_usd = max(0.0, latest_usd - base_usd)
+        tokens_calibrated = init_tok > 0
+        credit_calibrated = cal_usd > 0
         items.append({
             "model_name": q.model_name,
             "display_name": q.display_name or q.model_name,
             "is_default": q.model_name == default_model,
             "initial_tokens": init_tok,
             "used_tokens_since_calibration": int(used_tok),
-            "remaining_tokens": init_tok - int(used_tok),
+            "remaining_tokens": max(0, init_tok - int(used_tok)) if tokens_calibrated else 0,
             "total_used_tokens": int(total_tok),
+            "tokens_calibrated": tokens_calibrated,
+            "credit_calibrated": credit_calibrated,
+            "is_configured": tokens_calibrated or credit_calibrated,
             "calibrated_credit_usd": round(cal_usd, 6),
             "latest_key_spend_usd": round(latest_usd, 6),
             "spent_since_calibration_usd": round(spent_usd, 6),
-            "remaining_credit_usd": round(cal_usd - spent_usd, 6) if (cal_usd > 0 or base_usd > 0) else 0.0,
+            "remaining_credit_usd": max(0.0, round(cal_usd - spent_usd, 6)) if credit_calibrated else 0.0,
             "last_response_cost_usd": round(float(q.last_response_cost_usd or 0.0), 6),
             "calibrated_at": q.calibrated_at.isoformat() + "Z",
             "updated_at": q.updated_at.isoformat() + "Z",
@@ -658,7 +728,7 @@ def sync_sumopod_models(admin: User = Depends(require_admin)):
 
 @router.post("/sumopod-models")
 def calibrate_sumopod_model(data: SumopodCalibrationRequest, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     mname = (data.model_name or "").strip()
     if not mname or len(mname) > 100:
         raise HTTPException(status_code=422, detail="Nama model tidak valid.")
@@ -768,7 +838,7 @@ def reset_token_balance(
     db: Session = Depends(get_db),
 ):
     """Reset hanya saldo wallet pengguna; riwayat pemakaian tetap utuh."""
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     target = _lock_user(db, user_id)
     if target is None:
         raise HTTPException(status_code=404, detail="User tidak ditemukan.")
@@ -875,7 +945,7 @@ def add_daily_token_limit(
     db: Session = Depends(get_db),
 ):
     """Menambahkan batas token harian pengguna dengan persetujuan password admin."""
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     if data.amount <= 0 or data.amount > 10_000_000_000:
         raise HTTPException(
             status_code=422,
@@ -984,7 +1054,7 @@ def add_token_balance(
     db: Session = Depends(get_db),
 ):
     """Menambahkan saldo token secara manual oleh admin."""
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     if data.amount <= 0 or data.amount > 9_000_000_000_000_000:
         raise HTTPException(
             status_code=422,
@@ -1065,7 +1135,7 @@ def delete_token_transaction_history(
     db: Session = Depends(get_db),
 ):
     """Hapus riwayat transaksi token terpilih dengan persetujuan password admin."""
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
 
     clean_ids = list(dict.fromkeys(str(item or "").strip() for item in (data.transaction_ids or []) if str(item or "").strip()))
     if not clean_ids:
@@ -1082,7 +1152,10 @@ def delete_token_transaction_history(
     try:
         rows = (
             db.query(TokenTransaction)
-            .filter(TokenTransaction.id.in_(clean_ids))
+            .filter(
+                TokenTransaction.id.in_(clean_ids),
+                TokenTransaction.deleted_at.is_(None),
+            )
             .with_for_update()
             .all()
         )
@@ -1093,12 +1166,27 @@ def delete_token_transaction_history(
                 detail="Riwayat transaksi tidak ditemukan.",
             )
 
+        now = utc_now()
+        deleted_ids = [row.id for row in rows]
         for row in rows:
-            db.delete(row)
+            row.deleted_at = now
 
+        _log_token_history_delete(
+            db,
+            admin,
+            "token_history_delete",
+            {
+                "deleted_count": deleted_count,
+                "transaction_ids": deleted_ids,
+                "deleted_at": now.isoformat(),
+            },
+        )
         db.commit()
         return {
-            "detail": f"Berhasil menghapus {deleted_count} riwayat transaksi token.",
+            "detail": (
+                f"Berhasil menghapus {deleted_count} riwayat transaksi token "
+                "(diarsipkan untuk audit)."
+            ),
             "deleted_count": deleted_count,
         }
     except HTTPException:
@@ -1116,22 +1204,40 @@ def delete_all_token_transaction_history(
     db: Session = Depends(get_db),
 ):
     """Hapus seluruh riwayat transaksi token dengan persetujuan password admin."""
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
 
     try:
-        deleted_count = db.query(TokenTransaction).delete(synchronize_session=False)
+        now = utc_now()
+        deleted_count = (
+            db.query(TokenTransaction)
+            .filter(TokenTransaction.deleted_at.is_(None))
+            .update({TokenTransaction.deleted_at: now}, synchronize_session=False)
+        )
         if deleted_count == 0:
             db.rollback()
             raise HTTPException(
                 status_code=404,
                 detail="Tidak ada riwayat transaksi token untuk dihapus.",
             )
+        _log_token_history_delete(
+            db,
+            admin,
+            "token_history_delete_all",
+            {
+                "deleted_count": int(deleted_count),
+                "deleted_at": now.isoformat(),
+            },
+        )
         db.commit()
         return {
-            "detail": f"Seluruh riwayat transaksi token ({deleted_count:,} catatan) berhasil dihapus.",
-            "deleted_count": deleted_count,
+            "detail": (
+                f"Seluruh riwayat transaksi token ({deleted_count:,} catatan) "
+                "berhasil dihapus (diarsipkan untuk audit)."
+            ),
+            "deleted_count": int(deleted_count),
         }
     except HTTPException:
+        db.rollback()
         raise
     except Exception:
         db.rollback()
@@ -1162,6 +1268,7 @@ def token_transaction_history(
     query = (
         db.query(TokenTransaction, User.email, User.full_name)
         .join(User, User.id == TokenTransaction.user_id)
+        .filter(TokenTransaction.deleted_at.is_(None))
     )
 
     if user_id:
@@ -1292,7 +1399,7 @@ def set_role(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     if data.role not in ("user", "admin"):
         raise HTTPException(status_code=422, detail="Role harus 'user' atau 'admin'.")
     target = db.get(User, user_id)
@@ -1325,7 +1432,7 @@ def set_active(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     target = db.get(User, user_id)
     if target is None:
         raise HTTPException(status_code=404, detail="User tidak ditemukan.")
@@ -1354,7 +1461,7 @@ def delete_user(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     target = db.get(User, user_id)
     if target is None:
         raise HTTPException(status_code=404, detail="User tidak ditemukan.")
@@ -1372,7 +1479,7 @@ def reset_password(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
     if len(data.new_password) < 8:
         raise HTTPException(status_code=422, detail="Password minimal 8 karakter.")
     target = db.get(User, user_id)
@@ -1585,24 +1692,8 @@ def telegram_central_review(
                 User.id.is_(None),
                 func.lower(User.email) != "bahulabihu@gmail.com",
             ),
-            or_(
-                and_(
-                    TelegramCentralUpdate.status == "needs_review",
-                    TelegramCentralUpdate.error_code.in_([
-                        "chat_result_uncertain",
-                        "chat_processing_uncertain",
-                        "telegram_delivery_uncertain",
-                        "reservation_or_user_missing",
-                    ]),
-                ),
-                and_(
-                    TelegramCentralUpdate.status == "reply_pending",
-                    TelegramCentralUpdate.error_code == "telegram_send_failed",
-                ),
-                and_(
-                    TelegramCentralUpdate.status == "processing",
-                    TelegramCentralUpdate.error_code == "admin_delivery_in_progress",
-                ),
+            TelegramCentralUpdate.status.in_(
+                ["needs_review", "reply_pending", "processing"]
             )
         )
         .order_by(TelegramCentralUpdate.created_at.desc())
@@ -1646,7 +1737,7 @@ async def retry_telegram_central_delivery(
     Kirim ulang jawaban tersimpan setelah verifikasi Admin.
     Tidak menjalankan AI dan tidak melakukan settlement token ulang.
     """
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
 
     # Import lokal menghindari ketergantungan import silang saat startup.
     from app.api.routes_telegram_central import (
@@ -1763,7 +1854,7 @@ async def recover_telegram_central_saved_reply(
     lalu kirim jawaban AI yang sudah tersimpan dan settled.
     Tidak menjalankan AI atau settlement ulang.
     """
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
 
     from app.api.routes_telegram_central import (
         _acquire_delivery_lock,
@@ -2026,7 +2117,7 @@ def close_telegram_central_case(
     db: Session = Depends(get_db),
 ):
     """Tutup kasus anomali Telegram Pusat secara manual oleh Administrator."""
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
 
     from app.api.routes_telegram_central import (
         _acquire_delivery_lock,
@@ -2112,6 +2203,281 @@ def close_telegram_central_case(
         _release_delivery_lock(connection)
 
 
+@router.get("/telegram-central/followup-jobs")
+def telegram_central_followup_jobs(
+    status_filter: str | None = None,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Daftar job tindak lanjut file bot pusat beserta status reservasinya."""
+    allowed_statuses = {
+        "pending",
+        "processing",
+        "completed",
+        "failed",
+        "needs_review",
+    }
+    if status_filter and status_filter not in allowed_statuses:
+        raise HTTPException(
+            status_code=400,
+            detail="Filter status job tindak lanjut tidak valid.",
+        )
+
+    hidden_filter = or_(
+        User.id.is_(None),
+        func.lower(User.email) != "bahulabihu@gmail.com",
+    )
+
+    counts_query = (
+        db.query(
+            TelegramFollowupJob.status,
+            func.count(TelegramFollowupJob.id),
+        )
+        .outerjoin(User, User.id == TelegramFollowupJob.user_id)
+        .filter(hidden_filter)
+        .group_by(TelegramFollowupJob.status)
+    )
+    counts = {status: int(total or 0) for status, total in counts_query.all()}
+
+    query = (
+        db.query(
+            TelegramFollowupJob,
+            User.email,
+            User.full_name,
+        )
+        .outerjoin(User, User.id == TelegramFollowupJob.user_id)
+        .filter(hidden_filter)
+    )
+    if status_filter:
+        query = query.filter(TelegramFollowupJob.status == status_filter)
+    rows = (
+        query.order_by(TelegramFollowupJob.updated_at.desc())
+        .limit(100)
+        .all()
+    )
+
+    payload_by_job: dict[str, dict] = {}
+    refs: list[str] = []
+    for job, _email, _full_name in rows:
+        try:
+            payload = json.loads(job.payload_json or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        payload_by_job[job.id] = payload
+        ref = str(payload.get("res_ref") or "").strip()
+        if ref:
+            refs.append(ref)
+
+    reservation_by_ref: dict[str, TokenReservation] = {}
+    if refs:
+        for resv in (
+            db.query(TokenReservation)
+            .filter(TokenReservation.reference.in_(set(refs)))
+            .all()
+        ):
+            reservation_by_ref[str(resv.reference)] = resv
+
+    items = []
+    for job, email, full_name in rows:
+        payload = payload_by_job.get(job.id, {})
+        res_ref = str(payload.get("res_ref") or "").strip()
+        resv = reservation_by_ref.get(res_ref)
+        reservation_status = resv.status if resv is not None else None
+        actual_tokens = int(resv.actual_tokens or 0) if resv is not None else 0
+        has_blocking_reservation = resv is not None and not (
+            resv.status == "cancelled" and actual_tokens == 0
+        )
+        retry_allowed = (
+            job.status in {"failed", "needs_review"}
+            and not has_blocking_reservation
+        )
+        close_allowed = job.status not in {"completed", "failed"}
+        items.append(
+            {
+                "id": job.id,
+                "user_id": job.user_id,
+                "email": email,
+                "full_name": full_name,
+                "file_id": job.file_id,
+                "option_index": job.option_index,
+                "chosen": str(payload.get("chosen") or ""),
+                "file_name": str(payload.get("file_name") or ""),
+                "status": job.status,
+                "attempts": int(job.attempts or 0),
+                "error_code": job.error_code,
+                "reservation_status": reservation_status,
+                "reservation_actual_tokens": actual_tokens,
+                "retry_allowed": retry_allowed,
+                "close_allowed": close_allowed,
+                "created_at": job.created_at.isoformat() if job.created_at else None,
+                "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+                "completed_at": (
+                    job.completed_at.isoformat() if job.completed_at else None
+                ),
+            }
+        )
+
+    return {
+        "items": items,
+        "count": len(items),
+        "counts": counts,
+    }
+
+
+def _followup_job_reservation_reference(job: TelegramFollowupJob) -> str:
+    try:
+        payload = json.loads(job.payload_json or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return str(payload.get("res_ref") or f"telegram-central:fu:{job.id}")
+
+
+@router.post("/telegram-central/followup-jobs/{job_id}/retry")
+async def retry_telegram_central_followup_job(
+    job_id: str,
+    data: AdminPasswordRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Jadwalkan ulang job tindak lanjut yang gagal tanpa menagih ulang."""
+    verify_admin_password(admin, data.admin_password, db)
+
+    job = (
+        db.query(TelegramFollowupJob)
+        .filter(TelegramFollowupJob.id == job_id)
+        .with_for_update()
+        .first()
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Job tindak lanjut tidak ditemukan.",
+        )
+    if job.status == "completed":
+        return {
+            "ok": True,
+            "job_id": job.id,
+            "status": job.status,
+            "detail": "Job tindak lanjut ini sudah selesai.",
+        }
+    if job.status in {"pending", "processing"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Job tindak lanjut masih diproses atau menunggu antrean.",
+        )
+
+    res_ref = _followup_job_reservation_reference(job)
+    existing = (
+        db.query(TokenReservation)
+        .filter(TokenReservation.reference == res_ref)
+        .first()
+    )
+    if existing is not None and not (
+        existing.status == "cancelled" and (existing.actual_tokens or 0) == 0
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Reservasi untuk job ini sudah tercatat. Retry otomatis ditolak "
+                "untuk mencegah penagihan ganda; periksa File Saya atau tangani manual."
+            ),
+        )
+
+    job.status = "pending"
+    job.error_code = None
+    job.attempts = 0
+    job.completed_at = None
+    job.updated_at = utc_now()
+    db.commit()
+
+    from app.api.routes_telegram_central import _schedule_followup_job
+
+    _schedule_followup_job(job.id)
+    return {
+        "ok": True,
+        "job_id": job.id,
+        "status": job.status,
+        "detail": "Job tindak lanjut dijadwalkan ulang di latar belakang.",
+    }
+
+
+@router.post("/telegram-central/followup-jobs/{job_id}/close")
+def close_telegram_central_followup_job(
+    job_id: str,
+    data: AdminPasswordRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Tutup job tindak lanjut secara manual dan lepaskan reservasi terbuka."""
+    verify_admin_password(admin, data.admin_password, db)
+
+    job = (
+        db.query(TelegramFollowupJob)
+        .filter(TelegramFollowupJob.id == job_id)
+        .with_for_update()
+        .first()
+    )
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Job tindak lanjut tidak ditemukan.",
+        )
+    if job.status in {"completed", "failed"}:
+        return {
+            "ok": True,
+            "job_id": job.id,
+            "status": job.status,
+            "error_code": job.error_code,
+            "detail": "Job tindak lanjut ini sudah berstatus selesai/ditutup.",
+        }
+
+    res_ref = _followup_job_reservation_reference(job)
+    open_reservations = (
+        db.query(TokenReservation)
+        .filter(
+            TokenReservation.reference == res_ref,
+            TokenReservation.status.in_(["pending", "needs_review"]),
+        )
+        .all()
+    )
+    refunded_count = 0
+    for resv in open_reservations:
+        has_result = (
+            db.query(TokenReservationResult.reservation_id)
+            .filter(TokenReservationResult.reservation_id == resv.id)
+            .first()
+        )
+        if has_result is None:
+            cancel_reservation(
+                db=db,
+                reservation_id=resv.id,
+                allow_needs_review=True,
+            )
+            refunded_count += 1
+
+    now = utc_now()
+    job.status = "failed"
+    job.error_code = "closed_by_admin"
+    job.completed_at = now
+    job.updated_at = now
+    db.commit()
+
+    detail = f"Job tindak lanjut {job_id} berhasil ditutup oleh Admin."
+    if refunded_count > 0:
+        detail += f" ({refunded_count} reservasi tertunda otomatis di-refund)."
+    return {
+        "ok": True,
+        "job_id": job.id,
+        "status": job.status,
+        "error_code": job.error_code,
+        "detail": detail,
+    }
+
+
 @router.get("/telegram-central/webhook-info")
 def get_telegram_central_webhook_info(
     admin: User = Depends(require_admin),
@@ -2164,10 +2530,11 @@ def get_telegram_central_webhook_info(
 def set_telegram_central_webhook(
     data: AdminPasswordRequest,
     admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
 ):
     """Pasang webhook bot pusat setelah verifikasi identitas dan password Admin."""
 
-    verify_admin_password(admin, data.admin_password)
+    verify_admin_password(admin, data.admin_password, db)
 
     if not OMAI_TELEGRAM_BOT_TOKEN:
         raise HTTPException(
@@ -2280,6 +2647,42 @@ def get_admin_monitoring_overview(
         raise HTTPException(status_code=403, detail="Akses khusus administrator.")
     from app.services.billing_automation_service import build_admin_monitoring_overview
     return build_admin_monitoring_overview(db)
+
+
+@router.get("/system/security-readiness")
+def get_admin_security_readiness(
+    admin: User = Depends(require_admin),
+):
+    """Status kesiapan rotasi rahasia (tanpa membocorkan nilai secret)."""
+    from app.services.security_readiness_service import get_secret_rotation_readiness
+
+    return get_secret_rotation_readiness()
+
+
+@router.get("/monitoring/reconciliation")
+def get_admin_reconciliation(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Rekonsiliasi meter Sumopod, usage admin Hermes, dan reservasi token."""
+    from app.services.meter_reconciliation_service import (
+        load_last_reconciliation_report,
+        reconcile_meters,
+    )
+
+    report = reconcile_meters(db)
+    report["last_scheduled"] = load_last_reconciliation_report()
+    return report
+
+
+@router.get("/monitoring/metrics")
+def get_admin_runtime_metrics(
+    admin: User = Depends(require_admin),
+):
+    """Metrik runtime in-process: cache, transkripsi, ekstraksi, settlement."""
+    from app.services import metrics_service as metrics
+
+    return metrics.snapshot()
 
 
 @router.post("/monitoring/reset-circuit-breaker")
