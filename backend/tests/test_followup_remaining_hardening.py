@@ -336,3 +336,92 @@ def test_export_helper_no_cross_conversation_and_clarification_confirm(monkeypat
         assert ok["doc_ref"]["file_id"] == called[0]["file_id"]
     finally:
         db.close()
+
+
+def test_export_helper_falls_back_to_prior_conversation_and_ignores_notices(monkeypatch):
+    from app.models.conversation import Conversation, Message
+    from app.models.database import Base, SessionLocal, engine
+    from app.models.user import User
+    from app.services import telegram_workspace_service as ws_tg
+    import app.services.document_title_helper as dth
+
+    Base.metadata.create_all(bind=engine)
+    called = []
+    monkeypatch.setattr(ws_tg, "create_user_document", lambda **kw: called.append(kw) or {})
+    monkeypatch.setattr(dth, "resolve_document_title", lambda *a, **k: "RPS OBE Data Science")
+
+    db = SessionLocal()
+    try:
+        user = User(
+            email=f"export-fallback-{uuid.uuid4().hex}@test.local",
+            password_hash="x",
+            role="user",
+            status="active",
+            is_active=True,
+        )
+        db.add(user)
+        db.flush()
+
+        c_old = Conversation(user_id=user.id, title="Susun RPS OBE")
+        c_empty = Conversation(user_id=user.id, title="buat dalam pdf")
+        c_error = Conversation(user_id=user.id, title="buat dalam word")
+        c_notice = Conversation(user_id=user.id, title="RPS OBE selesai")
+        db.add_all([c_old, c_empty, c_error, c_notice])
+        db.flush()
+
+        now = datetime.utcnow()
+        rps_body = "Draf RPS OBE mata kuliah Data Science (3 SKS) dengan CPL dan CPMK. " * 6
+        notice_body = "RPS OBE lengkap yang sudah final untuk diekspor ke file. " * 6
+        db.add(
+            Message(
+                conversation_id=c_old.id,
+                role="assistant",
+                content=rps_body,
+                created_at=now - timedelta(minutes=10),
+            )
+        )
+        db.add(
+            Message(
+                conversation_id=c_error.id,
+                role="assistant",
+                content=(
+                    "Belum ada jawaban atau dokumen di percakapan ini yang dapat diekspor ulang. "
+                    "Buka percakapan yang memuat jawaban tersebut lalu jalankan ekspor di sana."
+                ),
+                created_at=now,
+            )
+        )
+        db.add(
+            Message(
+                conversation_id=c_notice.id,
+                role="assistant",
+                content=notice_body,
+                created_at=now - timedelta(minutes=20),
+            )
+        )
+        db.add(
+            Message(
+                conversation_id=c_notice.id,
+                role="assistant",
+                content="✅ Dokumen berhasil dibuat dalam format DOCX: RPS_OBE.docx",
+                created_at=now,
+            )
+        )
+        db.commit()
+
+        res_empty = wcc.try_export_last_assistant_message(db, user, c_empty.id, "buat dalam pdf")
+        assert res_empty is not None and "berhasil dibuat" in res_empty["answer"]
+        assert called[-1]["file_format"] == "pdf"
+        assert "Draf RPS OBE" in called[-1]["body_text"]
+
+        res_error = wcc.try_export_last_assistant_message(db, user, c_error.id, "buat dalam word")
+        assert res_error is not None and "berhasil dibuat" in res_error["answer"]
+        assert called[-1]["file_format"] == "docx"
+        assert "Draf RPS OBE" in called[-1]["body_text"]
+
+        res_notice = wcc.try_export_last_assistant_message(db, user, c_notice.id, "buat dalam pdf")
+        assert res_notice is not None and "berhasil dibuat" in res_notice["answer"]
+        assert "RPS OBE lengkap" in called[-1]["body_text"]
+        assert "Dokumen berhasil dibuat" not in called[-1]["body_text"]
+    finally:
+        db.close()

@@ -100,11 +100,27 @@ def extract_template_from_text(text: str) -> str | None:
     return None
 
 
+_EXPORT_NOTICE_MARKERS = (
+    "belum ada jawaban atau dokumen",
+    "belum ada jawaban final",
+    "belum ada jawaban/dokumen",
+    "jawaban terakhir anda masih berupa pertanyaan",
+    "dokumen berhasil dibuat dalam format",
+)
+
+
+def _is_export_notice(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return any(marker in t for marker in _EXPORT_NOTICE_MARKERS)
+
+
 def _is_valid_export_source(text: str) -> bool:
     t = (text or "").strip()
     if len(t) < 120:
         return False
     tl = t.lower()
+    if _is_export_notice(tl):
+        return False
     bad = (
         "✅ dokumen berhasil dibuat",
         "tersimpan otomatis di menu",
@@ -132,6 +148,34 @@ def _find_last_substantive_assistant_text(db: Session, user: User, conv_id: str 
         if _is_valid_export_source(cleaned):
             return cleaned
     return None
+
+
+def _find_latest_substantive_answer_other_conversations(
+    db: Session,
+    user: User,
+    exclude_conv_id: str | None,
+) -> tuple[str | None, str | None]:
+    """Cari jawaban substantif terbaru milik pengguna di percakapan lain."""
+    from app.models.conversation import Conversation
+
+    msgs = (
+        db.query(Message)
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .filter(
+            Conversation.user_id == user.id,
+            Message.role == "assistant",
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(200)
+        .all()
+    )
+    for m in msgs:
+        if exclude_conv_id and m.conversation_id == exclude_conv_id:
+            continue
+        cleaned = strip_doc_ref_markers(m.content or "").strip()
+        if _is_valid_export_source(cleaned):
+            return cleaned, m.conversation_id
+    return None, None
 
 
 def _looks_like_short_clarification(text: str) -> bool:
@@ -973,9 +1017,12 @@ def try_export_last_assistant_message(
     )
     latest_clean = strip_doc_ref_markers((latest_msg.content if latest_msg else "") or "").strip()
     content = _find_last_substantive_assistant_text(db, user, conv_id)
+    source_conv_id = conv_id
 
     if latest_msg is not None and latest_clean and not _is_valid_export_source(latest_clean):
-        if not _looks_like_short_clarification(latest_clean) and len(latest_clean) >= 30:
+        if _is_export_notice(latest_clean):
+            pass
+        elif not _looks_like_short_clarification(latest_clean) and len(latest_clean) >= 30:
             content = latest_clean
         else:
             if content and content != latest_clean:
@@ -1003,6 +1050,12 @@ def try_export_last_assistant_message(
                 "actions": [],
             }
     if not content:
+        content, fallback_conv_id = _find_latest_substantive_answer_other_conversations(
+            db, user, conv_id
+        )
+        if content:
+            source_conv_id = fallback_conv_id or conv_id
+    if not content:
         return {
             "skill": "workspace",
             "answer": (
@@ -1026,7 +1079,7 @@ def try_export_last_assistant_message(
         fallback_title,
         content,
         db=db,
-        conversation_id=conv_id,
+        conversation_id=source_conv_id,
         pure_export_checker=is_pure_export_command,
         conv_model=Conversation,
         prefer_content=True,
